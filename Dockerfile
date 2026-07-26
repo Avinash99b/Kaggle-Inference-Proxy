@@ -43,9 +43,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install system dependencies including supervisor and curl
+# Install system dependencies including supervisor, nginx, and curl
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl supervisor \
+    && apt-get install -y --no-install-recommends curl supervisor nginx \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies for both services
@@ -64,14 +64,17 @@ COPY --from=builder /workspace/artifacts/dashboard/dist/public ./dashboard/dist/
 # Copy supervisord config
 COPY supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 
+# Copy nginx config
+COPY nginx.conf /etc/nginx/nginx.conf
+
 # Setup non-root user
 RUN useradd --create-home --uid 1000 appuser \
-    && mkdir -p /app/logs /app/.cache/ms-playwright \
-    && chown -R appuser:appuser /app /etc/supervisor/conf.d/supervisord.conf
+    && mkdir -p /app/logs /app/.cache/ms-playwright /var/log/nginx /var/lib/nginx \
+    && chown -R appuser:appuser /app /etc/supervisor/conf.d/supervisord.conf \
+    && chown -R appuser:appuser /var/log/nginx /var/lib/nginx /etc/nginx
 USER appuser
 
-EXPOSE 8000
-EXPOSE 5000
+EXPOSE 8080
 
-# uvicorn is used inside supervisord.conf but we set supervisord as the entrypoint
+# supervisord runs nginx, the proxy server, and the orchestrator
 CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/supervisord.conf"]

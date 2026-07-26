@@ -111,8 +111,6 @@ from urllib.parse import unquote
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
 from fastapi.security.utils import get_authorization_scheme_param
 import uvicorn
 
@@ -2806,26 +2804,6 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"WebSocket error: {e}")
         await orch.websocket.disconnect(websocket)
 
-
-###############################################################################
-# Dashboard (Static Files)
-###############################################################################
-
-dashboard_path = os.environ.get("DASHBOARD_PATH", "/app/dashboard/dist/public")
-if os.path.isdir(dashboard_path):
-    logger.info(f"Serving dashboard from {dashboard_path}")
-
-    # Mount the static files directory
-    app.mount("/assets", StaticFiles(directory=os.path.join(dashboard_path, "assets")), name="assets")
-
-    # Fallback route for SPA
-    @app.get("/{full_path:path}", response_class=HTMLResponse)
-    async def serve_spa(full_path: str):
-        index_path = os.path.join(dashboard_path, "index.html")
-        if os.path.exists(index_path):
-            with open(index_path, "r", encoding="utf-8") as f:
-                return f.read()
-        return "Dashboard index.html not found", 404
 
 ###############################################################################
 # Main
