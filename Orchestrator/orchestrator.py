@@ -14,17 +14,35 @@ credential check always sees a valid token and no account's credentials
 or cached client state can leak into another account's call.
 
 AUTH DESIGN (Kaggle, GPU quota scraping): quota is scraped from
-Kaggle's web UI (there is no quota field in the official kaggle API),
-which used to mean a fresh Playwright browser login on every single
-quota refresh cycle. That is no longer how this works. See
-`KaggleSessionManager` below -- the orchestrator instead loads
-pre-generated Playwright `storage_state` blobs (one per account) from
-the KAGGLE_SESSIONS_JSON env var once at startup, keeps them in memory,
-and opens an already-authenticated browser context per quota check.
-Playwright login (username/password) is now a rare fallback path, only
-ever attempted when an account's own randomized reauth window has
-elapsed *and* the stored session has actually stopped working -- never
-on a fixed schedule, never on every refresh.
+Kaggle's web UI (there is no quota field in the official kaggle API).
+As of this revision, the orchestrator logs into every configured
+account itself, headlessly, via Playwright, once at process startup
+(see `KaggleSessionManager.login_all_accounts`) -- there is no
+build-time or offline step required. Each account's resulting
+`storage_state` is kept in memory only (never written to disk or
+persisted anywhere) for the life of the process, and used to open an
+already-authenticated browser context per quota check, exactly as
+before.
+
+Because this login happens headlessly with no human present, an
+account can fail to log in at startup (bad/rotated credentials, or --
+plausible on many server/cloud IPs -- a CAPTCHA or bot-detection
+challenge Kaggle decides to show). A failure is logged clearly and
+that account is simply skipped rather than aborting startup for
+everyone else. As a fallback for exactly those accounts,
+KAGGLE_SESSIONS_JSON (or an on-disk sessions file -- see
+`generate_kaggle_sessions_env.py`, still available as a manual/offline
+tool) is optionally consulted to fill in a pre-generated session for
+whichever accounts didn't get one from the live startup login. An
+account left with no session at all (startup login failed and no
+fallback entry exists) simply has its quota refresh skipped until the
+next reauth attempt.
+
+After startup, Playwright login (username/password) remains a rare
+*reauth* fallback path during normal operation too, only ever attempted
+when an account's own randomized reauth window has elapsed *and* the
+in-memory session has actually stopped working -- never on a fixed
+schedule, never on every refresh.
 
 AUTH DESIGN (Orchestrator API): every REST endpoint under /api and the
 /ws WebSocket endpoint require the orchestrator's own shared secret
@@ -44,14 +62,21 @@ environment variable, base64-encoded, and decoded once at startup (see
 itself, HF token, proxy shared secret, account passwords) out of any
 file on disk.
 
-SESSIONS LOADING (new): a second env var, KAGGLE_SESSIONS_JSON, holds a
-base64-encoded JSON blob of pre-generated Playwright storage states,
-one per Kaggle account, produced offline by the sibling script
-`generate_kaggle_sessions_env.py`. This is decoded exactly once at
-startup (see `KaggleSessionManager.load_from_env`) and kept in memory
-for the lifetime of the process; it is never re-read from the env var
-after that. Startup fails fast if this env var is missing or malformed,
-mirroring how ORCHESTRATOR_CONFIG is handled.
+SESSIONS LOADING: sessions are now primarily acquired live, at process
+startup, by logging into every configured account headlessly (see
+"AUTH DESIGN (Kaggle, GPU quota scraping)" above). A second, optional
+env var, KAGGLE_SESSIONS_JSON, can still hold a base64-encoded JSON
+blob of pre-generated Playwright storage states (one per Kaggle
+account, produced offline by the sibling script
+`generate_kaggle_sessions_env.py`, or an on-disk file at
+KAGGLE_SESSIONS_PATH) -- this is consulted at most once at startup
+(see `KaggleSessionManager.load_fallback_for_missing`) purely to fill
+in whichever accounts the live startup login failed for. Nothing here
+is ever re-read after startup; everything lives in memory only for the
+lifetime of the process. Startup does NOT fail if neither the live
+login nor the fallback produces a session for some account -- that
+account's quota refresh is simply skipped (see the health/`/api/accounts`
+surfacing of `session_status`) until a later reauth attempt succeeds.
 
 NOTEBOOK FORMAT: the generated notebook mirrors the known-working
 `inferece.ipynb` two-cell shape exactly:
@@ -408,18 +433,27 @@ class KaggleSessionError(Exception):
 
 class KaggleSessionManager:
     """
-    Owns every account's Playwright `storage_state` in memory, loaded
-    once at startup from KAGGLE_SESSIONS_JSON (base64-encoded JSON, see
-    module docstring). This class is the entire replacement for
-    "log into Kaggle with Playwright on every quota refresh":
+    Owns every account's Playwright `storage_state` in memory. Primary
+    acquisition path is a live, headless Playwright login for every
+    configured account, run once at process startup by
+    `login_all_accounts` (called from Orchestrator.startup) -- there is
+    no build-time or offline step. Accounts that fail that live login
+    (bad credentials, or a CAPTCHA/bot-detection challenge -- plausible
+    with no human present) are optionally filled in from
+    KAGGLE_SESSIONS_JSON / an on-disk sessions file via
+    `load_fallback_for_missing`, which only touches accounts still
+    missing a session. Everything lives in memory only, for the life of
+    the process:
 
-        Render startup -> decode KAGGLE_SESSIONS_JSON once -> keep in
-        memory -> per quota refresh, open a browser context from the
-        stored storage_state (no login page, no password field, no
-        CAPTCHA) -> call the quota endpoint -> done.
+        Orchestrator startup -> headless login per account -> keep
+        successes in memory -> fill in failures from the optional
+        fallback source -> per quota refresh, open a browser context
+        from the stored storage_state (no login page, no password
+        field, no CAPTCHA) -> call the quota endpoint -> done.
 
     Reauthentication (an actual Playwright login with username/
-    password) is a rare fallback, gated by BOTH of:
+    password) during normal operation is a rare fallback, gated by BOTH
+    of:
       1. wall-clock time has passed this account's own randomized
          `next_reauth_after` (2-5 days out, different per account -- see
          `_random_reauth_interval`), AND
@@ -488,11 +522,16 @@ class KaggleSessionManager:
 
     def load_from_env(self) -> None:
         """
-        Decodes KAGGLE_SESSIONS_JSON exactly once and populates
-        self._sessions. Raises RuntimeError with a clear message on any
-        problem (missing env var, bad base64, bad JSON, bad schema) --
-        callers (Orchestrator.startup) should let this abort startup,
-        the same way a missing ORCHESTRATOR_CONFIG does.
+        Decodes KAGGLE_SESSIONS_JSON (or the on-disk fallback file) and
+        fully replaces self._sessions with its contents. This is no
+        longer called by Orchestrator.startup -- the live/headless
+        `login_all_accounts` + `load_fallback_for_missing` pair is used
+        there instead, since it only fills in gaps rather than requiring
+        every account to already have a pre-generated session. This
+        method is kept as a standalone, all-or-nothing loader for manual
+        use (e.g. a debug script or REPL session), and still raises
+        RuntimeError with a clear message on any problem (missing env
+        var/file, bad base64, bad JSON, bad schema).
         """
         raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
 
@@ -825,8 +864,10 @@ class KaggleSessionManager:
 
         if entry is None:
             raise KaggleSessionError(
-                f"No stored Playwright session for account {account.account_id!r} in "
-                f"{SESSIONS_ENV_VAR}. Run generate_kaggle_sessions_env.py to add it."
+                f"No Kaggle session for account {account.account_id!r} -- the headless "
+                f"login at startup failed or was skipped for this account, and no "
+                f"{SESSIONS_ENV_VAR}/fallback-file entry was available either. It will "
+                f"be retried automatically once this account's reauth window opens."
             )
 
         storage_state = entry["storage_state"]
@@ -906,6 +947,163 @@ class KaggleSessionManager:
                 f"{account.account_id}: {e}"
             )
 
+    # -- Bulk login at process startup ------------------------------------
+
+    def login_all_accounts(self, accounts: List["AccountState"]) -> Set[str]:
+        """
+        Runs a headless Playwright login for every account in `accounts`
+        at process startup, storing a fresh storage_state for each
+        success directly into self._sessions (same in-memory structure
+        `load_from_env` populates). This is the new primary path for
+        acquiring sessions -- KAGGLE_SESSIONS_JSON / the on-disk sessions
+        file becomes a fallback, used only to fill in accounts that fail
+        here (see load_fallback_for_missing below).
+
+        An account failing to log in (bad credentials, or -- likely on
+        a server IP with no human present -- a CAPTCHA/bot-detection
+        challenge) is logged clearly and skipped; it does not abort
+        startup for the other accounts, matching the reauth fallback's
+        existing per-account failure handling.
+
+        Returns the set of account_ids that logged in successfully here.
+        Runs on this manager's dedicated Playwright thread, same as
+        every other Playwright call in this class.
+        """
+        def _do_login_all() -> Set[str]:
+            succeeded: Set[str] = set()
+            for account in accounts:
+                account_id = account.account_id
+                if not account.username or not account.password:
+                    logger.warning(
+                        f"KaggleSessionManager: skipping startup login for "
+                        f"{account_id} -- no username/password configured."
+                    )
+                    continue
+
+                logger.info(f"KaggleSessionManager: logging into {account_id} at startup...")
+                try:
+                    storage_state = self._login_and_capture_storage_state(account)
+                except Exception as e:
+                    logger.error(
+                        f"KaggleSessionManager: startup login failed for {account_id} "
+                        f"(will fall back to a stored session if one is available): {e}"
+                    )
+                    continue
+
+                now_iso = self._format_iso(datetime.now(timezone.utc))
+                deadline = self._format_iso(self._random_reauth_deadline())
+                with self._lock:
+                    self._sessions[account_id] = {
+                        "storage_state": storage_state,
+                        "generated_at": now_iso,
+                        "last_verified": now_iso,
+                        "next_reauth_after": deadline,
+                        "last_auth_failure": None,
+                        "status": "ok",
+                    }
+                    self._loaded = True
+                succeeded.add(account_id)
+                logger.info(f"KaggleSessionManager: startup login succeeded for {account_id}.")
+
+            return succeeded
+
+        future = self._pw_executor.submit(_do_login_all)
+        return future.result()
+
+    def load_fallback_for_missing(self, missing_account_ids: Set[str]) -> Set[str]:
+        """
+        Loads KAGGLE_SESSIONS_JSON (or the on-disk sessions file) and
+        merges in only the entries for `missing_account_ids` -- i.e.
+        accounts that startup login (login_all_accounts) failed or was
+        skipped for. Accounts that already have a session from a
+        successful startup login are left untouched.
+
+        Unlike load_from_env, this never raises if the env var/file is
+        entirely absent -- that's expected once startup login is doing
+        most of the work, and simply means no fallback is available for
+        whatever's still missing. It only raises if the source exists
+        but is malformed, so a genuinely broken fallback blob doesn't
+        fail silently.
+
+        Returns the set of account_ids successfully filled in from the
+        fallback source.
+        """
+        if not missing_account_ids:
+            return set()
+
+        raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
+        file_path = os.environ.get("KAGGLE_SESSIONS_PATH", "/app/kaggle_sessions.json")
+
+        if raw_env_value:
+            source_label = f"{SESSIONS_ENV_VAR} env var"
+            try:
+                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise RuntimeError(f"{SESSIONS_ENV_VAR} is not valid base64: {e}")
+            try:
+                payload = json.loads(decoded_bytes.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise RuntimeError(f"{SESSIONS_ENV_VAR} did not decode to valid JSON: {e}")
+        elif os.path.exists(file_path):
+            source_label = f"file {file_path}"
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise RuntimeError(f"File {file_path} did not decode to valid JSON: {e}")
+        else:
+            logger.info(
+                f"KaggleSessionManager: no {SESSIONS_ENV_VAR} env var or fallback file "
+                f"found; {len(missing_account_ids)} account(s) without a startup-login "
+                f"session will have no session at all: {sorted(missing_account_ids)}"
+            )
+            return set()
+
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"{source_label} must decode to a JSON object.")
+
+        accounts = payload.get("accounts")
+        if not isinstance(accounts, dict) or not accounts:
+            raise RuntimeError(f"{source_label} is missing a non-empty 'accounts' object.")
+
+        filled: Set[str] = set()
+        with self._lock:
+            for account_id in missing_account_ids:
+                entry = accounts.get(account_id)
+                if not isinstance(entry, dict) or "storage_state" not in entry:
+                    continue
+                storage_state = entry["storage_state"]
+                if not isinstance(storage_state, dict):
+                    continue
+
+                next_reauth_after = entry.get("next_reauth_after") or self._format_iso(
+                    self._random_reauth_deadline()
+                )
+                self._sessions[account_id] = {
+                    "storage_state": storage_state,
+                    "generated_at": entry.get("generated_at"),
+                    "last_verified": entry.get("last_verified"),
+                    "next_reauth_after": next_reauth_after,
+                    "last_auth_failure": entry.get("last_auth_failure"),
+                    "status": "ok",
+                }
+                self._loaded = True
+                filled.add(account_id)
+
+        if filled:
+            logger.info(
+                f"KaggleSessionManager: filled in {len(filled)} account(s) from "
+                f"{source_label} fallback: {sorted(filled)}"
+            )
+        still_missing = missing_account_ids - filled
+        if still_missing:
+            logger.warning(
+                f"KaggleSessionManager: {len(still_missing)} account(s) have no session "
+                f"at all (startup login failed/skipped and no fallback entry exists): "
+                f"{sorted(still_missing)}"
+            )
+        return filled
+
     def _login_and_capture_storage_state(self, account: "AccountState") -> dict:
         """
         The one and only place password material is used at server
@@ -932,8 +1130,9 @@ class KaggleSessionManager:
             context = browser.new_context()
             try:
                 page = context.new_page()
-                page.goto("https://www.kaggle.com/account/login", wait_until="domcontentloaded", timeout=30_000)
+                page.goto("https://www.kaggle.com/account/login?phase=emailSignIn", wait_until="domcontentloaded", timeout=30_000)
 
+                #email input details, type=text, name=email
                 page.fill('input[name="email"]', account.username, timeout=15_000)
                 page.fill('input[name="password"]', account.password, timeout=15_000)
                 page.click('button[type="submit"]', timeout=15_000)
@@ -1217,9 +1416,10 @@ class KaggleService:
         # thread pool executor.
         self._kaggle_env_lock = threading.Lock()
         # Owns Playwright storage-state-based quota auth. Injected by
-        # Orchestrator.startup after KaggleSessionManager.load_from_env
-        # succeeds; refresh_quota requires this to be set (there is no
-        # more username/password-per-refresh fallback).
+        # Orchestrator.startup after KaggleSessionManager has logged into
+        # accounts (login_all_accounts) and/or filled in any fallback
+        # sessions (load_fallback_for_missing); refresh_quota requires
+        # this to be set.
         self.session_manager = session_manager
 
     @staticmethod
@@ -1343,8 +1543,9 @@ class KaggleService:
         """
         if self.session_manager is None or not self.session_manager.loaded:
             logger.error(
-                f"refresh_quota: no KaggleSessionManager loaded; cannot fetch quota "
-                f"for {account.account_id} without KAGGLE_SESSIONS_JSON."
+                f"refresh_quota: KaggleSessionManager has no sessions loaded yet "
+                f"(startup login and any {SESSIONS_ENV_VAR}/fallback-file load must "
+                f"have both failed); cannot fetch quota for {account.account_id}."
             )
             return None
 
@@ -1793,14 +1994,6 @@ class Orchestrator:
                     "payload. Refusing to start with the API unauthenticated."
                 )
 
-            logger.info(f"Loading Kaggle sessions from {SESSIONS_ENV_VAR} env var...")
-            # Decoded exactly once here and kept in memory for the life
-            # of the process -- see module docstring "SESSIONS LOADING".
-            # Startup intentionally fails hard if this is missing or
-            # malformed, the same way a missing ORCHESTRATOR_CONFIG does,
-            # since there is no more automatic-login fallback.
-            self.sessions.load_from_env()
-
             self.generator = NotebookGenerator(
                 self.config.notebook_template_url,
                 self.config.inference_subprocess_file
@@ -1848,14 +2041,47 @@ class Orchestrator:
                         f"and may not authenticate correctly."
                     )
 
+            # SESSIONS: primary path is now a live, headless Playwright
+            # login for every account, run right here at process
+            # startup (not at image-build time -- Kaggle sessions/cookies
+            # would go stale sitting in a built image anyway). This
+            # replaces the old "load_from_env is the only source" model.
+            #
+            # Because this runs headless with no human present, some or
+            # all accounts may hit a CAPTCHA/bot-detection challenge and
+            # fail -- that's expected on many server IPs. Each failure is
+            # logged and skipped (never aborts startup); KAGGLE_SESSIONS_JSON
+            # (or the on-disk sessions file) is then consulted, but only
+            # to fill in whichever accounts didn't get a session here.
+            logger.info(
+                f"Logging into {len(self.accounts)} Kaggle account(s) headlessly "
+                f"at startup..."
+            )
+            logged_in = self.sessions.login_all_accounts(list(self.accounts.values()))
+            logger.info(
+                f"Startup login: {len(logged_in)}/{len(self.accounts)} account(s) "
+                f"succeeded directly."
+            )
+
+            missing = set(self.accounts.keys()) - logged_in
+            if missing:
+                logger.info(
+                    f"Attempting {SESSIONS_ENV_VAR}/fallback-file session for "
+                    f"{len(missing)} account(s) that failed startup login: "
+                    f"{sorted(missing)}"
+                )
+                self.sessions.load_fallback_for_missing(missing)
+
+            for account_id in self.accounts:
                 if not self.sessions.has_session(account_id):
                     logger.warning(
-                        f"Account {account_id} has no entry in {SESSIONS_ENV_VAR}; quota "
-                        f"refresh will be skipped for this account until a session is "
-                        f"generated for it via generate_kaggle_sessions_env.py."
+                        f"Account {account_id} has no Kaggle session at all (startup "
+                        f"login failed and no fallback entry exists); quota refresh "
+                        f"will be skipped for this account until the next reauth "
+                        f"attempt or a fallback session is provided."
                     )
 
-            logger.info("Refreshing quotas (using stored Playwright sessions, not live login)...")
+            logger.info("Refreshing quotas (using freshly logged-in / stored Playwright sessions)...")
             await self.refresh_quotas()
 
             logger.info("Reconciling deployments against live Kaggle state...")

@@ -51,8 +51,12 @@ RUN apt-get update \
 # Install Python dependencies for both services
 COPY Orchestrator/requirements.txt /tmp/orch_reqs.txt
 COPY Proxy-Server/requirements.txt /tmp/proxy_reqs.txt
-RUN pip install -r /tmp/orch_reqs.txt -r /tmp/proxy_reqs.txt && \
-    playwright install chromium --with-deps
+RUN pip install -r /tmp/orch_reqs.txt -r /tmp/proxy_reqs.txt
+RUN pip install -r /tmp/orch_reqs.txt -r /tmp/proxy_reqs.txt \
+ && python -m playwright install chromium \
+ && python -m playwright install-deps chromium \
+ && python -m playwright install --list \
+ && ls -R /app/.cache/ms-playwright
 
 # Copy application files
 COPY Orchestrator/ ./Orchestrator/
@@ -71,7 +75,8 @@ COPY nginx.conf /etc/nginx/nginx.conf
 RUN useradd --create-home --uid 1000 appuser \
     && mkdir -p /app/logs /app/.cache/ms-playwright /var/log/nginx /var/lib/nginx \
     && chown -R appuser:appuser /app /etc/supervisor/conf.d/supervisord.conf \
-    && chown -R appuser:appuser /var/log/nginx /var/lib/nginx /etc/nginx
+    && chown -R appuser:appuser /var/log/nginx /var/lib/nginx /etc/nginx \
+    && chown -R appuser:appuser /app/.cache
 USER appuser
 
 EXPOSE 8080
