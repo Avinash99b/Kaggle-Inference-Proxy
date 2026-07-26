@@ -111,6 +111,8 @@ from urllib.parse import unquote
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import HTMLResponse
 from fastapi.security.utils import get_authorization_scheme_param
 import uvicorn
 
@@ -495,23 +497,31 @@ class KaggleSessionManager:
         the same way a missing ORCHESTRATOR_CONFIG does.
         """
         raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
-        if not raw_env_value:
-            raise RuntimeError(
-                f"{SESSIONS_ENV_VAR} env var is not set. Generate it locally with "
-                f"generate_kaggle_sessions_env.py and set it before starting the "
-                f"orchestrator -- the server no longer logs into Kaggle on its own "
-                f"for quota refreshes."
-            )
 
-        try:
-            decoded_bytes = base64.b64decode(raw_env_value, validate=True)
-        except (binascii.Error, ValueError) as e:
-            raise RuntimeError(f"{SESSIONS_ENV_VAR} is not valid base64: {e}")
+        if raw_env_value:
+            try:
+                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
+            except (binascii.Error, ValueError) as e:
+                raise RuntimeError(f"{SESSIONS_ENV_VAR} is not valid base64: {e}")
 
-        try:
-            payload = json.loads(decoded_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise RuntimeError(f"{SESSIONS_ENV_VAR} did not decode to valid JSON: {e}")
+            try:
+                payload = json.loads(decoded_bytes.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise RuntimeError(f"{SESSIONS_ENV_VAR} did not decode to valid JSON: {e}")
+        else:
+            file_path = os.environ.get("KAGGLE_SESSIONS_PATH", "/app/kaggle_sessions.json")
+            if not os.path.exists(file_path):
+                raise RuntimeError(
+                    f"Neither {SESSIONS_ENV_VAR} env var nor file {file_path} is set. Generate it locally with "
+                    f"generate_kaggle_sessions_env.py and set it before starting the "
+                    f"orchestrator -- the server no longer logs into Kaggle on its own "
+                    f"for quota refreshes."
+                )
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise RuntimeError(f"File {file_path} did not decode to valid JSON: {e}")
 
         if not isinstance(payload, dict):
             raise RuntimeError(f"{SESSIONS_ENV_VAR} must decode to a JSON object.")
@@ -2116,21 +2126,30 @@ class Orchestrator:
         set; kaggle_api_token must be a KGAT_ token per account.
         """
         raw_env_value = os.environ.get(CONFIG_ENV_VAR)
-        if not raw_env_value:
-            logger.error(f"{CONFIG_ENV_VAR} env var is not set.")
-            raise HTTPException(status_code=500, detail=f"{CONFIG_ENV_VAR} env var is not set")
 
-        try:
-            decoded_bytes = base64.b64decode(raw_env_value, validate=True)
-        except (binascii.Error, ValueError) as e:
-            logger.error(f"{CONFIG_ENV_VAR} is not valid base64: {e}")
-            raise HTTPException(status_code=500, detail=f"{CONFIG_ENV_VAR} is not valid base64")
+        if raw_env_value:
+            try:
+                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
+            except (binascii.Error, ValueError) as e:
+                logger.error(f"{CONFIG_ENV_VAR} is not valid base64: {e}")
+                raise HTTPException(status_code=500, detail=f"{CONFIG_ENV_VAR} is not valid base64")
 
-        try:
-            config_dict = json.loads(decoded_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            logger.error(f"{CONFIG_ENV_VAR} did not decode to valid JSON: {e}")
-            raise HTTPException(status_code=500, detail=f"{CONFIG_ENV_VAR} did not decode to valid JSON")
+            try:
+                config_dict = json.loads(decoded_bytes.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                logger.error(f"{CONFIG_ENV_VAR} did not decode to valid JSON: {e}")
+                raise HTTPException(status_code=500, detail=f"{CONFIG_ENV_VAR} did not decode to valid JSON")
+        else:
+            file_path = os.environ.get("ORCHESTRATOR_CONFIG_PATH", "/app/orchestrator_config.json")
+            if not os.path.exists(file_path):
+                logger.error(f"Neither {CONFIG_ENV_VAR} env var nor file {file_path} is set.")
+                raise HTTPException(status_code=500, detail=f"Neither {CONFIG_ENV_VAR} env var nor file {file_path} is set.")
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    config_dict = json.load(f)
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                logger.error(f"File {file_path} did not decode to valid JSON: {e}")
+                raise HTTPException(status_code=500, detail=f"File {file_path} did not decode to valid JSON: {e}")
 
         try:
             machine_shape = config_dict.get("machine_shape", "NvidiaTeslaT4")
@@ -2787,6 +2806,26 @@ async def websocket_endpoint(websocket: WebSocket):
         logger.error(f"WebSocket error: {e}")
         await orch.websocket.disconnect(websocket)
 
+
+###############################################################################
+# Dashboard (Static Files)
+###############################################################################
+
+dashboard_path = os.environ.get("DASHBOARD_PATH", "/app/dashboard/dist/public")
+if os.path.isdir(dashboard_path):
+    logger.info(f"Serving dashboard from {dashboard_path}")
+
+    # Mount the static files directory
+    app.mount("/assets", StaticFiles(directory=os.path.join(dashboard_path, "assets")), name="assets")
+
+    # Fallback route for SPA
+    @app.get("/{full_path:path}", response_class=HTMLResponse)
+    async def serve_spa(full_path: str):
+        index_path = os.path.join(dashboard_path, "index.html")
+        if os.path.exists(index_path):
+            with open(index_path, "r", encoding="utf-8") as f:
+                return f.read()
+        return "Dashboard index.html not found", 404
 
 ###############################################################################
 # Main

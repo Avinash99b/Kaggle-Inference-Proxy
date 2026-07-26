@@ -13,7 +13,7 @@ interface LoginPageProps {
 
 export function LoginPage({ authError, onSuccess }: LoginPageProps) {
   const { login } = useAuth();
-  const [url, setUrl] = useState('');
+  const [url, setUrl] = useState(window.location.origin);
   const [secret, setSecretValue] = useState('');
   const [showSecret, setShowSecret] = useState(false);
   const [error, setError] = useState(authError ? 'Invalid shared secret — please try again.' : '');
