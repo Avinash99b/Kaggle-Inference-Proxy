@@ -38,6 +38,18 @@ export const DeploymentStatus = {
   error: 'error',
 } as const;
 
+export type DeploymentNotebookStatus = typeof DeploymentNotebookStatus[keyof typeof DeploymentNotebookStatus];
+
+
+export const DeploymentNotebookStatus = {
+  created: 'created',
+  running: 'running',
+  stopped: 'stopped',
+  error: 'error',
+  queued: 'queued',
+  completed: 'completed',
+} as const;
+
 export interface Deployment {
   deployment_id: string;
   account_id: string;
@@ -52,6 +64,8 @@ export interface Deployment {
   started_at?: number | null;
   /** @nullable */
   error_message?: string | null;
+  notebook_status?: DeploymentNotebookStatus;
+  quota_reserved_seconds?: number;
 }
 
 export interface DeploymentsResponse {

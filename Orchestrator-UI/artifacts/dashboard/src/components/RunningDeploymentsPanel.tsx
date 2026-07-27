@@ -1,5 +1,5 @@
 import { useMemo, forwardRef } from 'react';
-import { useListDeployments } from '@workspace/api-client-react';
+import { useListDeployments, getListDeploymentsQueryKey } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -171,7 +171,7 @@ TriggerButton.displayName = 'TriggerButton';
 // ---------------------------------------------------------------------------
 
 export function RunningDeploymentsPanel() {
-  const { data } = useListDeployments({ query: { refetchInterval: 10000 } });
+  const { data } = useListDeployments({ query: { refetchInterval: 10000, queryKey: getListDeploymentsQueryKey() } });
   const now = useLiveClock(10_000); // coarse clock for urgency classification
   const { sessionLimitSeconds } = useSettings();
 

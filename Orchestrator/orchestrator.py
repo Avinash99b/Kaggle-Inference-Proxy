@@ -835,7 +835,7 @@ class KaggleSessionManager:
             finally:
                 page.close()
 
-    def get_quota(self, account: "AccountState") -> dict:
+    def get_quota(self, account: "AccountState", force_login: bool = False) -> dict:
         """
         Main entry point used by KaggleService.refresh_quota. Returns
         the raw quota JSON dict on success.
@@ -862,7 +862,7 @@ class KaggleSessionManager:
         with self._lock:
             entry = self._sessions.get(account.account_id)
 
-        if entry is None:
+        if entry is None and not force_login:
             raise KaggleSessionError(
                 f"No Kaggle session for account {account.account_id!r} -- the headless "
                 f"login at startup failed or was skipped for this account, and no "
@@ -870,35 +870,36 @@ class KaggleSessionManager:
                 f"be retried automatically once this account's reauth window opens."
             )
 
-        storage_state = entry["storage_state"]
+        storage_state = entry["storage_state"] if entry else None
 
-        # Attempt 1, then one retry with a fresh context on the same
-        # storage_state (transient-failure tolerant; still never touches
-        # the login page or a password).
         last_error: Optional[Exception] = None
-        for attempt in (1, 2):
-            try:
-                quota_json = self._try_quota_with_storage_state(storage_state)
-                self._mark_verified(account.account_id)
-                return quota_json
-            except Exception as e:
-                last_error = e
-                logger.warning(
-                    f"KaggleSessionManager: quota check attempt {attempt}/2 failed for "
-                    f"{account.account_id}: {e}"
+        if not force_login and storage_state:
+            # Attempt 1, then one retry with a fresh context on the same
+            # storage_state (transient-failure tolerant; still never touches
+            # the login page or a password).
+            for attempt in (1, 2):
+                try:
+                    quota_json = self._try_quota_with_storage_state(storage_state)
+                    self._mark_verified(account.account_id)
+                    return quota_json
+                except Exception as e:
+                    last_error = e
+                    logger.warning(
+                        f"KaggleSessionManager: quota check attempt {attempt}/2 failed for "
+                        f"{account.account_id}: {e}"
+                    )
+
+            # Both attempts failed. Only now do we even consider a login,
+            # and only if this account's randomized window has elapsed.
+            reauth_open = self._reauth_window_open(entry)
+
+            if not reauth_open:
+                self._mark_expired(account.account_id, str(last_error))
+                raise KaggleSessionError(
+                    f"Stored session for {account.account_id} failed and reauth window is "
+                    f"not yet open (next_reauth_after={entry.get('next_reauth_after')}); "
+                    f"skipping quota refresh for this account without logging in."
                 )
-
-        # Both attempts failed. Only now do we even consider a login,
-        # and only if this account's randomized window has elapsed.
-        reauth_open = self._reauth_window_open(entry)
-
-        if not reauth_open:
-            self._mark_expired(account.account_id, str(last_error))
-            raise KaggleSessionError(
-                f"Stored session for {account.account_id} failed and reauth window is "
-                f"not yet open (next_reauth_after={entry.get('next_reauth_after')}); "
-                f"skipping quota refresh for this account without logging in."
-            )
 
         logger.info(
             f"KaggleSessionManager: reauth window open for {account.account_id} and "
@@ -1527,7 +1528,7 @@ class KaggleService:
 
                 self._purge_kaggle_modules()
 
-    async def refresh_quota(self, account: AccountState) -> Optional[tuple]:
+    async def refresh_quota(self, account: AccountState, force_login: bool = False) -> Optional[tuple]:
         """
         Fetches GPU quota for `account` using the pre-generated
         Playwright storage_state via KaggleSessionManager -- no
@@ -1564,7 +1565,7 @@ class KaggleService:
         # interval is minutes, not seconds, and this environment's tiny
         # CPU/RAM budget (0.1 vCPU / 512MB) can't run concurrent
         # browsers anyway.
-        future = self.session_manager._pw_executor.submit(self.session_manager.get_quota, account)
+        future = self.session_manager._pw_executor.submit(self.session_manager.get_quota, account, force_login)
 
         try:
             quota = await asyncio.wrap_future(future)
@@ -2405,7 +2406,7 @@ class Orchestrator:
             logger.error(f"Failed to parse config: {e}")
             raise HTTPException(status_code=500, detail="Config parse failed")
 
-    async def refresh_quotas(self):
+    async def refresh_quotas(self, force_login: bool = False):
         """
         Refresh GPU quotas for all accounts using stored Playwright
         sessions (KaggleSessionManager) rather than logging into Kaggle.
@@ -2416,7 +2417,7 @@ class Orchestrator:
         """
         for account in self.accounts.values():
             try:
-                result = await self.kaggle.refresh_quota(account)
+                result = await self.kaggle.refresh_quota(account, force_login=force_login)
 
                 # Mirror the session manager's current view of this
                 # account into AccountState, purely for /api/accounts
@@ -2836,6 +2837,62 @@ async def list_accounts():
         ]
     }
 
+
+
+async def _refresh_all_accounts_bg():
+    try:
+        await orch.refresh_quotas(force_login=True)
+        orch.state.save(orch.accounts, orch.deployments)
+    except Exception as e:
+        logger.error(f"Failed to refresh all accounts in background: {e}")
+
+@app.post("/api/accounts/refresh", dependencies=[Depends(require_shared_secret)])
+async def refresh_all_accounts():
+    """Force refresh all accounts, including offline/expired ones, by logging in."""
+    asyncio.create_task(_refresh_all_accounts_bg())
+    return {"status": "refreshing_started"}
+
+async def _refresh_account_bg(account_id: str):
+    try:
+        account = orch.accounts[account_id]
+        result = await orch.kaggle.refresh_quota(account, force_login=True)
+
+        # Mirror the session manager's current view
+        snapshot = orch.sessions.get_status_snapshot(account.account_id)
+        account.session_status = snapshot["status"]
+        account.session_last_verified = snapshot["last_verified"]
+        account.session_next_reauth_after = snapshot["next_reauth_after"]
+        account.session_last_auth_failure = snapshot["last_auth_failure"]
+
+        if result is not None:
+            total, used, remaining, refresh_time = result
+            account.gpu_quota_total_seconds = total
+            account.gpu_quota_used_seconds = used
+            account.gpu_quota_remaining_seconds = remaining
+            account.gpu_quota_refresh_time = refresh_time
+            account.last_quota_update = time.time()
+
+            await orch.websocket.broadcast({
+                "event": "quota_update",
+                "account_id": account.account_id,
+                "gpu_quota_remaining_seconds": remaining,
+                "gpu_quota_total_seconds": total,
+                "gpu_quota_used_seconds": used,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
+        orch.state.save(orch.accounts, orch.deployments)
+    except Exception as e:
+        logger.error(f"Failed to refresh account {account_id} in background: {e}")
+
+@app.post("/api/accounts/{account_id}/refresh", dependencies=[Depends(require_shared_secret)])
+async def refresh_account(account_id: str):
+    """Force refresh a single account, including offline/expired ones, by logging in."""
+    if account_id not in orch.accounts:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    asyncio.create_task(_refresh_account_bg(account_id))
+    return {"status": "refreshing_started"}
 
 ###############################################################################
 # Deployments Endpoints
