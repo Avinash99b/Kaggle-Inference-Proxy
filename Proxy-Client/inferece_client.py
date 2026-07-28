@@ -1875,6 +1875,11 @@ class ProxyClient:
                                 # so later jobs just queue up behind it
                                 # forever with no job_id match possible.
                                 await self._handle_kill_all()
+                            elif mtype == "reload_model":
+                                n_ctx = msg.get("n_ctx")
+                                if n_ctx is not None:
+                                    # We do NOT await this here so we don't block the receive loop
+                                    asyncio.create_task(self._handle_reload_model(n_ctx))
                             elif mtype == "heartbeat_ack":
                                 pass
                             else:
@@ -1974,6 +1979,29 @@ class ProxyClient:
         await self.loop.run_in_executor(None, RUNNER.force_reset, "kill_all received from proxy")
         self.seen_job_ids.clear()
 
+    def _safe_reload_model_sync(self, n_ctx: int) -> None:
+        """Acquires the job lock to wait for any currently running job to finish,
+        then updates the context size and resets the runner subprocess so the next
+        job loads with the new size."""
+        logger.info("Waiting for current job (if any) to finish before reloading model with n_ctx=%d...", n_ctx)
+        # We use a long timeout here since we want to wait for the current job to finish normally.
+        # If it takes more than 10 minutes, something is probably wrong anyway.
+        acquired = RUNNER.job_lock.acquire(timeout=600)
+        try:
+            MODELS.n_ctx = n_ctx
+            logger.info("Context size updated to %d. Resetting runner subprocess to apply changes on next job.", n_ctx)
+            RUNNER.force_reset("context size updated via dashboard")
+        finally:
+            if acquired:
+                RUNNER.job_lock.release()
+
+    async def _handle_reload_model(self, n_ctx: int) -> None:
+        """Schedules a safe teardown of the runner after the current job finishes,
+        to reload the model with a new context size."""
+        logger.warning("Received reload_model from proxy: scheduling safe reload with n_ctx=%d.", n_ctx)
+        # Run in executor to avoid blocking the event loop while waiting for the job lock
+        await self.loop.run_in_executor(None, self._safe_reload_model_sync, n_ctx)
+
     async def _poll_heartbeat(self):
         try:
             payload = await self._heartbeat_payload()
@@ -1991,6 +2019,10 @@ class ProxyClient:
                 cancel_job(cancel_job_id)
             if data.get("kill_all"):
                 await self._handle_kill_all()
+            if "reload_model" in data:
+                n_ctx = data["reload_model"].get("n_ctx")
+                if n_ctx is not None:
+                    asyncio.create_task(self._handle_reload_model(n_ctx))
         except Exception:
             pass
 

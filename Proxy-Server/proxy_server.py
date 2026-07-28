@@ -1932,37 +1932,6 @@ async def dashboard():
     refresh = CONFIG["dashboard"].get("refresh_seconds", 5)
     workers = REGISTRY.all_workers()
     workers_sorted = sorted(workers, key=lambda w: w.worker_id)
-
-    rows = []
-    for w in workers_sorted:
-        snap = w.snapshot()
-        status_class = "ok" if snap["online"] else "bad"
-        gpu = snap["gpu_stats"] or {}
-        gpu_str = (f"{gpu.get('used_mb', '?')}/{gpu.get('total_mb', '?')} MB "
-                   f"({gpu.get('utilization_percent', '?')}%)") if gpu else "—"
-        n_ctx_str = f"{snap['n_ctx']:,}" if snap.get("n_ctx") else "—"
-        wid = snap['worker_id']
-        n_ctx_val = snap['n_ctx'] or ''
-        rows.append(f"""
-      <tr class="worker-row" onclick="showDetail('{wid}')">
-        <td>{wid}</td>
-        <td class="{status_class}">{snap['online']}</td>
-        <td>{snap['transport']}</td>
-        <td>{snap['status']}</td>
-        <td>{snap['current_model'] or '—'}</td>
-        <td onclick="event.stopPropagation()">
-          <input type="number" class="ctx-input" id="ctx-input-{wid}"
-                 placeholder="{n_ctx_str}" min="1" step="1" />
-          <button class="ctx-btn" onclick="setContext('{wid}')">Set</button>
-        </td>
-        <td>{', '.join(snap['known_models']) or '(none reported yet)'}</td>
-        <td>{snap['in_flight_jobs']}</td>
-        <td>{snap['queue_depth']}</td>
-        <td>{gpu_str}</td>
-        <td>{snap['last_heartbeat_age_seconds']}</td>
-        <td><button class="kill-btn" onclick="event.stopPropagation(); killWorker('{wid}')">Kill</button></td>
-      </tr>""")
-
     total_queue = REGISTRY.total_queue_depth()
     total_in_flight = REGISTRY.total_in_flight()
     online_count = sum(1 for w in workers if w.is_online())
@@ -2033,7 +2002,7 @@ async def dashboard():
         <th>Current Model</th><th>Context Size (n_ctx)</th><th>Known Models</th><th>In-Flight</th>
         <th>Queue</th><th>GPU</th><th>Last HB (s)</th><th>Action</th>
       </tr>
-      {''.join(rows) if rows else '<tr><td colspan="12">No workers have registered yet.</td></tr>'}
+      <tr><td colspan="12">Loading...</td></tr>
     </table>
     <button class="kill-all-btn" onclick="killAll()">Kill ALL Workers</button>
     <span id="status-msg"></span>
@@ -2047,6 +2016,121 @@ async def dashboard():
 
     <script>
         const refreshSeconds = {refresh};
+
+        document.addEventListener("DOMContentLoaded", () => {{
+            updateDashboard();
+        }});
+
+        async function updateDashboard() {{
+            try {{
+                const resp = await fetch('/health');
+                if (!resp.ok) return;
+                const data = await resp.json();
+
+                // Update header stats
+                const onlineCount = data.workers.filter(w => w.online).length;
+                const sub = document.querySelector('.sub');
+                if (sub) {{
+                    sub.innerHTML = `${{onlineCount}}/${{data.workers.length}} workers online &middot; ` +
+                                    `total queue depth ${{data.queue_depth}} &middot; total in-flight ${{data.in_flight_jobs}}`;
+                }}
+
+                // Update table
+                const tbody = document.querySelector('table');
+                if (!tbody) return;
+
+                if (data.workers.length === 0) {{
+                    tbody.innerHTML = `
+                      <tr>
+                        <th>Worker ID</th><th>Online</th><th>Transport</th><th>Status</th>
+                        <th>Current Model</th><th>Context Size (n_ctx)</th><th>Known Models</th><th>In-Flight</th>
+                        <th>Queue</th><th>GPU</th><th>Last HB (s)</th><th>Action</th>
+                      </tr>
+                      <tr><td colspan="12">No workers have registered yet.</td></tr>
+                    `;
+                    return;
+                }}
+
+                // Keep the header
+                const headerHtml = `
+                  <tr>
+                    <th>Worker ID</th><th>Online</th><th>Transport</th><th>Status</th>
+                    <th>Current Model</th><th>Context Size (n_ctx)</th><th>Known Models</th><th>In-Flight</th>
+                    <th>Queue</th><th>GPU</th><th>Last HB (s)</th><th>Action</th>
+                  </tr>
+                `;
+
+                let rowsHtml = '';
+                const sortedWorkers = data.workers.sort((a, b) => a.worker_id.localeCompare(b.worker_id));
+
+                for (const snap of sortedWorkers) {{
+                    const statusClass = snap.online ? "ok" : "bad";
+                    const gpu = snap.gpu_stats || {{}};
+                    const gpuStr = gpu.total_mb ? `${{gpu.used_mb || '?'}}/${{gpu.total_mb}} MB (${{gpu.utilization_percent || '?'}}%)` : "—";
+                    const nCtxStr = snap.n_ctx ? snap.n_ctx.toLocaleString() : "—";
+                    const wid = snap.worker_id;
+                    const knownModels = snap.known_models.join(', ') || '(none reported yet)';
+
+                    // We need to preserve the input value if it's currently focused or has a value
+                    let currentInputValue = '';
+                    const existingInput = document.getElementById(`ctx-input-${{wid}}`);
+                    if (existingInput) {{
+                        currentInputValue = existingInput.value;
+                    }}
+
+                    rowsHtml += `
+                      <tr class="worker-row" onclick="showDetail('${{wid}}')">
+                        <td>${{wid}}</td>
+                        <td class="${{statusClass}}">${{snap.online}}</td>
+                        <td>${{snap.transport}}</td>
+                        <td>${{snap.status}}</td>
+                        <td>${{snap.current_model || '—'}}</td>
+                        <td onclick="event.stopPropagation()">
+                          <input type="number" class="ctx-input" id="ctx-input-${{wid}}"
+                                 placeholder="${{nCtxStr}}" min="1" step="1" value="${{currentInputValue}}" />
+                          <button class="ctx-btn" onclick="setContext('${{wid}}')">Set</button>
+                        </td>
+                        <td>${{knownModels}}</td>
+                        <td>${{snap.in_flight_jobs}}</td>
+                        <td>${{snap.queue_depth}}</td>
+                        <td>${{gpuStr}}</td>
+                        <td>${{snap.last_heartbeat_age_seconds !== null ? snap.last_heartbeat_age_seconds : 'null'}}</td>
+                        <td><button class="kill-btn" onclick="event.stopPropagation(); killWorker('${{wid}}')">Kill</button></td>
+                      </tr>
+                    `;
+                }}
+
+                // Determine what has focus
+                const activeElement = document.activeElement;
+                let activeId = null;
+                let selectionStart = null;
+                let selectionEnd = null;
+                if (activeElement && activeElement.tagName === 'INPUT') {{
+                    activeId = activeElement.id;
+                    try {{
+                        selectionStart = activeElement.selectionStart;
+                        selectionEnd = activeElement.selectionEnd;
+                    }} catch (e) {{}}
+                }}
+
+                tbody.innerHTML = headerHtml + rowsHtml;
+
+                // Restore focus
+                if (activeId) {{
+                    const restoredInput = document.getElementById(activeId);
+                    if (restoredInput) {{
+                        restoredInput.focus();
+                        try {{
+                            if (selectionStart !== null && selectionEnd !== null) {{
+                                restoredInput.setSelectionRange(selectionStart, selectionEnd);
+                            }}
+                        }} catch (e) {{}}
+                    }}
+                }}
+            }} catch (e) {{
+                console.error("Dashboard update failed:", e);
+            }}
+        }}
 
         async function killWorker(workerId) {{
             if (!confirm('Kill worker "' + workerId + '"? This empties its entire ' +
@@ -2066,7 +2150,7 @@ async def dashboard():
                     return;
                 }}
                 msg.textContent = 'Killed ' + workerId + ' (' + data.jobs_cancelled + ' jobs cancelled).';
-                setTimeout(() => location.reload(), 800);
+                await updateDashboard();
             }} catch (e) {{
                 msg.textContent = 'Request failed: ' + e;
             }}
@@ -2080,8 +2164,8 @@ async def dashboard():
                 return;
             }}
             if (!confirm('Reload worker "' + workerId + '" with n_ctx=' + nCtx + '? ' +
-                         'This hard-kills its runner subprocess (aborting any job it is ' +
-                         'currently running) and reloads the model with the new context size.')) {{
+                         'This will safely finish any job it is currently running, ' +
+                         'then reload the model with the new context size.')) {{
                 return;
             }}
             const msg = document.getElementById('status-msg');
@@ -2098,7 +2182,8 @@ async def dashboard():
                     return;
                 }}
                 msg.textContent = 'Context size for ' + workerId + ' set to ' + nCtx + '.';
-                setTimeout(() => location.reload(), 800);
+                input.value = ''; // clear input on success
+                await updateDashboard();
             }} catch (e) {{
                 msg.textContent = 'Request failed: ' + e;
             }}
@@ -2116,7 +2201,7 @@ async def dashboard():
                 const resp = await fetch('/kill-all');
                 const data = await resp.json();
                 msg.textContent = 'Killed all workers (' + data.jobs_cancelled + ' jobs cancelled).';
-                setTimeout(() => location.reload(), 800);
+                await updateDashboard();
             }} catch (e) {{
                 msg.textContent = 'Request failed: ' + e;
             }}
@@ -2213,13 +2298,12 @@ async def dashboard():
             }}
         }}
 
-        // JS-driven refresh instead of <meta refresh> so an in-flight kill
-        // action's confirm()/status message doesn't get yanked away by an
-        // unconditional page reload firing mid-click -- and so the detail
-        // dialog (which polls independently every second) doesn't get
-        // wiped out by a full-page reload while someone's actively
-        // inspecting a worker's stream diagnostics.
-        setTimeout(() => {{ if (!detailOpen) location.reload(); }}, refreshSeconds * 1000);
+        // Poll for updates without reloading the page so user input isn't lost
+        setInterval(() => {{
+            if (!detailOpen) {{
+                updateDashboard();
+            }}
+        }}, refreshSeconds * 1000);
     </script>
     </body></html>
     """
