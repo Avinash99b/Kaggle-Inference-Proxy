@@ -214,6 +214,148 @@ export function useListAccounts<TData = Awaited<ReturnType<typeof listAccounts>>
 
 
 
+export const getRefreshAllAccountsUrl = () => {
+
+
+
+
+  return `/api/accounts/refresh`
+}
+
+/**
+ * @summary Force refresh all accounts
+ */
+export const refreshAllAccounts = async ( options?: RequestInit): Promise<StopResult> => {
+
+  return customFetch<StopResult>(getRefreshAllAccountsUrl(),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+
+export const getRefreshAllAccountsMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshAllAccounts>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof refreshAllAccounts>>, TError,void, TContext> => {
+
+const mutationKey = ['refreshAllAccounts'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof refreshAllAccounts>>, void> = () => {
+
+
+          return  refreshAllAccounts(requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RefreshAllAccountsMutationResult = NonNullable<Awaited<ReturnType<typeof refreshAllAccounts>>>
+
+    export type RefreshAllAccountsMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Force refresh all accounts
+ */
+export const useRefreshAllAccounts = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshAllAccounts>>, TError,void, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof refreshAllAccounts>>,
+        TError,
+        void,
+        TContext
+      > => {
+      return useMutation(getRefreshAllAccountsMutationOptions(options));
+    }
+
+export const getRefreshAccountUrl = (accountId: string,) => {
+
+
+
+
+  return `/api/accounts/${accountId}/refresh`
+}
+
+/**
+ * @summary Force refresh a single account
+ */
+export const refreshAccount = async (accountId: string, options?: RequestInit): Promise<StopResult> => {
+
+  return customFetch<StopResult>(getRefreshAccountUrl(accountId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+
+export const getRefreshAccountMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshAccount>>, TError,{accountId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof refreshAccount>>, TError,{accountId: string}, TContext> => {
+
+const mutationKey = ['refreshAccount'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof refreshAccount>>, {accountId: string}> = (props) => {
+          const {accountId} = props ?? {};
+
+          return  refreshAccount(accountId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RefreshAccountMutationResult = NonNullable<Awaited<ReturnType<typeof refreshAccount>>>
+
+    export type RefreshAccountMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Force refresh a single account
+ */
+export const useRefreshAccount = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshAccount>>, TError,{accountId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof refreshAccount>>,
+        TError,
+        {accountId: string},
+        TContext
+      > => {
+      return useMutation(getRefreshAccountMutationOptions(options));
+    }
+
 export const getListDeploymentsUrl = () => {
 
 

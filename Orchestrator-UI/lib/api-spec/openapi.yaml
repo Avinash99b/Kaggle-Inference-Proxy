@@ -1,169 +1,218 @@
 openapi: 3.1.0
 info:
-  # Do not change the title, if the title changes, the import paths will be broken
   title: Api
   version: 0.1.0
-  description: Orchestrator Dashboard API — proxies to the remote orchestrator
+  description: "Orchestrator Dashboard API \u2014 proxies to the remote orchestrator"
 servers:
-  - url: /api
-    description: Base API path
+- url: /api
+  description: Base API path
 tags:
-  - name: health
-    description: Health operations
-  - name: accounts
-    description: Kaggle account management
-  - name: deployments
-    description: Model deployment management
-  - name: models
-    description: Model file listing
-
+- name: health
+  description: Health operations
+- name: accounts
+  description: Kaggle account management
+- name: deployments
+  description: Model deployment management
+- name: models
+  description: Model file listing
 paths:
   /healthz:
     get:
       operationId: healthCheck
-      tags: [health]
+      tags:
+      - health
       summary: Health check
       description: Returns server health status
       responses:
-        "200":
+        '200':
           description: Healthy
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/HealthStatus"
-
+                $ref: '#/components/schemas/HealthStatus'
   /accounts:
     get:
       operationId: listAccounts
-      tags: [accounts]
+      tags:
+      - accounts
       summary: List all Kaggle accounts
       description: Returns all Kaggle accounts with GPU quota information
       responses:
-        "200":
+        '200':
           description: List of accounts
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AccountsResponse"
-        "502":
+                $ref: '#/components/schemas/AccountsResponse'
+        '502':
           description: Orchestrator unreachable
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
+                $ref: '#/components/schemas/ErrorResponse'
+  /accounts/refresh:
+    post:
+      operationId: refreshAllAccounts
+      tags:
+      - accounts
+      summary: Force refresh all accounts
+      responses:
+        '200':
+          description: Refreshing started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopResult'
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /accounts/{accountId}/refresh:
+    post:
+      operationId: refreshAccount
+      tags:
+      - accounts
+      summary: Force refresh a single account
+      parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Refreshing started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StopResult'
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /deployments:
     get:
       operationId: listDeployments
-      tags: [deployments]
+      tags:
+      - deployments
       summary: List all active deployments
       description: Returns all model deployments with their current status
       responses:
-        "200":
+        '200':
           description: List of deployments
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/DeploymentsResponse"
-        "502":
+                $ref: '#/components/schemas/DeploymentsResponse'
+        '502':
           description: Orchestrator unreachable
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: '#/components/schemas/ErrorResponse'
     post:
       operationId: createDeployment
-      tags: [deployments]
+      tags:
+      - deployments
       summary: Deploy a model to a Kaggle account
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/DeploymentInput"
+              $ref: '#/components/schemas/DeploymentInput'
       responses:
-        "200":
+        '200':
           description: Deployment created
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/DeploymentResult"
-        "400":
+                $ref: '#/components/schemas/DeploymentResult'
+        '400':
           description: Invalid request
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "502":
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
           description: Orchestrator unreachable
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
+                $ref: '#/components/schemas/ErrorResponse'
   /deployments/{deploymentId}:
     delete:
       operationId: stopDeployment
-      tags: [deployments]
+      tags:
+      - deployments
       summary: Stop a deployment
       parameters:
-        - name: deploymentId
-          in: path
-          required: true
-          schema:
-            type: string
+      - name: deploymentId
+        in: path
+        required: true
+        schema:
+          type: string
       responses:
-        "200":
+        '200':
           description: Deployment stopped
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StopResult"
-        "404":
+                $ref: '#/components/schemas/StopResult'
+        '404':
           description: Deployment not found
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "502":
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
           description: Orchestrator unreachable
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
+                $ref: '#/components/schemas/ErrorResponse'
   /models/list-files:
     get:
       operationId: listModelFiles
-      tags: [models]
+      tags:
+      - models
       summary: List GGUF files in a Hugging Face model repo
       parameters:
-        - name: repo
-          in: query
-          required: true
-          schema:
-            type: string
-          description: HuggingFace repo ID, e.g. "Qwen/Qwen3-8B-GGUF"
+      - name: repo
+        in: query
+        required: true
+        schema:
+          type: string
+        description: HuggingFace repo ID, e.g. "Qwen/Qwen3-8B-GGUF"
       responses:
-        "200":
+        '200':
           description: List of GGUF files in the repo
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ModelFilesResponse"
-        "400":
+                $ref: '#/components/schemas/ModelFilesResponse'
+        '400':
           description: Invalid repo
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "502":
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
           description: Orchestrator unreachable
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
+                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     HealthStatus:
@@ -172,16 +221,14 @@ components:
         status:
           type: string
       required:
-        - status
-
+      - status
     ErrorResponse:
       type: object
       properties:
         error:
           type: string
       required:
-        - error
-
+      - error
     Account:
       type: object
       properties:
@@ -202,25 +249,23 @@ components:
         has_deployment:
           type: boolean
       required:
-        - account_id
-        - username
-        - gpu_quota_total_seconds
-        - gpu_quota_used_seconds
-        - gpu_quota_remaining_seconds
-        - gpu_quota_refresh_time
-        - last_quota_update
-        - has_deployment
-
+      - account_id
+      - username
+      - gpu_quota_total_seconds
+      - gpu_quota_used_seconds
+      - gpu_quota_remaining_seconds
+      - gpu_quota_refresh_time
+      - last_quota_update
+      - has_deployment
     AccountsResponse:
       type: object
       properties:
         accounts:
           type: array
           items:
-            $ref: "#/components/schemas/Account"
+            $ref: '#/components/schemas/Account'
       required:
-        - accounts
-
+      - accounts
     Deployment:
       type: object
       properties:
@@ -235,36 +280,55 @@ components:
         model_name:
           type: string
         notebook_url:
-          type: ["string", "null"]
+          type:
+          - string
+          - 'null'
         status:
           type: string
-          enum: [created, running, stopped, error]
+          enum:
+          - created
+          - running
+          - stopped
+          - error
         created_at:
           type: number
         started_at:
-          type: ["number", "null"]
+          type:
+          - number
+          - 'null'
         error_message:
-          type: ["string", "null"]
+          type:
+          - string
+          - 'null'
+        notebook_status:
+          type: string
+          enum:
+          - created
+          - running
+          - stopped
+          - error
+          - queued
+          - completed
+        quota_reserved_seconds:
+          type: number
       required:
-        - deployment_id
-        - account_id
-        - model_repo
-        - model_file
-        - model_name
-        - notebook_url
-        - status
-        - created_at
-
+      - deployment_id
+      - account_id
+      - model_repo
+      - model_file
+      - model_name
+      - notebook_url
+      - status
+      - created_at
     DeploymentsResponse:
       type: object
       properties:
         deployments:
           type: array
           items:
-            $ref: "#/components/schemas/Deployment"
+            $ref: '#/components/schemas/Deployment'
       required:
-        - deployments
-
+      - deployments
     DeploymentInput:
       type: object
       properties:
@@ -279,12 +343,11 @@ components:
         estimated_quota_hours:
           type: number
       required:
-        - account_id
-        - model_repo
-        - model_file
-        - model_name
-        - estimated_quota_hours
-
+      - account_id
+      - model_repo
+      - model_file
+      - model_name
+      - estimated_quota_hours
     DeploymentResult:
       type: object
       properties:
@@ -293,25 +356,27 @@ components:
         account_id:
           type: string
         notebook_url:
-          type: ["string", "null"]
+          type:
+          - string
+          - 'null'
         status:
           type: string
         worker_id:
-          type: ["string", "null"]
+          type:
+          - string
+          - 'null'
       required:
-        - deployment_id
-        - account_id
-        - notebook_url
-        - status
-
+      - deployment_id
+      - account_id
+      - notebook_url
+      - status
     StopResult:
       type: object
       properties:
         status:
           type: string
       required:
-        - status
-
+      - status
     ModelFilesResponse:
       type: object
       properties:
@@ -322,5 +387,5 @@ components:
           items:
             type: string
       required:
-        - repo
-        - files
+      - repo
+      - files

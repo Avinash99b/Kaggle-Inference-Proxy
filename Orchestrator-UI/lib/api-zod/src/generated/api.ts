@@ -36,6 +36,26 @@ export const ListAccountsResponse = zod.object({
 
 
 /**
+ * @summary Force refresh all accounts
+ */
+export const RefreshAllAccountsResponse = zod.object({
+  "status": zod.string()
+})
+
+
+/**
+ * @summary Force refresh a single account
+ */
+export const RefreshAccountParams = zod.object({
+  "accountId": zod.coerce.string()
+})
+
+export const RefreshAccountResponse = zod.object({
+  "status": zod.string()
+})
+
+
+/**
  * Returns all model deployments with their current status
  * @summary List all active deployments
  */
@@ -50,7 +70,9 @@ export const ListDeploymentsResponse = zod.object({
   "status": zod.enum(['created', 'running', 'stopped', 'error']),
   "created_at": zod.number(),
   "started_at": zod.number().nullish(),
-  "error_message": zod.string().nullish()
+  "error_message": zod.string().nullish(),
+  "notebook_status": zod.enum(['created', 'running', 'stopped', 'error', 'queued', 'completed']).optional(),
+  "quota_reserved_seconds": zod.number().optional()
 }))
 })
 

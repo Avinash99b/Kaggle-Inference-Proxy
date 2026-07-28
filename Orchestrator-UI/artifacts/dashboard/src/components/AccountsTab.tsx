@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useListAccounts, useListDeployments } from '@workspace/api-client-react';
+import { useListAccounts, useListDeployments, useRefreshAllAccounts, useRefreshAccount } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { QuotaBar, formatSeconds } from './QuotaBar';
 import { Button } from '@/components/ui/button';
@@ -16,7 +16,7 @@ import {
 } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import { useQueryClient } from '@tanstack/react-query';
-import { getListAccountsQueryKey } from '@workspace/api-client-react';
+import { getListAccountsQueryKey, getListDeploymentsQueryKey } from '@workspace/api-client-react';
 import { cn } from '@/lib/utils';
 import { useLiveClock } from '@/hooks/useLiveClock';
 import { useSettings } from '@/context/SettingsContext';
@@ -90,13 +90,33 @@ function SessionCell({ deployment }: SessionCellProps) {
 // ---------------------------------------------------------------------------
 
 export function AccountsTab() {
-  const { data, isLoading, isFetching } = useListAccounts({ query: { refetchInterval: 10000 } });
-  const { data: deploymentsData } = useListDeployments({ query: { refetchInterval: 10000 } });
+  const { data, isLoading, isFetching } = useListAccounts({ query: { refetchInterval: 10000, queryKey: getListAccountsQueryKey() } });
+  const { data: deploymentsData } = useListDeployments({ query: { refetchInterval: 10000, queryKey: getListDeploymentsQueryKey() } });
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
-  const handleRefresh = () => {
-    queryClient.invalidateQueries({ queryKey: getListAccountsQueryKey() });
+  const refreshAllAccounts = useRefreshAllAccounts();
+  const refreshAccount = useRefreshAccount();
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const [refreshingAccount, setRefreshingAccount] = useState<string | null>(null);
+
+  const handleRefresh = async () => {
+    setRefreshingAll(true);
+    try {
+      await refreshAllAccounts.mutateAsync();
+      queryClient.invalidateQueries({ queryKey: getListAccountsQueryKey() });
+    } finally {
+      setRefreshingAll(false);
+    }
+  };
+
+  const handleRefreshAccount = async (accountId: string) => {
+    setRefreshingAccount(accountId);
+    try {
+      await refreshAccount.mutateAsync({ accountId });
+    } finally {
+      setRefreshingAccount(null);
+    }
   };
 
   const sortedAccounts = data?.accounts
@@ -125,10 +145,10 @@ export function AccountsTab() {
           variant="outline"
           size="sm"
           onClick={handleRefresh}
-          disabled={isFetching}
+          disabled={isFetching || refreshingAll}
           data-testid="button-refresh-accounts"
         >
-          <RefreshCw className={cn('w-4 h-4 mr-2', isFetching && 'animate-spin')} />
+          <RefreshCw className={cn('w-4 h-4 mr-2', (isFetching || refreshingAll) && 'animate-spin')} />
           Refresh Now
         </Button>
       </div>
@@ -156,7 +176,7 @@ export function AccountsTab() {
                   {hasAnySessions && <TableCell><Skeleton className="h-5 w-28" /></TableCell>}
                   <TableCell><Skeleton className="h-5 w-12" /></TableCell>
                   <TableCell><Skeleton className="h-5 w-32" /></TableCell>
-                  <TableCell className="text-right"><Skeleton className="h-8 w-24 ml-auto" /></TableCell>
+                  <TableCell className="text-right space-x-2 flex justify-end"><Skeleton className="h-8 w-8" /><Skeleton className="h-8 w-32" /></TableCell>
                 </TableRow>
               ))
             ) : sortedAccounts.length === 0 ? (
@@ -218,7 +238,17 @@ export function AccountsTab() {
                       />
                     </TableCell>
 
-                    <TableCell className="text-right">
+                    <TableCell className="text-right space-x-2 flex justify-end items-center">
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                        onClick={() => handleRefreshAccount(account.account_id)}
+                        disabled={refreshingAccount === account.account_id || refreshingAll}
+                        title="Refresh account quota"
+                      >
+                        <RefreshCw className={cn('w-4 h-4', (refreshingAccount === account.account_id) && 'animate-spin')} />
+                      </Button>
                       <Button
                         size="sm"
                         variant="secondary"

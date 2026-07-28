@@ -50,7 +50,7 @@ function isDefaultVisible(dep: { notebook_status?: string | null; status?: strin
 }
 
 export function DeploymentsTab() {
-  const { data, isLoading, isFetching } = useListDeployments({ query: { refetchInterval: 10000 } });
+  const { data, isLoading, isFetching } = useListDeployments({ query: { refetchInterval: 10000, queryKey: getListDeploymentsQueryKey() } });
   const stopDeployment = useStopDeployment();
   const { invalidateAll } = useQueryInvalidation();
   const { toast } = useToast();
@@ -72,7 +72,7 @@ export function DeploymentsTab() {
         toast({
           variant: 'destructive',
           title: 'Failed to stop deployment',
-          description: error.error || 'Unknown error occurred',
+          description: String(error) || 'Unknown error occurred',
         });
       },
     });

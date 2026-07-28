@@ -10,6 +10,7 @@ export * from './account';
 export * from './accountsResponse';
 export * from './deployment';
 export * from './deploymentInput';
+export * from './deploymentNotebookStatus';
 export * from './deploymentResult';
 export * from './deploymentsResponse';
 export * from './deploymentStatus';
