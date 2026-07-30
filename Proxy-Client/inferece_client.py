@@ -70,6 +70,7 @@ enabled):
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import gc
 import hashlib
@@ -1104,6 +1105,19 @@ class PersistentRunner:
             self._kill_flag = False
             self._current_job_id = None
             proc = self.proc
+            self._stderr_buffer = collections.deque(maxlen=1000)
+
+            def _drain_stderr(stderr_pipe, buffer):
+                try:
+                    for line in stderr_pipe:
+                        buffer.append(line.rstrip())
+                except Exception:
+                    pass
+
+            self._stderr_thread = threading.Thread(
+                target=_drain_stderr, args=(proc.stderr, self._stderr_buffer), daemon=True
+            )
+            self._stderr_thread.start()
 
         vram_cfg = CONFIG.get("vram_management", {})
         load_req = {
@@ -1345,7 +1359,31 @@ class PersistentRunner:
             # Subprocess died without reporting anything and we didn't kill
             # it ourselves -- treat as a crash, tear down so the next job
             # gets a fresh (working) process instead of reusing a dead pipe.
-            logger.error("Runner subprocess for job %s exited unexpectedly with no result.", job_id)
+            exit_code = proc.poll()
+            if exit_code is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                    exit_code = proc.returncode
+                except Exception:
+                    pass
+
+            signal_name = ""
+            if exit_code is not None and exit_code < 0:
+                import signal
+                try:
+                    signal_name = signal.Signals(-exit_code).name
+                except Exception:
+                    signal_name = f"SIG{-exit_code}"
+
+            gpu_stats = aggregate_gpu_stats()
+            err_output = "\n".join(self._stderr_buffer)
+            logger.error(
+                "\nRunner crashed.\n\nWorker: %s\nPID: %s\nExit code: %s\nSignal: %s\nCurrent model: %s\nCurrent request: %s\nGPU: %.2f/%.2f GB used\nRuntime: %.2fs\nPeak memory: N/A\nstderr:\n%s\nstdout:\n\nPython traceback:\nRestart scheduled: yes",
+                CONFIG["worker_id"], proc.pid, exit_code, signal_name, MODELS.target_model_id, job_id,
+                gpu_stats["used_mb"] / 1024, gpu_stats["total_mb"] / 1024,
+                0.0, err_output
+            )
             self._teardown(reason="crashed")
             return {"error": "inference_error: runner process crashed unexpectedly"}
         finally:

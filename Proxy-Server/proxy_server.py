@@ -320,7 +320,9 @@ class Job:
     worker_id: Optional[str] = None            # which worker this job was routed to
     created_at: float = field(default_factory=time.time)
     timeout: float = 300.0
-    future: "asyncio.Future" = field(default_factory=lambda: asyncio.get_event_loop().create_future())
+    done_event: "asyncio.Event" = field(default_factory=asyncio.Event)
+    result: "Optional[dict]" = None
+    error: "Optional[Exception]" = None
     delivered: bool = False
     delivered_at: Optional[float] = None
     last_activity_at: Optional[float] = None   # refreshed on every streamed token
@@ -400,7 +402,7 @@ class Job:
             "delivered_age_seconds": age(self.delivered_at),
             "last_activity_at": self.last_activity_at,
             "last_activity_age_seconds": age(self.last_activity_at),
-            "done": self.future.done(),
+            "done": self.done_event.is_set(),
             "abandoned": self.abandoned,
             "cancel_requested": self.cancel_requested,
             # True once the SSE StreamingResponse actually took over this
@@ -792,9 +794,9 @@ class WorkerRegistry:
         """
         interval = CONFIG.get("client_disconnect_check_interval_seconds", 1.0)
         try:
-            while not job.future.done() and not job.abandoned:
+            while not job.done_event.is_set() and not job.abandoned:
                 await asyncio.sleep(interval)
-                if job.future.done():
+                if job.done_event.is_set():
                     return
                 if job.stream_response_active:
                     # The SSE generator now owns request's receive()
@@ -824,12 +826,12 @@ class WorkerRegistry:
                         job.id, worker.worker_id)
                     await self.cancel_job_on_worker(
                         worker, job, "no return path: client disconnected")
-                    if job.stream_queue is not None and not job.future.done():
+                    if job.stream_queue is not None and not job.done_event.is_set():
                         await job.stream_queue.put({"error": "client disconnected"})
                         await job.stream_queue.put(None)
-                    if not job.future.done():
-                        job.future.set_exception(
-                            RuntimeError("client disconnected: no return path for job output"))
+                    if not job.done_event.is_set():
+                        job.error = RuntimeError("client disconnected: no return path for job output")
+                        job.done_event.set()
                         worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
                     return
         except asyncio.CancelledError:
@@ -858,7 +860,7 @@ class WorkerRegistry:
             except asyncio.QueueEmpty:
                 return None
             job = worker.jobs.get(job_id)
-            if job is None or job.future.done():
+            if job is None or job.done_event.is_set():
                 continue
             if job.abandoned:
                 logger.info("Dropping queued job %s before delivery: no live return path.", job_id)
@@ -884,7 +886,7 @@ class WorkerRegistry:
             except asyncio.TimeoutError:
                 return None
             job = worker.jobs.get(job_id)
-            if job is None or job.future.done():
+            if job is None or job.done_event.is_set():
                 continue
             if job.abandoned:
                 logger.info("Dropping queued job %s before delivery: no live return path.", job_id)
@@ -904,12 +906,14 @@ class WorkerRegistry:
     def complete(self, worker: WorkerState, job_id: str, result: Optional[dict],
                  error: Optional[str]) -> bool:
         job = worker.jobs.get(job_id)
-        if job is None or job.future.done():
+        if job is None or job.done_event.is_set():
             return False  # unknown or duplicate delivery -- ignore safely
         if error:
-            job.future.set_exception(RuntimeError(error))
+            job.error = RuntimeError(error)
+            job.done_event.set()
         else:
-            job.future.set_result(result)
+            job.result = result
+            job.done_event.set()
         worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
         if worker.pending_cancel_job_id == job_id:
             worker.pending_cancel_job_id = None
@@ -941,7 +945,7 @@ class WorkerRegistry:
         result -- if the worker is even still computing it -- will never be
         read by anyone. Requeued jobs are NOT cancelled: they haven't been
         given up on, they're being retried on the same worker."""
-        if job.future.done():
+        if job.done_event.is_set():
             return
         # A streaming job that has already sent tokens to the client cannot
         # be safely retried (the client already received a partial
@@ -951,7 +955,8 @@ class WorkerRegistry:
                          job.id, worker.worker_id, reason)
             await job.stream_queue.put({"error": reason})
             await job.stream_queue.put(None)
-            job.future.set_exception(RuntimeError(reason))
+            job.error = RuntimeError(reason)
+            job.done_event.set()
             worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
             await self.cancel_job_on_worker(worker, job, reason)
             return
@@ -966,7 +971,8 @@ class WorkerRegistry:
         else:
             logger.error("Failing job %s on worker '%s' permanently: %s",
                          job.id, worker.worker_id, reason)
-            job.future.set_exception(RuntimeError(reason))
+            job.error = RuntimeError(reason)
+            job.done_event.set()
             worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
             await self.cancel_job_on_worker(worker, job, reason)
 
@@ -993,13 +999,14 @@ class WorkerRegistry:
         cancelled."""
         cancelled = 0
         for job in list(worker.jobs.values()):
-            if job.future.done():
+            if job.done_event.is_set():
                 continue
             job.abandoned = True
             if job.stream_queue is not None:
                 await job.stream_queue.put({"error": reason})
                 await job.stream_queue.put(None)
-            job.future.set_exception(RuntimeError(reason))
+            job.error = RuntimeError(reason)
+            job.done_event.set()
             if job.liveness_task is not None and not job.liveness_task.done():
                 job.liveness_task.cancel()
             cancelled += 1
@@ -1366,17 +1373,15 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     job.stream_response_active = True
 
     async def abandon(reason: str) -> None:
-        if job.future.done():
+        if job.done_event.is_set():
             return
         job.abandoned = True
         logger.info("No live return path for job %s (%s); marking abandoned and "
                     "halting on worker '%s'.", job.id, reason, worker.worker_id)
         await REGISTRY.cancel_job_on_worker(worker, job, f"no return path: {reason}")
         worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
-        try:
-            job.future.set_exception(RuntimeError(f"client disconnected: {reason}"))
-        except asyncio.InvalidStateError:
-            pass
+        job.error = RuntimeError(f"client disconnected: {reason}")
+        job.done_event.set()
 
     try:
         while True:
@@ -1526,7 +1531,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         # `finally` below skips its usual DONE sentinel in this case.
         exiting_via_generator_exit = True
         job.generator_exit_at = time.time()
-        if not job.future.done():
+        if not job.done_event.is_set():
             asyncio.create_task(abandon("generator closed"))
         raise
     finally:
@@ -1610,7 +1615,10 @@ async def run_job_and_wait(worker: WorkerState, kind: str, payload: dict,
     """
     job = await REGISTRY.submit_job(worker, kind, payload, stream=False, request=request)
     try:
-        result = await asyncio.wait_for(job.future, timeout=job.timeout)
+        result = await asyncio.wait_for(job.done_event.wait(), timeout=job.timeout)
+        if job.error:
+            raise job.error
+        result = job.result
     except asyncio.TimeoutError:
         await REGISTRY.cancel_job_on_worker(worker, job, "request_timeout_seconds elapsed")
         raise HTTPException(status_code=504, detail=openai_error(
@@ -2428,14 +2436,14 @@ async def worker_ws(websocket: WebSocket):
                 # return path, so an abandoned job falls out of this loop
                 # on the very next 0.2s tick rather than waiting out the
                 # full timeout window.
-                while not job.future.done():
+                while not job.done_event.is_set():
                     await asyncio.sleep(0.2)
                     if not w.is_online() or w.ws is not websocket:
                         break
                     last_activity = job.last_activity_at or job.delivered_at or time.time()
                     if time.time() - last_activity > job.timeout:
                         break
-                if not job.future.done():
+                if not job.done_event.is_set():
                     await REGISTRY.requeue_or_fail(w, job, "worker did not respond in time")
                 w.status = "idle"
 
@@ -2699,7 +2707,7 @@ async def watchdog_loop():
         now = time.time()
         for worker in REGISTRY.all_workers():
             for job in list(worker.jobs.values()):
-                if job.future.done():
+                if job.done_event.is_set():
                     continue
                 if job.delivered:
                     last_activity = job.last_activity_at or job.delivered_at or now
@@ -2755,10 +2763,10 @@ async def watchdog_loop():
                                     {"error": "stream generator stalled (no activity)"})
                                 await job.stream_queue.put(None)
                             try:
-                                job.future.set_exception(
-                                    RuntimeError("stream generator stalled: no ping or "
+                                job.error = RuntimeError("stream generator stalled: no ping or "
                                                  "token activity for "
-                                                 f"{stale_for:.0f}s"))
+                                                 f"{stale_for:.0f}s")
+                                job.done_event.set()
                             except asyncio.InvalidStateError:
                                 pass
                             worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
@@ -2768,7 +2776,8 @@ async def watchdog_loop():
                     if job.stream_queue is not None:
                         await job.stream_queue.put({"error": "timed out waiting in queue"})
                         await job.stream_queue.put(None)
-                    job.future.set_exception(RuntimeError("timed out waiting in queue"))
+                    job.error = RuntimeError("timed out waiting in queue")
+                    job.done_event.set()
                     worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
                     await REGISTRY.cancel_job_on_worker(worker, job, "timed out waiting in queue")
             # A worker whose heartbeat has gone stale (e.g. a long-poll
