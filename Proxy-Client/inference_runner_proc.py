@@ -105,12 +105,14 @@ def _emit(obj: dict) -> None:
 def _read_line() -> dict:
     """Read and parse one JSON line from stdin. Returns {} on EOF (parent
     closed the pipe / this process should exit)."""
-    raw = sys.stdin.readline()
-    if not raw:
-        return {}
-    raw = raw.strip()
-    if not raw:
-        return {}
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            return {}
+        raw = raw.strip()
+        if not raw:
+            continue
+        break
     return json.loads(raw)
 
 
