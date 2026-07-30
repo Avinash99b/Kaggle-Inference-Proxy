@@ -665,7 +665,7 @@ class WorkerRegistry:
             1
             for w in self.workers.values()
             for j in w.jobs.values()
-            if not j.future.done()
+            if not j.done_event.is_set()
         )
 
     def score_worker(self, worker: WorkerState) -> Tuple[float, float, float, int]:
@@ -787,7 +787,7 @@ class WorkerRegistry:
         started running and therefore Starlette's own listener now owns
         this request's receive() channel), this loop MUST stop calling
         request.is_disconnected() entirely and fall back to a read-only
-        wait on job.future -- detection during active streaming is left
+        wait on job.done_event -- detection during active streaming is left
         entirely to real_stream_generator's own keepalive-ping/
         GeneratorExit signals, which no longer have a competing consumer
         stealing their messages.
@@ -802,7 +802,7 @@ class WorkerRegistry:
                     # The SSE generator now owns request's receive()
                     # channel exclusively. Don't touch is_disconnected()
                     # -- just keep idling so we're still around to react
-                    # if job.future resolves (e.g. the generator's own
+                    # if job.done_event resolves (e.g. the generator's own
                     # ping/GeneratorExit path abandons the job), and loop
                     # back to sleep otherwise.
                     continue
@@ -985,7 +985,7 @@ class WorkerRegistry:
         then; if it doesn't come back within that window,
         cancel_all_jobs_for_worker() below will cancel those too and the
         worker will be removed entirely."""
-        in_flight = [j for j in worker.jobs.values() if not j.future.done() and j.delivered]
+        in_flight = [j for j in worker.jobs.values() if not j.done_event.is_set() and j.delivered]
         for job in in_flight:
             await self.requeue_or_fail(worker, job, reason)
 
@@ -1116,7 +1116,7 @@ class WorkerRegistry:
         now = time.time()
         for w in self.workers.values():
             stale = [jid for jid, j in w.jobs.items()
-                     if j.future.done() and (now - j.created_at) > max_age]
+                     if j.done_event.is_set() and (now - j.created_at) > max_age]
             for jid in stale:
                 del w.jobs[jid]
 
@@ -1130,7 +1130,7 @@ class WorkerRegistry:
         version of the same idea, called on-demand from the detail
         endpoint so the dialog never shows more than a handful of stale
         past jobs for a long-running worker)."""
-        finished = [j for j in worker.jobs.values() if j.future.done()]
+        finished = [j for j in worker.jobs.values() if j.done_event.is_set()]
         if len(finished) <= keep:
             return
         finished.sort(key=lambda j: j.created_at, reverse=True)
@@ -1609,7 +1609,7 @@ async def run_job_and_wait(worker: WorkerState, kind: str, payload: dict,
     lifetime, including however long it sits queued before a worker ever
     picks it up. The moment it sees the client is gone, it marks the job
     abandoned, cancels it on the worker if already delivered, and resolves
-    job.future with an exception -- which is exactly what unblocks the
+    job.done_event with an exception -- which is exactly what unblocks the
     await below. This function just needs to translate that outcome into
     an HTTP response.
     """
@@ -2431,7 +2431,7 @@ async def worker_ws(websocket: WebSocket):
                 # rolling (based on last_activity_at) rather than a single
                 # fixed deadline, so a long but actively-streaming
                 # generation doesn't get killed just for taking a while.
-                # Note: job.liveness_task resolves job.future immediately
+                # Note: job.liveness_task resolves job.done_event immediately
                 # (not after job.timeout) the moment it detects no live
                 # return path, so an abandoned job falls out of this loop
                 # on the very next 0.2s tick rather than waiting out the
