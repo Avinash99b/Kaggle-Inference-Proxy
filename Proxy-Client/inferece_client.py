@@ -1330,7 +1330,7 @@ class PersistentRunner:
                     event = json.loads(raw_line)
                     etype = event.get("type")
                     if etype == "token" and on_token is not None:
-                        on_token(event.get("delta", "") or "", event.get("finish_reason"))
+                        on_token(event.get("delta", "") or "", event.get("finish_reason"), event.get("tool_calls"))
                     elif etype == "done":
                         result = event.get("result", {})
                         break
@@ -1469,7 +1469,19 @@ def build_chat_prompt_messages(messages: list) -> list:
     # GGUFs with a --clip_model_path/mmproj file). A text-only model will
     # typically just ignore or error on image blocks, same as any other
     # OpenAI-compatible server given a model that doesn't support vision.
-    return [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages]
+    ret = []
+    for m in messages:
+        msg = {"role": m.get("role", "user")}
+        if "content" in m:
+            msg["content"] = m["content"]
+        if "tool_calls" in m:
+            msg["tool_calls"] = m["tool_calls"]
+        if "tool_call_id" in m:
+            msg["tool_call_id"] = m["tool_call_id"]
+        if "name" in m:
+            msg["name"] = m["name"]
+        ret.append(msg)
+    return ret
 
 
 def build_gen_kwargs(payload: dict) -> dict:
@@ -1498,6 +1510,10 @@ def build_gen_kwargs(payload: dict) -> dict:
     )
     if params.get("seed") is not None:
         gen_kwargs["seed"] = params["seed"]
+    if params.get("tools") is not None:
+        gen_kwargs["tools"] = params["tools"]
+    if params.get("tool_choice") is not None:
+        gen_kwargs["tool_choice"] = params["tool_choice"]
     return gen_kwargs
 
 
@@ -1591,11 +1607,11 @@ def run_inference_streaming(payload: dict, job_id: str, on_token):
     start = time.time()
     token_count = 0
 
-    def _on_token(delta: str, finish_reason: Optional[str]) -> None:
+    def _on_token(delta: str, finish_reason: Optional[str], tool_calls: Optional[list] = None) -> None:
         nonlocal token_count
         if delta:
             token_count += 1
-        on_token(delta, finish_reason)
+        on_token(delta, finish_reason, tool_calls)
 
     try:
         outcome = RUNNER.run_job(job_id, job_dict, on_token=_on_token)
@@ -1739,9 +1755,11 @@ class ProxyClient:
         loop = self.loop
         stall_timeout = self.config["transport"].get("stream_token_stall_timeout_seconds", 120)
 
-        def on_token(delta: str, finish_reason: Optional[str]) -> None:
-            loop.call_soon_threadsafe(
-                queue.put_nowait, {"delta": delta, "finish_reason": finish_reason})
+        def on_token(delta: str, finish_reason: Optional[str], tool_calls: Optional[list] = None) -> None:
+            item = {"delta": delta, "finish_reason": finish_reason}
+            if tool_calls is not None:
+                item["tool_calls"] = tool_calls
+            loop.call_soon_threadsafe(queue.put_nowait, item)
 
         def worker_thread() -> None:
             try:
@@ -1800,10 +1818,13 @@ class ProxyClient:
                     return
                 if item.get("delta"):
                     completion_tokens += 1
-                await self._ws_send(ws, {
+                chunk = {
                     "type": "stream_chunk", "job_id": job_id,
                     "delta": item.get("delta", ""), "finish_reason": item.get("finish_reason"),
-                })
+                }
+                if "tool_calls" in item:
+                    chunk["tool_calls"] = item["tool_calls"]
+                await self._ws_send(ws, chunk)
         except Exception as e:
             logger.warning("Lost connection while streaming job %s: %s", job_id, e)
 

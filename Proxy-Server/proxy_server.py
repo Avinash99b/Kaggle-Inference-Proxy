@@ -1184,6 +1184,9 @@ if CONFIG["cors"].get("enabled"):
 
 
 def format_chat_completion(job_id: str, model: str, result: dict) -> dict:
+    msg = {"role": "assistant", "content": result.get("text", "")}
+    if "tool_calls" in result:
+        msg["tool_calls"] = result["tool_calls"]
     return {
         "id": f"chatcmpl-{job_id}",
         "object": "chat.completion",
@@ -1191,7 +1194,7 @@ def format_chat_completion(job_id: str, model: str, result: dict) -> dict:
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": result.get("text", "")},
+            "message": msg,
             "finish_reason": result.get("finish_reason", "stop"),
         }],
         "usage": result.get("usage", {
@@ -1260,6 +1263,9 @@ async def fake_sse_stream(final_chunk_builder):
 
 
 def to_stream_chat_chunk(job_id: str, model: str, result: dict) -> dict:
+    delta = {"role": "assistant", "content": result.get("text", "")}
+    if "tool_calls" in result:
+        delta["tool_calls"] = result["tool_calls"]
     return {
         "id": f"chatcmpl-{job_id}",
         "object": "chat.completion.chunk",
@@ -1267,7 +1273,7 @@ def to_stream_chat_chunk(job_id: str, model: str, result: dict) -> dict:
         "model": model,
         "choices": [{
             "index": 0,
-            "delta": {"role": "assistant", "content": result.get("text", "")},
+            "delta": delta,
             "finish_reason": result.get("finish_reason", "stop"),
         }],
     }
@@ -1463,6 +1469,8 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 else:
                     first = None
                 delta_obj = {"content": delta_text} if delta_text else {}
+                if "tool_calls" in item:
+                    delta_obj["tool_calls"] = item["tool_calls"]
                 chunk = {
                     "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
                     "created": int(time.time()), "model": model,
@@ -1570,7 +1578,7 @@ def normalize_generation_params(body: dict) -> dict:
             max_tokens = value
             break
 
-    return {
+    res = {
         "temperature": body.get("temperature", 0.8),
         "top_p": body.get("top_p", 0.95),
         "max_tokens": max_tokens,
@@ -1579,6 +1587,11 @@ def normalize_generation_params(body: dict) -> dict:
         "frequency_penalty": body.get("frequency_penalty", 0.0),
         "seed": body.get("seed"),
     }
+    if "tools" in body:
+        res["tools"] = body["tools"]
+    if "tool_choice" in body:
+        res["tool_choice"] = body["tool_choice"]
+    return res
 
 
 def route_or_503(model: str) -> WorkerState:
