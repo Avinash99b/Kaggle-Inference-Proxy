@@ -166,6 +166,10 @@ def run_job(llm, job: dict, job_id: str) -> None:
     )
     if job.get("seed") is not None:
         gen_kwargs["seed"] = job["seed"]
+    if "tools" in job:
+        gen_kwargs["tools"] = job["tools"]
+    if "tool_choice" in job:
+        gen_kwargs["tool_choice"] = job["tool_choice"]
 
     stream = bool(job.get("stream", False))
 
@@ -173,16 +177,21 @@ def run_job(llm, job: dict, job_id: str) -> None:
         if kind == "chat":
             out = llm.create_chat_completion(messages=job["messages"], **gen_kwargs)
             choice = out["choices"][0]
-            text = choice["message"]["content"]
+            text = choice["message"].get("content", "")
             finish_reason = choice.get("finish_reason", "stop")
+            tool_calls = choice["message"].get("tool_calls")
         else:
             out = llm(prompt=job["prompt"], **gen_kwargs)
             choice = out["choices"][0]
             text = choice["text"]
             finish_reason = choice.get("finish_reason", "stop")
+            tool_calls = None
         usage = out.get("usage", {})
+        res = {"text": text, "finish_reason": finish_reason, "usage": usage}
+        if tool_calls is not None:
+            res["tool_calls"] = tool_calls
         _emit({"type": "done", "job_id": job_id,
-               "result": {"text": text, "finish_reason": finish_reason, "usage": usage}})
+               "result": res})
         return
 
     completion_tokens = 0
@@ -192,11 +201,15 @@ def run_job(llm, job: dict, job_id: str) -> None:
             choice = chunk["choices"][0]
             delta = choice.get("delta", {}) or {}
             text = delta.get("content", "") or ""
+            tool_calls = delta.get("tool_calls")
             finish_reason = choice.get("finish_reason")
             if text:
                 completion_tokens += 1
-            if text or finish_reason:
-                _emit({"type": "token", "job_id": job_id, "delta": text, "finish_reason": finish_reason})
+            if text or tool_calls or finish_reason is not None:
+                token_res = {"type": "token", "job_id": job_id, "delta": text, "finish_reason": finish_reason}
+                if tool_calls:
+                    token_res["tool_calls"] = tool_calls
+                _emit(token_res)
     else:
         gen = llm(prompt=job["prompt"], stream=True, **gen_kwargs)
         for chunk in gen:

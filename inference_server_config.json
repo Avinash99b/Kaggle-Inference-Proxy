@@ -1,0 +1,57 @@
+{
+  "model_cache_dir": "/tmp/gguf_models",
+  "default_generation": {
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "max_tokens": null
+  },
+  "transport": {
+    "prefer_websocket": true,
+    "ws_path": "/worker/ws",
+    "heartbeat_interval_seconds": 5,
+    "ws_ping_interval_seconds": 30,
+    "ws_ping_timeout_seconds": 45,
+    "reconnect_initial_backoff_seconds": 2,
+    "reconnect_max_backoff_seconds": 60,
+    "ws_failure_threshold_before_poll_fallback": 3,
+    "poll_interval_seconds": 2,
+    "long_poll_wait_seconds": 40,
+    "stream_token_stall_timeout_seconds": 120
+  },
+  "download": {
+    "max_retries": 4,
+    "retry_backoff_seconds": 5
+  },
+  "disk_management": {
+    "enabled": true,
+    "safety_margin_gb": 2,
+    "min_free_space_gb": 5,
+    "monitor_interval_seconds": 30
+  },
+  "vram_management": {
+    "headroom_fraction": 0.05,
+    "min_n_ctx": 256,
+    "oom_shrink_factor": 0.75,
+    "max_oom_retries": 4,
+    "max_auto_n_ctx": 32768
+  },
+  "backend_build": {
+    "prefer_prebuilt_wheel": true,
+    "cmake_cuda_args": "-DGGML_CUDA=on"
+  },
+  "gpu": {
+    "attempt_dual_gpu_split": true,
+    "n_ctx": "max",
+    "n_batch": 512,
+    "n_threads": 0,
+    "n_gpu_layers": -1
+  },
+  "cancellation": {
+    "graceful_term_timeout_seconds": 2.0,
+    "job_lock_wait_timeout_seconds": 30
+  },
+  "logging": {
+    "level": "INFO",
+    "file": "/tmp/inference_server.log"
+  }
+}
