@@ -1184,9 +1184,10 @@ if CONFIG["cors"].get("enabled"):
 
 
 def format_chat_completion(job_id: str, model: str, result: dict) -> dict:
-    msg = {"role": "assistant", "content": result.get("text", "")}
-    if "tool_calls" in result:
-        msg["tool_calls"] = result["tool_calls"]
+    tool_calls = result.get("tool_calls")
+    msg = {"role": "assistant", "content": None if tool_calls else result.get("text", "")}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
     return {
         "id": f"chatcmpl-{job_id}",
         "object": "chat.completion",
@@ -1263,9 +1264,10 @@ async def fake_sse_stream(final_chunk_builder):
 
 
 def to_stream_chat_chunk(job_id: str, model: str, result: dict) -> dict:
-    delta = {"role": "assistant", "content": result.get("text", "")}
-    if "tool_calls" in result:
-        delta["tool_calls"] = result["tool_calls"]
+    tool_calls = result.get("tool_calls")
+    delta = {"role": "assistant", "content": None if tool_calls else result.get("text", "")}
+    if tool_calls:
+        delta["tool_calls"] = tool_calls
     return {
         "id": f"chatcmpl-{job_id}",
         "object": "chat.completion.chunk",
@@ -1554,6 +1556,27 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
 # --------------------------------------------------------------------------- #
 
 
+def extract_tool_call_fields(body: dict) -> dict:
+    """Pull 'tools', 'tool_choice', and 'parallel_tool_calls' out of an
+    incoming OpenAI-compatible request body, unchanged, for merging into
+    the job payload sent to a worker.
+
+    This proxy is intentionally model-agnostic about tool calling: it does
+    not validate, transform, or interpret these fields in any way -- it
+    only forwards whatever the client sent through to the worker, which is
+    the only layer of this stack that knows anything about a specific
+    model's tool-call text format (see inference_runner_proc.py). Only
+    keys actually present in the request are included, so a request with
+    no tool-calling fields at all produces an empty dict here and leaves
+    the job payload exactly as it was before tool-calling support existed.
+    """
+    fields = {}
+    for key in ("tools", "tool_choice", "parallel_tool_calls"):
+        if key in body:
+            fields[key] = body[key]
+    return fields
+
+
 def normalize_generation_params(body: dict) -> dict:
     """Pull out generation params, tolerant of the several different field
     names various client libraries/SDKs use for "how many tokens to
@@ -1722,6 +1745,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         payload = {
             "kind": "chat", "model": model, "messages": messages, "stream": True,
             "params": normalize_generation_params(body),
+            **extract_tool_call_fields(body),
         }
         job = await REGISTRY.submit_job(worker, "chat", payload, stream=True, request=request)
         return StreamingResponse(
@@ -1734,6 +1758,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     payload = {
         "kind": "chat", "model": model, "messages": messages, "stream": False,
         "params": normalize_generation_params(body),
+        **extract_tool_call_fields(body),
     }
     job, result = await run_job_and_wait(worker, "chat", payload, request)
     if stream:
