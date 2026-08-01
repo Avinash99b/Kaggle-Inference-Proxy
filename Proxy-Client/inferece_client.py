@@ -1514,6 +1514,8 @@ def build_gen_kwargs(payload: dict) -> dict:
         gen_kwargs["tools"] = params["tools"]
     if params.get("tool_choice") is not None:
         gen_kwargs["tool_choice"] = params["tool_choice"]
+    if params.get("parallel_tool_calls") is not None:
+        gen_kwargs["parallel_tool_calls"] = params["parallel_tool_calls"]
     return gen_kwargs
 
 
@@ -1578,14 +1580,26 @@ def run_inference(payload: dict, job_id: str) -> dict:
         MODELS.status = "idle"
 
 
-def run_inference_streaming(payload: dict, job_id: str, on_token):
+def run_inference_streaming(payload: dict, job_id: str, on_token) -> dict:
     """Token-by-token streaming path (blocking; run in a background thread).
     Calls on_token(delta_text, finish_reason) as tokens are produced by the
     persistent runner subprocess. If the job is cancelled mid-stream, that
     subprocess is killed and this function raises so the caller can surface
     an error to the (still-connected, if any) SSE consumer; if nobody is
     listening anymore that's fine too -- the point of killing is to free
-    the GPU immediately regardless of who's still watching."""
+    the GPU immediately regardless of who's still watching.
+
+    Returns the runner's final "result" dict. For an ordinary token-by-
+    token job this is just {"usage": {...}} (the tokens themselves already
+    went out via on_token as they arrived) -- but when tool calling was
+    requested, the runner internally collapses generation into a single
+    non-streaming pass (see inference_runner_proc.py's TOOL CALLING
+    section) and on_token is never actually called; the whole normalized
+    {"text"/"content", "tool_calls", "finish_reason", "usage"} result only
+    ever comes back through this return value. Callers that only care
+    about plain streamed text can ignore the return value; process_stream_job
+    below uses it to still deliver tool_calls correctly even though the
+    client's request asked for stream=True."""
     if payload.get("kind") == "embeddings":
         # Defensive only -- the proxy never submits embeddings jobs with
         # stream=True (there's no token-by-token output for a single
@@ -1620,6 +1634,7 @@ def run_inference_streaming(payload: dict, job_id: str, on_token):
 
         logger.info("Streaming job %s for '%s' completed in %.2fs (~%d tokens).",
                     job_id, requested_model, time.time() - start, token_count)
+        return outcome.get("result", {})
     finally:
         MODELS.status = "idle"
 
@@ -1763,14 +1778,18 @@ class ProxyClient:
 
         def worker_thread() -> None:
             try:
-                run_inference_streaming(payload, job_id, on_token)
-                loop.call_soon_threadsafe(queue.put_nowait, {"__done__": True})
+                final_result = run_inference_streaming(payload, job_id, on_token)
+                loop.call_soon_threadsafe(
+                    queue.put_nowait, {"__done__": True, "final_result": final_result})
             except RuntimeError as e:
                 if is_cuda_oom_error(e):
                     recover_from_oom(self.target_model_id, e)
                     err = "cuda_out_of_memory: the model ran out of GPU memory for this request"
                 elif str(e).startswith("cancelled:"):
                     err = str(e)
+                elif "context_length_exceeded:" in str(e):
+                    err = str(e)
+                    logger.info("Job %s: %s", job_id, err)
                 else:
                     logger.error("Runtime error during streaming inference: %s\n%s",
                                   e, traceback.format_exc())
@@ -1806,9 +1825,16 @@ class ProxyClient:
                     })
                     return
                 if item.get("__done__"):
+                    final_result = item.get("final_result") or {}
+                    done_result = {"usage": final_result.get(
+                        "usage", {"completion_tokens": completion_tokens})}
+                    if final_result.get("tool_calls"):
+                        done_result["tool_calls"] = final_result["tool_calls"]
+                        done_result["finish_reason"] = final_result.get("finish_reason", "tool_calls")
+                        done_result["text"] = final_result.get("text", "")
                     await self._ws_send(ws, {
                         "type": "stream_done", "job_id": job_id,
-                        "result": {"usage": {"completion_tokens": completion_tokens}},
+                        "result": done_result,
                     })
                     return
                 if "__error__" in item:
