@@ -327,6 +327,31 @@ def _extract_tool_schema_map(tools: object) -> dict:
     return schema_map
 
 
+def _convert_tools_for_template(tools: object) -> dict | list | None:
+    """Convert OpenAI tools list format to dict format expected by GGUF chat templates.
+
+    Some GGUF embedded chat templates (e.g., Qwen) expect tools as a dict mapping
+    function names to their schemas, not as a list. This converts the format to
+    avoid "Can only get item pairs from a mapping" Jinja2 errors.
+    """
+    if tools is None:
+        return None
+    if not isinstance(tools, list):
+        return tools
+    converted = {}
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function") if isinstance(tool.get("function"), dict) else None
+        if not function:
+            continue
+        name = function.get("name")
+        if not name:
+            continue
+        converted[str(name)] = function.get("parameters") or {}
+    return converted
+
+
 def _known_tool_names(tools: object) -> set[str]:
     return set(_extract_tool_schema_map(tools).keys())
 
@@ -841,7 +866,7 @@ def run_job(llm, job: dict, job_id: str) -> None:
             **gen_kwargs,
         }
         if tools is not None:
-            chat_kwargs["tools"] = tools
+            chat_kwargs["tools"] = _convert_tools_for_template(tools)
         if tool_choice is not None:
             chat_kwargs["tool_choice"] = tool_choice
         if parallel_tool_calls is not None:
