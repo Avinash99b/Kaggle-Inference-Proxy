@@ -327,29 +327,41 @@ def _extract_tool_schema_map(tools: object) -> dict:
     return schema_map
 
 
-def _convert_tools_for_template(tools: object) -> dict | list | None:
-    """Convert OpenAI tools list format to dict format expected by GGUF chat templates.
+def _convert_tools_for_template(tools: object) -> object:
+    """Return the tools list in the format llama-cpp-python's chat handler
+    and the GGUF chat templates both expect.
 
-    Some GGUF embedded chat templates (e.g., Qwen) expect tools as a dict mapping
-    function names to their schemas, not as a list. This converts the format to
-    avoid "Can only get item pairs from a mapping" Jinja2 errors.
+    This is intentionally a pass-through of the ORIGINAL OpenAI tools format:
+        [{"type": "function", "function": {"name": "...", "description": "...",
+          "parameters": {...}}}]
+
+    Two consumers share this same list, and both require the OpenAI shape:
+
+    1. llama-cpp-python's own chat handler. When tool_choice forces a
+       specific function it does `tool = next(t for t in tools if
+       t["function"]["name"] == name)` (llama_chat_format.py line ~709) and
+       reads `tool["function"]["parameters"]` to build an output grammar.
+       Any flat/abbreviated format crashes that lookup with KeyError:
+       'function' (exactly the failure seen in local testing when tools
+       were converted to [{"name", "parameters"}]).
+
+    2. The GGUF chat templates. Modern templates (Qwen3/Qwen3-Coder,
+       Hermes, Llama 3.x, etc.) either render each tool with
+       `t | tojson(indent=4)` (Llama 3.2), or explicitly unwrap the OpenAI
+       wrapper with `{%- if tool.function is defined %}{%- set tool =
+       tool.function %}{%- endif %}` before reading tool.name /
+       tool.parameters (Qwen3-Coder's own chat_template.jinja does
+       exactly this). Passing the OpenAI shape satisfies both, and it also
+       preserves the "description" field which some templates render.
+
+    Do NOT flatten/re-key this here: an earlier version that converted to a
+    dict {func_name: schema} caused "Can only get item pairs from a mapping"
+    and 'str object' has no attribute 'parameters' Jinja errors (iterating a
+    dict yields its string keys), and a later flat-list variant caused the
+    KeyError: 'function' above. The OpenAI shape is the one both consumers
+    agree on.
     """
-    if tools is None:
-        return None
-    if not isinstance(tools, list):
-        return tools
-    converted = {}
-    for tool in tools:
-        if not isinstance(tool, dict):
-            continue
-        function = tool.get("function") if isinstance(tool.get("function"), dict) else None
-        if not function:
-            continue
-        name = function.get("name")
-        if not name:
-            continue
-        converted[str(name)] = function.get("parameters") or {}
-    return converted
+    return tools
 
 
 def _known_tool_names(tools: object) -> set[str]:
@@ -701,6 +713,78 @@ TOOL_CALL_PARSERS: list[ToolCallParser] = [
 ]
 
 
+class StreamingToolCallParser:
+    """Incrementally parses tool calls from a streaming text output.
+
+    Accumulates text chunks and attempts to extract complete tool calls
+    using the registered parsers. Emits tool calls as soon as they are
+    fully detected, allowing streaming responses to include tool calls.
+    """
+
+    def __init__(self, tools: Any, job_id: str):
+        self.tools = tools
+        self.job_id = job_id
+        self.buffer = ""
+        self.emitted_tool_calls: list[dict] = []
+        self.parser_states: dict[str, Any] = {}
+
+    def feed(self, chunk: str) -> list[dict]:
+        """Feed a text chunk and return any newly completed tool calls."""
+        if not chunk:
+            return []
+
+        self.buffer += chunk
+        new_calls = []
+
+        # Try each parser on the current buffer
+        for parser in TOOL_CALL_PARSERS:
+            try:
+                result = parser.parse(self.buffer, self.tools, self.job_id)
+            except Exception as e:
+                logger.debug("streaming parser %s raised: %s", parser.name, e)
+                continue
+
+            if result is not None and result.tool_calls:
+                # Check if these are new calls (not already emitted)
+                for tc in result.tool_calls:
+                    tc_id = tc["id"]
+                    if tc_id not in [c["id"] for c in self.emitted_tool_calls]:
+                        new_calls.append(tc)
+                        self.emitted_tool_calls.append(tc)
+
+                if new_calls:
+                    # Trim buffer to keep only content after the last parsed tool call
+                    # This prevents buffer from growing indefinitely
+                    if result.content is not None:
+                        # Find position of last tool call in buffer and trim
+                        last_call_end = self.buffer.rfind(result.tool_calls[-1]["function"]["name"])
+                        if last_call_end > 0:
+                            # Keep a small overlap to handle partial tags at boundary
+                            self.buffer = self.buffer[max(0, last_call_end - 100):]
+
+        return new_calls
+
+    def finalize(self) -> tuple[str, list[dict]]:
+        """Return remaining content and all tool calls after stream ends."""
+        # Do a final parse on the complete buffer
+        final_calls = []
+        final_content = self.buffer
+
+        for parser in TOOL_CALL_PARSERS:
+            try:
+                result = parser.parse(self.buffer, self.tools, self.job_id)
+            except Exception as e:
+                logger.debug("finalize parser %s raised: %s", parser.name, e)
+                continue
+
+            if result is not None and result.tool_calls:
+                final_calls = result.tool_calls
+                final_content = result.content
+                break
+
+        return final_content, final_calls
+
+
 def normalize_model_output(
     text: str, tools: Any, tool_calling_requested: bool, job_id: str
 ) -> dict:
@@ -760,6 +844,37 @@ def _message_content_from_choice(choice: dict) -> str:
             content = choice.get("text")
         return content or ""
     return choice.get("text", "") or ""
+
+
+def _structured_tool_calls_from_choice(choice: dict) -> list | None:
+    """Return llama-cpp-python's OWN structured tool_calls if it produced
+    them, otherwise None.
+
+    When `tool_choice` forces a specific function (a dict, not "auto"/"none"),
+    llama-cpp-python's chat handler generates the call itself under a JSON
+    grammar and returns it as message.tool_calls in the choice -- content is
+    None and the raw generated text is the arguments blob (see
+    _convert_completion_to_chat_function in llama_chat_format.py). In that
+    case the text-based parser registry below has nothing to chew on, so the
+    runner must prefer these structured calls directly.
+
+    The returned objects are already OpenAI-shaped:
+        [{"id": "call_...", "type": "function",
+          "function": {"name": "...", "arguments": "<json string>"}}]
+    """
+    message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        return None
+    tool_calls = message.get("tool_calls")
+    if not tool_calls or not isinstance(tool_calls, list):
+        return None
+    # Normalize each call to the canonical OpenAI shape -- llama-cpp-python
+    # may return dicts (non-stream) which we can pass through as-is.
+    normalized = []
+    for tc in tool_calls:
+        if isinstance(tc, dict):
+            normalized.append(tc)
+    return normalized or None
 
 
 def run_embeddings_job(llm, job: dict, job_id: str) -> None:
@@ -874,12 +989,11 @@ def run_job(llm, job: dict, job_id: str) -> None:
     else:
         chat_kwargs = None
 
-    # When tool calling is requested, we intentionally collapse streaming
-    # into a single non-streaming completion regardless of job["stream"].
-    # Detecting a tagged/JSON tool call reliably needs the model's full
-    # output -- see the TOOL CALLING section in this file's module
-    # docstring for why partial-chunk detection isn't attempted here.
-    stream = bool(job.get("stream", False)) and not tool_calling_requested
+    # Streaming is now enabled for tool calls as well. We use incremental parsing
+    # to detect tool calls as they stream in, emitting them as soon as they're
+    # complete. For models that emit tool calls in tagged formats (Qwen, Hermes),
+    # we buffer until a complete tag is seen.
+    stream = bool(job.get("stream", False))
 
     if not stream:
         if kind == "chat":
@@ -900,9 +1014,25 @@ def run_job(llm, job: dict, job_id: str) -> None:
             )
             choice = out["choices"][0]
             raw_text = _message_content_from_choice(choice)
-            normalized = normalize_model_output(
-                raw_text, tools, tool_calling_requested, job_id
-            )
+            # When llama-cpp-python was forced (via tool_choice=<dict>) it
+            # generates the call itself and returns structured message.tool_calls
+            # with content=None -- prefer those directly; otherwise fall back
+            # to the text-based parser registry (auto/none modes).
+            structured_tc = _structured_tool_calls_from_choice(choice)
+            if structured_tc:
+                logger.info(
+                    "job %s: llama-cpp-python returned structured tool call(s) directly "
+                    "(%d call(s))", job_id, len(structured_tc),
+                )
+                normalized = {
+                    "content": raw_text,
+                    "tool_calls": structured_tc,
+                    "finish_reason": "tool_calls",
+                }
+            else:
+                normalized = normalize_model_output(
+                    raw_text, tools, tool_calling_requested, job_id
+                )
             result = {
                 "text": normalized["content"],
                 "finish_reason": normalized["finish_reason"],
@@ -924,15 +1054,65 @@ def run_job(llm, job: dict, job_id: str) -> None:
         return
 
     completion_tokens = 0
+    all_tool_calls = []
+    structured_streamed_tc = {}
     if kind == "chat":
         gen = llm.create_chat_completion(stream=True, **chat_kwargs)
+
+        # Initialize streaming tool call parser if tool calling is requested
+        streaming_parser = None
+        if tool_calling_requested:
+            streaming_parser = StreamingToolCallParser(tools, job_id)
+
+        # Accumulates llama-cpp-python's structured streamed tool_calls
+        # (produced when tool_choice forces a specific function). Keyed by
+        # tool index -> {id, name, arguments}; initialized before the loop
+        # in run_job so the shared done-result path can merge it.
         for chunk in gen:
             choice = chunk["choices"][0]
             delta = choice.get("delta", {}) or {}
             text = delta.get("content", "") or ""
             finish_reason = choice.get("finish_reason")
+
             if text:
                 completion_tokens += 1
+
+            # If llama-cpp-python is streaming a FORCED tool call it emits
+            # delta.tool_calls (with a JSON-grammar-constrained arguments
+            # blob split across chunks) instead of delta.content. Collect
+            # those fragments and emit the full call when the stream ends.
+            structured_chunks = delta.get("tool_calls") or []
+            for tc_chunk in structured_chunks:
+                if not isinstance(tc_chunk, dict):
+                    continue
+                idx = tc_chunk.get("index", 0)
+                function = tc_chunk.get("function") or {}
+                entry = structured_streamed_tc.setdefault(idx, {
+                    "id": tc_chunk.get("id"),
+                    "name": function.get("name"),
+                    "arguments": "",
+                })
+                if tc_chunk.get("id"):
+                    entry["id"] = tc_chunk["id"]
+                if function.get("name"):
+                    entry["name"] = function["name"]
+                entry["arguments"] += function.get("arguments", "") or ""
+
+            # If tool calling is requested, feed text to streaming parser
+            if streaming_parser is not None and text:
+                new_tool_calls = streaming_parser.feed(text)
+                for tc in new_tool_calls:
+                    # Emit tool call as a special token event
+                    _emit(
+                        {
+                            "type": "token",
+                            "job_id": job_id,
+                            "delta": "",
+                            "tool_calls": [tc],
+                            "finish_reason": None,
+                        }
+                    )
+
             if text or finish_reason:
                 _emit(
                     {
@@ -942,6 +1122,48 @@ def run_job(llm, job: dict, job_id: str) -> None:
                         "finish_reason": finish_reason,
                     }
                 )
+
+        # Emit any fully-collected structured (forced) tool calls as token
+        # events before finalizing, so the SSE stream carries them.
+        if structured_streamed_tc:
+            for idx in sorted(structured_streamed_tc.keys()):
+                entry = structured_streamed_tc[idx]
+                tc = {
+                    "id": entry.get("id") or f"call_{job_id}_{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": entry.get("name") or "unknown",
+                        "arguments": entry["arguments"],
+                    },
+                }
+                _emit(
+                    {
+                        "type": "token",
+                        "job_id": job_id,
+                        "delta": "",
+                        "tool_calls": [tc],
+                        "finish_reason": None,
+                    }
+                )
+
+        # Finalize tool calls at end of stream
+        all_tool_calls = []
+        if streaming_parser is not None:
+            final_content, final_tool_calls = streaming_parser.finalize()
+            all_tool_calls = final_tool_calls
+            # Emit any remaining tool calls that weren't caught during streaming
+            emitted_ids = {tc["id"] for tc in streaming_parser.emitted_tool_calls}
+            for tc in final_tool_calls:
+                if tc["id"] not in emitted_ids:
+                    _emit(
+                        {
+                            "type": "token",
+                            "job_id": job_id,
+                            "delta": "",
+                            "tool_calls": [tc],
+                            "finish_reason": None,
+                        }
+                    )
     else:
         gen = llm(prompt=job["prompt"], stream=True, **gen_kwargs)
         for chunk in gen:
@@ -964,11 +1186,32 @@ def run_job(llm, job: dict, job_id: str) -> None:
         "job %s finished streaming, completion_tokens=%d", job_id, completion_tokens
     )
 
+    # Merge in any fully-collected structured (forced) tool calls so the
+    # done result mirrors the non-streaming path.
+    if structured_streamed_tc:
+        for idx in sorted(structured_streamed_tc.keys()):
+            entry = structured_streamed_tc[idx]
+            all_tool_calls.append(
+                {
+                    "id": entry.get("id") or f"call_{job_id}_{idx}",
+                    "type": "function",
+                    "function": {
+                        "name": entry.get("name") or "unknown",
+                        "arguments": entry["arguments"],
+                    },
+                }
+            )
+
+    done_result = {"usage": {"completion_tokens": completion_tokens}}
+    if all_tool_calls:
+        done_result["tool_calls"] = all_tool_calls
+        done_result["finish_reason"] = "tool_calls"
+
     _emit(
         {
             "type": "done",
             "job_id": job_id,
-            "result": {"usage": {"completion_tokens": completion_tokens}},
+            "result": done_result,
         }
     )
 
@@ -1160,9 +1403,65 @@ def main() -> None:
                 {
                     "type": "error",
                     "job_id": job_id,
-                    "error": f"{e}\n{traceback.format_exc()}",
+                    "error": _normalize_runner_error(e),
                 }
             )
+
+
+def _is_cuda_oom_error(e: BaseException) -> bool:
+    """True for llama.cpp CUDA OOM failures (recognized by their message
+    shape; same heuristic the worker uses). Kept local because this
+    subprocess must not depend on the parent's module."""
+    msg = str(e).lower()
+    return "out of memory" in msg or ("cuda" in msg and "memory" in msg)
+
+
+def _normalize_runner_error(e: BaseException) -> str:
+    """Turn an exception raised by run_job() into a clean, single-line error
+    message for the worker/proxy.
+
+    The previous behavior emitted the raw exception + full traceback for
+    every failure. That was fine for genuine crashes (the worker logs it
+    anyway), but it leaked ugly, huge stack traces all the way out to
+    clients for errors that are really the *request's* fault -- most
+    notably when a prompt exceeds the loaded context window, which
+    llama-cpp-python reports as:
+
+        ValueError: Requested tokens (30886) exceed context window of 4864
+
+    The proxy classifies worker errors it can recognize by prefix; the
+    streaming path already special-cases a "context_length_exceeded:"
+    prefix, and the proxy's HTTP handler maps unknown errors to 502. Keep
+    that contract here: detect the context-window condition by its
+    distinctive message shape and emit the recognized prefix, drop the
+    traceback for all other well-known one-line errors, and only include a
+    traceback when the message itself carries no useful detail.
+    """
+    message = f"{e}"
+    # llama-cpp-python's exact wording, e.g. "Requested tokens (30886)
+    # exceed context window of 4864".
+    if "exceed context window" in message or "context_length_exceeded" in message:
+        requested = ""
+        m = re.search(r"Requested tokens \((\d+)\)", message)
+        if m:
+            requested = f" requested={m.group(1)} tokens"
+        window = ""
+        m = re.search(r"context window of (\d+)", message)
+        if m:
+            window = f" context_window={m.group(1)}"
+        return (
+            f"context_length_exceeded: prompt exceeds the model's context window"
+            f"{requested}{window}; shorten the prompt or raise the model's n_ctx"
+        )
+    # CUDA OOM from llama.cpp is also a recognizable, request-independent
+    # class of failure -- keep it one line too (worker maps it specially).
+    if _is_cuda_oom_error(e):
+        return "cuda_out_of_memory: the model ran out of GPU memory for this request"
+    # Everything else: keep the leading exception line, but drop the full
+    # traceback -- the worker's own logger already captured one (the runner
+    # prints it to stderr, which the worker drains into its error log).
+    first_line = message.splitlines()[0] if message.splitlines() else message
+    return f"inference_error: {first_line}"
 
 
 if __name__ == "__main__":

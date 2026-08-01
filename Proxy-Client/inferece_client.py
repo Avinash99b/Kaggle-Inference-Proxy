@@ -1284,6 +1284,15 @@ class PersistentRunner:
                 try:
                     self.start()
                 except Exception as e:
+                    # start() may have spawned a subprocess that then failed
+                    # to load the model and exited (or is half-alive). It is
+                    # still referenced by self.proc, so unless we tear it
+                    # down here every later job sees `self.proc is not None`,
+                    # skips respawn, writes to the dead pipe and fails with
+                    # "Broken pipe" forever -- the exact failure cascade seen
+                    # when a large-context request blew the runner's model
+                    # load. Tear it down so the next job respawns fresh.
+                    self._teardown(reason=f"model load failed ({e})")
                     return {"error": f"model_load_failed: {e}"}
 
             with self._state_lock:
@@ -1318,6 +1327,16 @@ class PersistentRunner:
                     was_killed = self._kill_flag
                 if was_killed:
                     return {"error": "cancelled: job was cancelled (client disconnected or request timed out)"}
+                # A write failure (typically BrokenPipeError) means the
+                # runner subprocess is dead or wedged. Leave self.proc set
+                # and every subsequent job will re-hit this exact broken
+                # pipe instead of ever respawning. Tear it down so the next
+                # job gets a fresh runner.
+                logger.error(
+                    "Failed to send job %s to runner subprocess (pid=%s): %s; "
+                    "tearing down so the next job respawns it.",
+                    job_id, getattr(proc, "pid", "?"), e)
+                self._teardown(reason=f"failed to send job {job_id} (pipe broken)")
                 return {"error": f"inference_error: failed to send job to runner: {e}"}
 
             result: Optional[dict] = None
@@ -1842,15 +1861,18 @@ class ProxyClient:
                         "type": "error", "job_id": job_id, "error": item["__error__"],
                     })
                     return
-                if item.get("delta"):
+                has_delta = bool(item.get("delta"))
+                has_tool_calls = "tool_calls" in item
+                if has_delta:
                     completion_tokens += 1
-                chunk = {
-                    "type": "stream_chunk", "job_id": job_id,
-                    "delta": item.get("delta", ""), "finish_reason": item.get("finish_reason"),
-                }
-                if "tool_calls" in item:
-                    chunk["tool_calls"] = item["tool_calls"]
-                await self._ws_send(ws, chunk)
+                if has_delta or has_tool_calls:
+                    chunk = {
+                        "type": "stream_chunk", "job_id": job_id,
+                        "delta": item.get("delta", ""), "finish_reason": item.get("finish_reason"),
+                    }
+                    if has_tool_calls:
+                        chunk["tool_calls"] = item["tool_calls"]
+                    await self._ws_send(ws, chunk)
         except Exception as e:
             logger.warning("Lost connection while streaming job %s: %s", job_id, e)
 

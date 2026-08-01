@@ -1661,8 +1661,19 @@ async def run_job_and_wait(worker: WorkerState, kind: str, payload: dict,
             "Timed out waiting for the inference worker to respond.",
             "server_error"))
     except RuntimeError as e:
+        message = str(e)
+        if "context_length_exceeded" in message:
+            # The prompt didn't fit the loaded context window -- that's the
+            # *request's* fault, not the server's, so report it as a 4xx
+            # (OpenAI clients conventionally expect 400 here) and strip the
+            # internal "context_length_exceeded:" prefix from the surfaced
+            # message. The runner normalizes this error to a single clean
+            # line; nothing in it is sensitive.
+            raise HTTPException(status_code=400, detail=openai_error(
+                message.split("context_length_exceeded:", 1)[-1].strip(),
+                "invalid_request_error"))
         raise HTTPException(status_code=502, detail=openai_error(
-            f"Worker failed to process the request: {e}", "server_error"))
+            f"Worker failed to process the request: {message}", "server_error"))
     finally:
         if job.liveness_task is not None and not job.liveness_task.done():
             job.liveness_task.cancel()
@@ -2516,10 +2527,13 @@ async def worker_ws(websocket: WebSocket):
                     REGISTRY.mark_activity(worker, job_id)
                     job = worker.jobs.get(job_id)
                     if job is not None and job.stream_queue is not None:
-                        await job.stream_queue.put({
+                        chunk = {
                             "delta": msg.get("delta", ""),
                             "finish_reason": msg.get("finish_reason"),
-                        })
+                        }
+                        if "tool_calls" in msg:
+                            chunk["tool_calls"] = msg["tool_calls"]
+                        await job.stream_queue.put(chunk)
                 elif mtype == "stream_done":
                     # Streaming job finished successfully -- unblock the SSE
                     # consumer with the end-of-stream sentinel and resolve
