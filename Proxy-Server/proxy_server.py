@@ -654,7 +654,11 @@ class WorkerRegistry:
         merged: Dict[str, dict] = {}
         for w in self.online_workers():
             for model_id, meta in w.models.items():
-                merged[model_id] = meta
+                entry = dict(meta)
+                # Loaded context size as reported via the worker's latest
+                # heartbeat (None until the model has actually loaded).
+                entry["context_length"] = w.n_ctx
+                merged[model_id] = entry
         return merged
 
     def total_queue_depth(self) -> int:
@@ -1863,10 +1867,39 @@ async def list_models(authorization: Optional[str] = Header(None)):
     check_client_key(authorization)
     now = int(time.time())
     data = [
-        {"id": alias, "object": "model", "created": now, "owned_by": "kaggle-worker"}
-        for alias in REGISTRY.all_known_models().keys()
+        {
+            "id": alias,
+            "object": "model",
+            "created": now,
+            "owned_by": "kaggle-worker",
+            "context_length": meta.get("context_length"),
+        }
+        for alias, meta in REGISTRY.all_known_models().items()
     ]
     return {"object": "list", "data": data}
+
+
+@app.get("/v1/models/{model_id}")
+async def get_model(model_id: str, authorization: Optional[str] = Header(None)):
+    """OpenAI-compatible model info endpoint. Returns the full metadata a
+    connected worker reported for this model id, plus the loaded context
+    length (None until the worker's model has actually loaded)."""
+    check_client_key(authorization)
+    meta = REGISTRY.all_known_models().get(model_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=openai_error(
+            f"The model '{model_id}' does not exist or no worker is "
+            f"currently serving it.", "invalid_request_error"))
+    return {
+        "id": model_id,
+        "object": "model",
+        "created": int(time.time()),
+        "owned_by": "kaggle-worker",
+        "context_length": meta.get("context_length"),
+        "repo": meta.get("repo"),
+        "file": meta.get("file"),
+        "supports_embeddings": meta.get("supports_embeddings", False),
+    }
 
 
 @app.get("/health")
