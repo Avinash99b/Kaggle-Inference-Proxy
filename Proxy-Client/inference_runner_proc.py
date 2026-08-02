@@ -1069,17 +1069,23 @@ def _estimate_prompt_tokens(llm, messages: list, tools=None) -> int:
 
 def _truncate_messages_to_fit(llm, messages: list, max_prompt_tokens: int,
                               tools=None) -> tuple:
-    """Drop the OLDEST messages (keeping the system prompt and the most
-    recent context) so the estimated rendered prompt fits within
-    max_prompt_tokens. Returns (kept_messages, dropped_count).
+    """Drop the OLDEST messages (keeping the system prompt, the LAST user
+    query, and the most recent context) so the estimated rendered prompt fits
+    within max_prompt_tokens. Returns (kept_messages, dropped_count).
 
     Tool-call/result groups are never split at the head of the kept history:
     if the first kept message would be a 'tool' result whose assistant
-    tool_call was just dropped, that tool message is dropped too."""
+    tool_call was just dropped, that tool message is dropped too. The last
+    'user' message is always retained -- chat templates (Qwen's included)
+    hard-error with "No user query found in messages" when one is missing."""
     if not messages:
         return messages, 0
 
     keep_base = 1 if messages[0].get("role") == "system" else 0
+    last_user_idx = max(
+        (i for i, m in enumerate(messages) if m.get("role") == "user"),
+        default=None,
+    )
 
     def cost_of(candidate: list) -> int:
         return _estimate_prompt_tokens(llm, candidate, tools)
@@ -1089,21 +1095,26 @@ def _truncate_messages_to_fit(llm, messages: list, max_prompt_tokens: int,
         return messages, 0
 
     # Find the LARGEST kept suffix (most context) that still fits. Iterate
-    # the cut point forward so the first fit is the most context kept.
+    # the cut point forward so the first fit is the most context kept. Never
+    # cut past the last user message, so the actual query is always present.
     best = None
-    for i in range(keep_base, len(messages)):
+    cut_limit = last_user_idx if last_user_idx is not None else len(messages) - 1
+    for i in range(keep_base, cut_limit + 1):
         candidate = messages[i:] if keep_base == 0 else messages[:1] + messages[i:]
         while candidate and candidate[0].get("role") == "tool":
             candidate = candidate[1:]
-        if candidate and cost_of(candidate) <= max_prompt_tokens:
+        if candidate and any(m.get("role") == "user" for m in candidate) \
+                and cost_of(candidate) <= max_prompt_tokens:
             best = candidate
             break
 
     if best is None:
-        # Even a single recent turn doesn't fit; keep the newest few messages
-        # and let llama-cpp-python raise its own context-window error rather
-        # than silently dropping the actual request.
-        candidate = messages[-4:]
+        # Can't fit the recent context within the budget; keep from the last
+        # user message onward (the actual query + whatever follows it) and
+        # let llama-cpp-python raise its own context-window error rather
+        # than silently dropping the request.
+        start = last_user_idx if last_user_idx is not None else len(messages) - 1
+        candidate = messages[start:] if keep_base == 0 else messages[:1] + messages[start:]
         while candidate and candidate[0].get("role") == "tool":
             candidate = candidate[1:]
         best = candidate or messages[-1:]
@@ -1144,30 +1155,39 @@ def run_job(llm, job: dict, job_id: str) -> None:
     if kind == "chat":
         messages = _sanitize_messages_for_template(job["messages"])
 
-        # Reserve headroom for generation: with max_tokens=None (unlimited),
-        # llama-cpp-python generates until the KV cache is FULL, then stops
-        # silently -- so a ~32k-token prompt with a 32768 window leaves only
-        # a few hundred tokens of room and the response gets cut off
-        # mid-stream (seen as "total time = 32767 tokens" every job). Reserve
-        # min(max_tokens, 25% of n_ctx) for the response and truncate the
-        # OLDEST turns to fit, so generation isn't clipped at the context edge.
+        # Reserve headroom for generation, but NEVER at the expense of the
+        # agent's context. opencode-style clients send a huge max_tokens
+        # (~32k) alongside a ~32k conversation; naively reserving that whole
+        # amount for output would gut the prompt to near-zero and truncate
+        # away everything the agent needs to know what to work on.
+        #
+        # Instead: the prompt always keeps a floor of at least half the
+        # window (never below 8192), and output gets whatever is left, capped
+        # by the client's max_tokens. That way the model still has its system
+        # prompt + last user query + recent tool history in-context.
         n_ctx = llm.n_ctx()
         max_tokens = job.get("max_tokens")
-        reserve = max(256, n_ctx // 4)
-        if max_tokens and max_tokens > 0 and max_tokens < n_ctx:
-            reserve = max_tokens
-        budget = max(n_ctx - reserve, 256)
+        min_prompt_budget = max(8192, n_ctx // 2)
+        reserve = max(256, n_ctx - min_prompt_budget)
+        if max_tokens and max_tokens > 0:
+            reserve = min(reserve, max_tokens)
+        budget = max(n_ctx - reserve, min_prompt_budget)
         truncated, dropped = _truncate_messages_to_fit(llm, messages, budget, tools)
         if dropped:
             logger.warning(
                 "job %s: prompt too large for n_ctx=%d; dropped %d oldest message(s) "
-                "(reserving ~%d tokens for generation)",
-                job_id, n_ctx, dropped, reserve,
+                "(reserving ~%d tokens for generation, prompt floor ~%d)",
+                job_id, n_ctx, dropped, reserve, budget,
             )
         chat_kwargs = {
             "messages": truncated,
             **gen_kwargs,
         }
+        # Clamp the generation cap to what we actually reserved, so a client
+        # that asked for 32k output tokens against a 32768 window can't push
+        # the KV cache past the edge and get clipped mid-stream anyway.
+        if chat_kwargs.get("max_tokens") is None or chat_kwargs["max_tokens"] > reserve:
+            chat_kwargs["max_tokens"] = reserve
         if tools is not None:
             chat_kwargs["tools"] = _convert_tools_for_template(tools)
         if tool_choice is not None:
