@@ -517,12 +517,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
     p.add_argument(
         "--url",
-        default="https://kaggle-inference-proxy.onrender.com/v1/chat/completions",
+        default="http://localhost:8000/v1/chat/completions",
         help="Chat completions endpoint",
     )
     p.add_argument(
         "--dashboard-url",
-        default="https://kaggle-inference-proxy.onrender.com/dashboard",
+        default="http://localhost:8000/dashboard",
         help="Proxy dashboard URL",
     )
     p.add_argument("--api-key", default="sk-change-me-client-key", help="Bearer token")

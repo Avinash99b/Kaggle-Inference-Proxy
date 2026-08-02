@@ -171,7 +171,7 @@ import re
 import sys
 import time
 import traceback
-import uuid
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -433,8 +433,16 @@ def _coerce_scalar_value(raw_value: str, schema: dict | None = None):
 
 
 def _make_tool_call(name: str, arguments: dict, job_id: str, idx: int) -> dict:
+    # Deterministic ID derived from the call's content. The streaming
+    # parser re-parses its buffer on every chunk (with a 100-char overlap
+    # before the tool name), so a call can be re-detected many times; a
+    # random UUID here would give each re-detection a NEW id, defeating the
+    # emitted-call dedup and re-emitting the same call (the client then
+    # concatenates the name fragments, e.g. "analyze_textanalyze_text").
+    args_json = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha256(f"{name}:{args_json}".encode()).hexdigest()[:10]
     return {
-        "id": f"call_{job_id or 'job'}_{uuid.uuid4().hex[:8]}_{idx}",
+        "id": f"call_{job_id or 'job'}_{digest}_{idx}",
         "type": "function",
         "function": {
             "name": name,
@@ -836,14 +844,43 @@ def normalize_model_output(
 # =============================================================================
 
 
+def _coerce_content_text(content) -> str:
+    """Normalize a chat content field to a plain string.
+
+    llama-cpp-python 0.3.x can return content as a list of content parts
+    (OpenAI multimodal shape: [{"type": "text", "text": "..."}, ...]) for
+    models whose chat template emits structured content, or as a bare
+    string for others. Downstream consumers in this file (the streaming
+    parser's `self.buffer += chunk`, SSE delta forwarding, non-streaming
+    result text) all expect a str, so collapse the list form to its text
+    parts here.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                if isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+                elif isinstance(part.get("content"), str):
+                    parts.append(part["content"])
+        return "".join(parts)
+    return str(content)
+
+
 def _message_content_from_choice(choice: dict) -> str:
     message = choice.get("message") or {}
     if isinstance(message, dict):
         content = message.get("content")
         if content is None:
             content = choice.get("text")
-        return content or ""
-    return choice.get("text", "") or ""
+        return _coerce_content_text(content)
+    return _coerce_content_text(choice.get("text"))
 
 
 def _structured_tool_calls_from_choice(choice: dict) -> list | None:
@@ -934,15 +971,69 @@ def _sanitize_messages_for_template(messages: list) -> list:
     Rather than patching every call site that might originate a None
     (proxy, client, future callers), this normalizes right before the
     one place that actually breaks on it, so it can't recur regardless
-    of which upstream code produced the None. Non-string, non-None
-    content (e.g. OpenAI's list-of-content-parts form for multimodal
-    messages) is passed through unchanged -- only bare None is coerced.
+    of which upstream code produced the None. List-form content (OpenAI's
+    list-of-content-parts shape) is also collapsed to its text parts
+    here: Qwen-family GGUF templates string-concatenate message.content
+    with Jinja's `+` operator, which raises "can only concatenate str
+    (not "list") to str" on a list the same way it does on None.
+
+    Assistant messages that carry tool_calls get their per-call
+    `function.arguments` coerced from OpenAI's JSON-string form into a
+    dict. Qwen-family templates render history tool calls with Jinja's
+    `|items` filter on arguments (`{%- for args_name, args_value in
+    tool_call.arguments|items %}`), which raises "Can only get item
+    pairs from a mapping." when given the JSON string the proxy emits.
     """
     sanitized = []
     for msg in messages:
-        if isinstance(msg, dict) and msg.get("content") is None:
-            msg = {**msg, "content": ""}
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if content is None:
+                msg = {**msg, "content": ""}
+            elif not isinstance(content, str):
+                msg = {**msg, "content": _coerce_content_text(content)}
+            tool_calls = msg.get("tool_calls")
+            if tool_calls and isinstance(tool_calls, list):
+                msg = {**msg, "tool_calls": _sanitize_tool_calls_for_template(tool_calls)}
         sanitized.append(msg)
+    return sanitized
+
+
+def _sanitize_tool_calls_for_template(tool_calls: list) -> list:
+    """Convert OpenAI-shaped tool_calls to the shape Qwen-family GGUF
+    templates expect when re-rendering assistant tool-call history.
+
+    Incoming entries are OpenAI-shaped: {"id": ..., "type": "function",
+    "function": {"name": ..., "arguments": "<json string>"}}. The
+    template unwraps `.function` itself and then iterates
+    `.arguments|items`, so arguments must be a real dict (or a JSON
+    object parseable into one).
+    """
+    sanitized = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            sanitized.append(tc)
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            sanitized.append(tc)
+            continue
+        arguments = fn.get("arguments")
+        if isinstance(arguments, str) and arguments.strip():
+            try:
+                parsed = json.loads(arguments)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                fn = {**fn, "arguments": parsed}
+                sanitized.append({**tc, "function": fn})
+                continue
+            elif isinstance(parsed, (list, str, int, float, bool)):
+                # Template needs a mapping; wrap scalar/array JSON.
+                fn = {**fn, "arguments": {"value": parsed}}
+                sanitized.append({**tc, "function": fn})
+                continue
+        sanitized.append(tc)
     return sanitized
 
 
@@ -1071,7 +1162,7 @@ def run_job(llm, job: dict, job_id: str) -> None:
         for chunk in gen:
             choice = chunk["choices"][0]
             delta = choice.get("delta", {}) or {}
-            text = delta.get("content", "") or ""
+            text = _coerce_content_text(delta.get("content"))
             finish_reason = choice.get("finish_reason")
 
             if text:
@@ -1096,7 +1187,7 @@ def run_job(llm, job: dict, job_id: str) -> None:
                     entry["id"] = tc_chunk["id"]
                 if function.get("name"):
                     entry["name"] = function["name"]
-                entry["arguments"] += function.get("arguments", "") or ""
+                entry["arguments"] += _coerce_content_text(function.get("arguments"))
 
             # If tool calling is requested, feed text to streaming parser
             if streaming_parser is not None and text:
@@ -1399,6 +1490,10 @@ def main() -> None:
         try:
             run_job(llm, job, job_id)
         except Exception as e:
+            logger.error(
+                "job %s failed: %s\n%s",
+                job_id, e, traceback.format_exc(),
+            )
             _emit(
                 {
                     "type": "error",

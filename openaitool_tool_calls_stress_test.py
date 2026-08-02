@@ -60,37 +60,59 @@ class OpenAIToolCallTester:
         self.client = OpenAI(api_key=api_key, base_url=api_endpoint)
 
     def generate_lorem_ipsum(self, min_words: int = 100, max_words: int = 500) -> str:
-        """Generate random text filler for context padding"""
-        lorem_templates = [
-            "Lorem ipsum dolor sit amet, consectetur adipiscing elit.",
-            "The quick brown fox jumps over the lazy dog.",
-            "All work and no play makes Jack a dull boy.",
-            "To be or not to be, that is the question.",
-            "It was the best of times, it was the worst of times.",
-            "Call me Ishmael. Some years ago, never mind how long.",
-            "In the beginning, there was only void and silence.",
-            "The sun rose slowly over the mountain peaks.",
-            "Water flowed gently through the ancient riverbed.",
-            "Stars twinkled endlessly in the vast cosmic ocean.",
+        """Generate random English prose for context padding
+
+        Uses realistic common words (not random letter strings) so the
+        ~4 chars/token estimate in generate_context_padding stays accurate.
+        Random lowercase strings tokenize at 2-5 chars/token and inflate
+        the actual context well beyond the intended target.
+        """
+        word_pool = [
+            "the", "be", "to", "of", "and", "a", "in", "that", "have", "it",
+            "for", "not", "on", "with", "he", "as", "you", "do", "at", "this",
+            "but", "his", "by", "from", "they", "we", "say", "her", "she", "or",
+            "an", "will", "my", "one", "all", "would", "there", "their", "what",
+            "so", "up", "out", "if", "about", "who", "get", "which", "go", "me",
+            "when", "make", "can", "like", "time", "no", "just", "him", "know",
+            "take", "people", "into", "year", "your", "good", "some", "could",
+            "them", "see", "other", "than", "then", "now", "look", "only", "come",
+            "its", "over", "think", "also", "back", "after", "use", "two", "how",
+            "our", "work", "first", "well", "way", "even", "new", "want",
+            "because", "any", "these", "give", "day", "most", "us", "system",
+            "data", "model", "analysis", "process", "report", "value", "result",
+            "function", "text", "context", "token", "sequence", "output", "input",
+            "layer", "network", "training", "inference", "benchmark", "performance",
+            "memory", "compute", "temperature", "sample", "prompt", "response",
+            "request", "endpoint", "server", "client", "worker", "queue", "batch",
+            "stream", "parse", "validate", "normalize", "serialize", "convert",
         ]
-        
+        sentence_end = ". "
         word_count = random.randint(min_words, max_words)
-        words = []
-        
-        for _ in range(word_count):
-            if random.random() < 0.1:
-                words.append(random.choice(lorem_templates).split()[0])
-            else:
-                words.append("".join(random.choices(string.ascii_lowercase, k=random.randint(3, 10))))
-        
-        return " ".join(words)
+        sentences = []
+        current = []
+
+        for word_index in range(word_count):
+            word = random.choice(word_pool)
+            current.append(word)
+            if (word_index + 1) % random.randint(12, 20) == 0:
+                current[0] = current[0].capitalize()
+                sentences.append(" ".join(current) + sentence_end)
+                current = []
+
+        if current:
+            current[0] = current[0].capitalize()
+            sentences.append(" ".join(current) + sentence_end)
+
+        return "".join(sentences)
 
     def generate_context_padding(self, target_tokens: int = 20000) -> str:
         """
         Generate padding content to reach target token count
-        Rough estimate: 1 token ≈ 4 characters
+        English prose averages ~5 characters per token (measured against
+        Llama-3.2/Qwen BPE tokenizers); random letter strings tokenize at
+        2-5 chars/token and should not be used as filler.
         """
-        chars_needed = target_tokens * 4
+        chars_needed = target_tokens * 5
         current_chars = 0
         sections = []
         
@@ -402,6 +424,47 @@ Use the appropriate tools to accomplish these tasks."""
         except Exception as e:
             return TestResult.FAIL, f"Error: {str(e)}"
 
+    def test_streaming_tool_calls(self) -> tuple[TestResult, str]:
+        """Test 6: Tool calling with streaming (SSE) enabled"""
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": "Please analyze the sentiment of this text: 'This is absolutely fantastic!'"
+                    }
+                ],
+                tools=self.create_tool_definitions(),
+                tool_choice="auto",
+                max_tokens=self.max_tokens,
+                stream=True
+            )
+
+            collected = {}
+            token_events = 0
+            for chunk in response:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                for tc in getattr(delta, 'tool_calls', None) or []:
+                    idx = tc.index
+                    collected.setdefault(idx, {"name": "", "arguments": ""})
+                    if tc.function:
+                        if tc.function.name:
+                            collected[idx]["name"] += tc.function.name
+                        if tc.function.arguments:
+                            collected[idx]["arguments"] += tc.function.arguments
+                if delta.content:
+                    token_events += 1
+
+            if not collected:
+                return TestResult.FAIL, "No tool calls streamed"
+            names = {v["name"] for v in collected.values()}
+            return TestResult.PASS, f"Streamed tool calls: {len(collected)} ({', '.join(sorted(names))})"
+        except Exception as e:
+            return TestResult.FAIL, f"Error: {str(e)}"
+
     def test_tool_parameter_validation(self) -> tuple[TestResult, str]:
         """Test 6: Tool parameter extraction and validation"""
         try:
@@ -516,6 +579,7 @@ Use the appropriate tools to accomplish these tasks."""
             ("Large Context + Tools (25k)", lambda: self.test_large_context_with_tools(25000)),
             ("Forced Tool Calling", self.test_forced_tool_calling),
             ("Specific Tool Forcing", self.test_specific_tool_forcing),
+            ("Streaming Tool Calls", self.test_streaming_tool_calls),
             ("Parameter Validation", self.test_tool_parameter_validation),
             ("No Tool Hallucination", self.test_no_tool_hallucination),
         ]

@@ -730,6 +730,26 @@ def is_cuda_oom_error(e: Exception) -> bool:
     return "out of memory" in msg or ("cuda" in msg and "memory" in msg)
 
 
+def _stderr_has_cuda_oom(stderr_text: str) -> bool:
+    """Detect a native llama.cpp CUDA OOM in runner stderr.
+
+    llama.cpp aborts the process outright on CUDA OOM (ggml_abort, no
+    Python exception), so the runner's Python-level OOM detection never
+    runs. The stderr carries the tell-tale signatures instead: the
+    "CUDA error: out of memory" banner plus the ggml-cuda.cu frame.
+    """
+    if not stderr_text:
+        return False
+    lowered = stderr_text.lower()
+    if "cuda error: out of memory" in lowered or "cuda out of memory" in lowered:
+        return True
+    if "out of memory" in lowered and "ggml-cuda" in lowered:
+        return True
+    if "out of memory" in lowered and "cuMemCreate" in lowered:
+        return True
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # Step 6: single-model manager (download/load ONE model at startup)
 #
@@ -1111,6 +1131,7 @@ class PersistentRunner:
                 try:
                     for line in stderr_pipe:
                         buffer.append(line.rstrip())
+                        logger.info("[runner-stderr] %s", line.rstrip())
                 except Exception:
                     pass
 
@@ -1373,7 +1394,7 @@ class PersistentRunner:
             if result is not None:
                 return {"result": result}
             if error is not None:
-                return {"error": f"inference_error: {error}"}
+                return {"error": _coerce_worker_error(error)}
 
             # Subprocess died without reporting anything and we didn't kill
             # it ourselves -- treat as a crash, tear down so the next job
@@ -1404,6 +1425,48 @@ class PersistentRunner:
                 0.0, err_output
             )
             self._teardown(reason="crashed")
+
+            # llama.cpp's CUDA OOM is a NATIVE abort (ggml_abort) -- it kills
+            # the subprocess outright, so the runner's Python-level OOM-shrink
+            # retry loop never gets a chance to run. Detect the signature in
+            # the drained stderr and recover here: shrink n_ctx and reload the
+            # runner at the smaller context so the worker stays up and serves
+            # subsequent requests, instead of just erroring on every job.
+            if _stderr_has_cuda_oom(err_output):
+                vram_cfg = CONFIG.get("vram_management", {})
+                shrink = vram_cfg.get("oom_shrink_factor", 0.75)
+                min_ctx = vram_cfg.get("min_n_ctx", 256)
+                old_ctx = MODELS.n_ctx
+                if old_ctx:
+                    new_ctx = max(min_ctx, int(old_ctx * shrink))
+                    MODELS.n_ctx = new_ctx
+                    logger.error(
+                        "CUDA OOM crash detected; shrinking n_ctx %d -> %d and reloading "
+                        "so the worker keeps serving at a smaller context.",
+                        old_ctx, new_ctx)
+                else:
+                    new_ctx = None
+                    logger.error("CUDA OOM crash detected; n_ctx unknown, reloading.")
+                try:
+                    self.start()
+                    reloaded = True
+                except Exception as reload_exc:
+                    reloaded = False
+                    logger.error(
+                        "Reload after OOM shrink failed: %s\n%s",
+                        reload_exc, traceback.format_exc())
+                    self._teardown(reason="reload after OOM shrink failed")
+                shrink_msg = (
+                    f" (worker auto-shrunk n_ctx {old_ctx} -> {new_ctx} and reloaded)"
+                    if reloaded and new_ctx else
+                    " (worker attempted to shrink n_ctx and reload)"
+                    if reloaded else
+                    " (worker's shrink-and-reload also failed)"
+                )
+                return {
+                    "error": f"cuda_out_of_memory: the model ran out of GPU memory for "
+                             f"this request{shrink_msg}"
+                }
             return {"error": "inference_error: runner process crashed unexpectedly"}
         finally:
             self.job_lock.release()
@@ -1560,6 +1623,46 @@ def _build_runner_job_dict(payload: dict, gen_kwargs: dict) -> dict:
     return job
 
 
+def _coerce_worker_error(e: Exception) -> str:
+    """Turn an exception into a single-prefix worker error string.
+
+    Errors raised by the runner subprocess are already normalized (they
+    come back through run_job()'s outcome as e.g. "inference_error: ...",
+    "context_length_exceeded: ...", "cuda_out_of_memory: ..."). Wrapping
+    them again here produced "inference_error: inference_error: ...".
+    Only prefix with "inference_error:" when the message doesn't already
+    carry a recognized error code.
+    """
+    message = str(e)
+    if any(message.startswith(code) for code in (
+        "inference_error:", "context_length_exceeded:", "cuda_out_of_memory:",
+        "cancelled:", "model_not_available:", "model_load_failed:",
+        "runner_stuck:", "timeout:",
+    )):
+        return message
+    return f"inference_error: {message}"
+
+
+def _attach_runner_stderr_tail(error: str, job_id: str) -> str:
+    """Append the tail of the runner subprocess's stderr to an error string.
+
+    The runner normalizes exceptions down to a single line
+    (inference_runner_proc.py::_normalize_runner_error) and swallows the
+    traceback, which makes diagnosing a runner-side crash (e.g. a
+    TypeError on a streamed content list) hard from the client side. The
+    runner's stderr still carries the full traceback -- it's drained into
+    PersistentRunner._stderr_buffer -- so include its last few lines here.
+    """
+    if error.startswith(("inference_error:", "cuda_out_of_memory:", "runner_stuck:")):
+        try:
+            tail = list(RUNNER._stderr_buffer)[-8:]
+        except Exception:
+            tail = []
+        if tail:
+            return f"{error} [runner stderr tail: {' | '.join(line.strip() for line in tail)}]"
+    return error
+
+
 def run_inference(payload: dict, job_id: str) -> dict:
     """Non-streaming path: blocking, called via run_in_executor. Runs on the
     persistent runner subprocess, which can be hard-killed by cancel_job()
@@ -1584,7 +1687,7 @@ def run_inference(payload: dict, job_id: str) -> dict:
         if "error" in outcome:
             if not outcome["error"].startswith("cancelled:"):
                 logger.error("Job %s failed: %s", job_id, outcome["error"])
-            return outcome
+            return {"error": _attach_runner_stderr_tail(outcome["error"], job_id)}
 
         result = outcome["result"]
         elapsed = time.time() - start
@@ -1594,7 +1697,7 @@ def run_inference(payload: dict, job_id: str) -> dict:
         return {"result": result}
     except Exception as e:
         logger.error("Unexpected error running job %s: %s\n%s", job_id, e, traceback.format_exc())
-        return {"error": f"inference_error: {e}"}
+        return {"error": _coerce_worker_error(e)}
     finally:
         MODELS.status = "idle"
 
@@ -1649,7 +1752,7 @@ def run_inference_streaming(payload: dict, job_id: str, on_token) -> dict:
     try:
         outcome = RUNNER.run_job(job_id, job_dict, on_token=_on_token)
         if "error" in outcome:
-            raise RuntimeError(outcome["error"])
+            raise RuntimeError(_attach_runner_stderr_tail(outcome["error"], job_id))
 
         logger.info("Streaming job %s for '%s' completed in %.2fs (~%d tokens).",
                     job_id, requested_model, time.time() - start, token_count)
@@ -1812,12 +1915,12 @@ class ProxyClient:
                 else:
                     logger.error("Runtime error during streaming inference: %s\n%s",
                                   e, traceback.format_exc())
-                    err = f"inference_error: {e}"
+                    err = _coerce_worker_error(e)
                 loop.call_soon_threadsafe(queue.put_nowait, {"__error__": err})
             except Exception as e:
                 logger.error("Unexpected error during streaming inference: %s\n%s",
                               e, traceback.format_exc())
-                loop.call_soon_threadsafe(queue.put_nowait, {"__error__": f"inference_error: {e}"})
+                loop.call_soon_threadsafe(queue.put_nowait, {"__error__": _coerce_worker_error(e)})
 
         threading.Thread(target=worker_thread, daemon=True).start()
 
@@ -2177,6 +2280,38 @@ def recover_from_oom(model_alias: str, e: Exception) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def _warm_up_runner() -> None:
+    """Load the model in the persistent runner subprocess right after the
+    worker starts, by submitting a trivial "hi" chat job to ourselves.
+
+    The model is NOT actually loaded by load_startup_model() -- that only
+    probe-loads to validate (n_ctx, n_gpu_layers, ...), then releases it.
+    The real load happens lazily inside PersistentRunner's subprocess the
+    first time a job runs, which means the very first real request pays a
+    full model-load latency (~15-30s). Submitting a trivial one-token job
+    here forces that load to happen immediately so the model is hot (and
+    any load-time OOM is caught and shrunk) before the first client
+    request arrives.
+    """
+    if MODELS.current_local_path is None or MODELS.n_ctx is None:
+        logger.warning("Warm-up skipped: model not loaded yet (load failed earlier?).")
+        return
+    payload = {
+        "kind": "chat",
+        "messages": [{"role": "user", "content": "hi"}],
+        "params": {"max_tokens": 1, "temperature": 0.0},
+    }
+    job_id = f"warmup-{int(time.time())}"
+    try:
+        outcome = run_inference(payload, job_id)
+        if "error" in outcome:
+            logger.warning("Warm-up job %s failed: %s", job_id, outcome["error"])
+        else:
+            logger.info("Warm-up job %s completed; model is loaded and ready.", job_id)
+    except Exception as e:
+        logger.warning("Warm-up job %s raised: %s\n%s", job_id, e, traceback.format_exc())
+
+
 async def main():
     # Step 1/2: download + verify-load the single target model BEFORE
     # connecting to the proxy, so the worker never advertises itself as
@@ -2189,6 +2324,12 @@ async def main():
         logger.error("FATAL: could not load target model '%s': %s\n%s",
                      f"{TARGET_MODEL_REPO}/{FILE_NAME}", e, traceback.format_exc())
         sys.exit(1)
+
+    # Step 1.5: kick off a warm-up "hi" job in the background so the model
+    # loads in the persistent runner subprocess right away instead of on the
+    # first real request. Runs detached so it doesn't block connecting to the
+    # proxy (and any load-time OOM gets shrunk gracefully by the crash path).
+    threading.Thread(target=_warm_up_runner, daemon=True, name="warmup").start()
 
     client = ProxyClient(CONFIG, MODELS.target_model_id, TARGET_MODEL_REPO, FILE_NAME)
     monitor_task = asyncio.create_task(disk_monitor_loop())

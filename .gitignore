@@ -1,3 +1,8 @@
 /research
 .env
 Proxy-Client/inferece.ipynb
+loadtest_results.csv
+loadtest_results.json
+tool_call_test_results.json
+worker.log
+__pycache__
