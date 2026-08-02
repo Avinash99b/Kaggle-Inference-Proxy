@@ -1037,6 +1037,81 @@ def _sanitize_tool_calls_for_template(tool_calls: list) -> list:
     return sanitized
 
 
+def _estimate_prompt_tokens(llm, messages: list, tools=None) -> int:
+    """Conservative estimate of the rendered prompt token count, using the
+    model's own tokenizer on each message's text plus a per-message template
+    overhead and the tools-definition block. Deliberately overestimates a
+    little so truncation based on it never actually overflows n_ctx."""
+    def _msg_tokens(m: dict) -> int:
+        parts = []
+        if m.get("content"):
+            parts.append(str(m["content"]))
+        for tc in (m.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            if fn.get("name"):
+                parts.append(fn["name"])
+            if fn.get("arguments"):
+                parts.append(fn["arguments"])
+        n = 0
+        for p in parts:
+            try:
+                n += len(llm.tokenize(p.encode("utf-8"), add_bos=False))
+            except Exception:
+                n += max(1, len(p) // 3)
+        return n + 8  # role tags / template overhead per message
+
+    try:
+        tools_est = len(llm.tokenize(json.dumps(tools).encode("utf-8"), add_bos=False)) + 32 if tools else 0
+    except Exception:
+        tools_est = 256 if tools else 0
+    return sum(_msg_tokens(m) for m in messages) + tools_est
+
+
+def _truncate_messages_to_fit(llm, messages: list, max_prompt_tokens: int,
+                              tools=None) -> tuple:
+    """Drop the OLDEST messages (keeping the system prompt and the most
+    recent context) so the estimated rendered prompt fits within
+    max_prompt_tokens. Returns (kept_messages, dropped_count).
+
+    Tool-call/result groups are never split at the head of the kept history:
+    if the first kept message would be a 'tool' result whose assistant
+    tool_call was just dropped, that tool message is dropped too."""
+    if not messages:
+        return messages, 0
+
+    keep_base = 1 if messages[0].get("role") == "system" else 0
+
+    def cost_of(candidate: list) -> int:
+        return _estimate_prompt_tokens(llm, candidate, tools)
+
+    # Fast path: everything already fits.
+    if cost_of(messages) <= max_prompt_tokens:
+        return messages, 0
+
+    # Find the LARGEST kept suffix (most context) that still fits. Iterate
+    # the cut point forward so the first fit is the most context kept.
+    best = None
+    for i in range(keep_base, len(messages)):
+        candidate = messages[i:] if keep_base == 0 else messages[:1] + messages[i:]
+        while candidate and candidate[0].get("role") == "tool":
+            candidate = candidate[1:]
+        if candidate and cost_of(candidate) <= max_prompt_tokens:
+            best = candidate
+            break
+
+    if best is None:
+        # Even a single recent turn doesn't fit; keep the newest few messages
+        # and let llama-cpp-python raise its own context-window error rather
+        # than silently dropping the actual request.
+        candidate = messages[-4:]
+        while candidate and candidate[0].get("role") == "tool":
+            candidate = candidate[1:]
+        best = candidate or messages[-1:]
+
+    dropped = len(messages) - len(best)
+    return best, dropped
+
+
 def run_job(llm, job: dict, job_id: str) -> None:
     kind = job["kind"]
 
@@ -1067,8 +1142,30 @@ def run_job(llm, job: dict, job_id: str) -> None:
         gen_kwargs["seed"] = job["seed"]
 
     if kind == "chat":
+        messages = _sanitize_messages_for_template(job["messages"])
+
+        # Reserve headroom for generation: with max_tokens=None (unlimited),
+        # llama-cpp-python generates until the KV cache is FULL, then stops
+        # silently -- so a ~32k-token prompt with a 32768 window leaves only
+        # a few hundred tokens of room and the response gets cut off
+        # mid-stream (seen as "total time = 32767 tokens" every job). Reserve
+        # min(max_tokens, 25% of n_ctx) for the response and truncate the
+        # OLDEST turns to fit, so generation isn't clipped at the context edge.
+        n_ctx = llm.n_ctx()
+        max_tokens = job.get("max_tokens")
+        reserve = max(256, n_ctx // 4)
+        if max_tokens and max_tokens > 0 and max_tokens < n_ctx:
+            reserve = max_tokens
+        budget = max(n_ctx - reserve, 256)
+        truncated, dropped = _truncate_messages_to_fit(llm, messages, budget, tools)
+        if dropped:
+            logger.warning(
+                "job %s: prompt too large for n_ctx=%d; dropped %d oldest message(s) "
+                "(reserving ~%d tokens for generation)",
+                job_id, n_ctx, dropped, reserve,
+            )
         chat_kwargs = {
-            "messages": _sanitize_messages_for_template(job["messages"]),
+            "messages": truncated,
             **gen_kwargs,
         }
         if tools is not None:
