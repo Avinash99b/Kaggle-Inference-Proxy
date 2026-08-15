@@ -1,11 +1,13 @@
 import { useState, useMemo } from 'react';
 import { useListDeployments, useStopDeployment } from '@workspace/api-client-react';
+import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
+import { RedeployModal } from './RedeployModal';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -57,6 +59,7 @@ export function DeploymentsTab() {
   const queryClient = useQueryClient();
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [showAll, setShowAll] = useState(false);
+  const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
 
   const handleRefresh = () => {
     queryClient.invalidateQueries({ queryKey: getListDeploymentsQueryKey() });
@@ -325,6 +328,18 @@ export function DeploymentsTab() {
                     <div className="flex-1" />
                   )}
 
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-shrink-0 border-border/50"
+                    onClick={() => setRedeployTarget(dep)}
+                    disabled={redeployTarget?.deployment_id === dep.deployment_id}
+                    data-testid={`button-redeploy-${dep.deployment_id}`}
+                  >
+                    <RotateCcw className="w-3 h-3 mr-1.5" />
+                    Redeploy
+                  </Button>
+
                   {isRunning && (
                     <Button
                       variant="destructive"
@@ -347,6 +362,12 @@ export function DeploymentsTab() {
           })}
         </div>
       )}
+
+      <RedeployModal
+        isOpen={!!redeployTarget}
+        onClose={() => setRedeployTarget(null)}
+        deployment={redeployTarget}
+      />
     </div>
   );
 }
