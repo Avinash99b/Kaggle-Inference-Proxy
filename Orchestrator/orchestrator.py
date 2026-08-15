@@ -78,14 +78,25 @@ login nor the fallback produces a session for some account -- that
 account's quota refresh is simply skipped (see the health/`/api/accounts`
 surfacing of `session_status`) until a later reauth attempt succeeds.
 
-NOTEBOOK FORMAT: the generated notebook mirrors the known-working
-`inferece.ipynb` two-cell shape exactly:
+NOTEBOOK FORMAT: the generated notebook embeds the worker scripts
+directly as IPython `%%writefile` cell magics -- there are no external
+URLs to fetch from, so no `notebook_template_url` / download step is
+needed:
   1. a config cell that sets env vars,
-  2. a single `!python <script>` cell that fetches and runs the worker.
-Cell `source` is always stored as a list of lines, each ending in `\n`
-(the standard nbformat convention) except the last line -- never as a
-single flattened string -- since Kaggle/Jupyter do not insert missing
-newlines between list elements themselves.
+  2. a `%%writefile inference_server_kaggle.py` cell carrying the full
+     inference client source,
+  3. an optional `%%writefile inference_runner_proc.py` cell carrying
+     the subprocess runner source (when `inference_subprocess_file` is
+     configured),
+  4. a single `!python inference_server_kaggle.py` cell that starts the
+     worker.
+The worker source text is read from local files once at startup (see
+`inference_client_file` / `inference_subprocess_file` in the config),
+never fetched over the network. Cell `source` is always stored as a
+list of lines, each ending in `\n` (the standard nbformat convention)
+except the last line -- never as a single flattened string -- since
+Kaggle/Jupyter do not insert missing newlines between list elements
+themselves.
 
 STATUS SERIALIZATION: kaggle's kernels_status() can return a
 KernelWorkerStatus enum (not a plain string) on its `.status` attribute.
@@ -336,9 +347,18 @@ class OrchestratorConfig:
     orchestrator_port: int
     accounts: List[dict]
     hf_token: Optional[str]
-    notebook_template_url: str
     quota_refresh_interval_minutes: int
     deployment_status_check_interval_seconds: int
+    # Local path to the inference client script (inferece_client.py) whose
+    # source is embedded into every generated notebook via a `%%writefile`
+    # cell -- no URL is needed anymore. Defaults to
+    # <repo>/Proxy-Client/inferece_client.py relative to this file.
+    inference_client_file: str = ""
+    # Optional local path to the inference subprocess runner script
+    # (inference_runner_proc.py); when set, its source is embedded into
+    # the notebook alongside the main inference script. Defaults to
+    # <repo>/Proxy-Client/inference_runner_proc.py relative to this file.
+    inference_subprocess_file: Optional[str] = None
     # Shared secret required to call any /api/* endpoint (as
     # `Authorization: Bearer <secret>`) or open the /ws WebSocket (as
     # `?secret=<secret>`, since browsers can't set custom headers on
@@ -351,9 +371,6 @@ class OrchestratorConfig:
     # known-working reference config).
     machine_shape: str = "NvidiaTeslaT4"
     enable_tpu: bool = False
-    # Optional URL to inference subprocess file that gets downloaded
-    # alongside the main inference script.
-    inference_subprocess_file: Optional[str] = None
     # Deployments older than this (measured from DeploymentState.created_at)
     # are automatically torn down (Kaggle kernel deleted + local state
     # cleared) by deployment_status_loop's periodic sweep. Default is one
@@ -1223,19 +1240,25 @@ def _lines_with_newlines(text: str) -> List[str]:
 
 
 class NotebookGenerator:
-    """Generates the two-cell Kaggle inference notebook.
+    """Generates the multi-cell Kaggle inference notebook.
 
-    Mirrors the known-working `inferece.ipynb` shape exactly:
+    Embeds the inference client (and optional subprocess runner) source
+    directly into the notebook via `%%writefile` cell magics -- nothing
+    is fetched from a URL at run time:
       cell 0: config / env-var setup
-      cell 1: `!python <script>` -- fetches the worker script and runs
-              it as a shell command in-cell (not via subprocess.Popen),
-              matching the reference notebook so behavior in Kaggle
-              matches what was already verified locally.
+      cell 1: `%%writefile inference_server_kaggle.py` + worker source
+      cell 2: `%%writefile inference_runner_proc.py` + runner source
+              (only when a subprocess source is configured)
+      cell 3: `!python inference_server_kaggle.py`
     """
 
-    def __init__(self, worker_script_url: str, inference_subprocess_file_url: Optional[str] = None):
-        self.worker_script_url = worker_script_url
-        self.inference_subprocess_file_url = inference_subprocess_file_url
+    def __init__(
+        self,
+        worker_script_source: str,
+        inference_subprocess_file_source: Optional[str] = None,
+    ):
+        self.worker_script_source = worker_script_source
+        self.inference_subprocess_file_source = inference_subprocess_file_source
 
     def generate(
         self,
@@ -1243,6 +1266,12 @@ class NotebookGenerator:
         config: "OrchestratorConfig",
     ) -> dict:
         """Generate notebook with placeholders replaced."""
+
+        if not self.worker_script_source:
+            raise RuntimeError(
+                "NotebookGenerator has no inference client source to embed; "
+                "cannot generate a notebook without it."
+            )
 
         config_cell_text = (
             "import os\n"
@@ -1262,43 +1291,61 @@ class NotebookGenerator:
             "})"
         )
 
-        # Matches the reference notebook's second cell exactly: download
-        # the worker script with wget, then invoke it with `!python`
-        # (an in-cell shell command) rather than subprocess.Popen, since
-        # Popen backgrounds the process and returns immediately -- the
-        # kernel would then be considered "complete" by Kaggle with the
-        # worker never having actually run.
-        run_cell_commands = [
-            f"!wget -q \"{self.worker_script_url}\" -O inference_server_kaggle.py"
+        cells = [
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": "config-cell",
+                "metadata": {},
+                "outputs": [],
+                "source": _lines_with_newlines(config_cell_text),
+            },
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": "write-worker-cell",
+                "metadata": {},
+                "outputs": [],
+                # %%writefile persists the whole cell body (everything
+                # after the first line) verbatim to inference_server_kaggle.py,
+                # so the worker never needs to be downloaded from a URL.
+                "source": _lines_with_newlines(
+                    f"%%writefile inference_server_kaggle.py\n{self.worker_script_source}"
+                ),
+            },
         ]
-        
-        if self.inference_subprocess_file_url:
-            run_cell_commands.append(
-                f" && wget -q \"{self.inference_subprocess_file_url}\" -O inference_runner_proc.py"
+
+        if self.inference_subprocess_file_source:
+            cells.append(
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "id": "write-runner-cell",
+                    "metadata": {},
+                    "outputs": [],
+                    "source": _lines_with_newlines(
+                        f"%%writefile inference_runner_proc.py\n{self.inference_subprocess_file_source}"
+                    ),
+                }
             )
-        
-        run_cell_commands.append(" && python inference_server_kaggle.py")
-        run_cell_text = "".join(run_cell_commands)
+
+        # Run the worker as an in-cell shell command (not subprocess.Popen,
+        # which backgrounds the process and returns immediately -- the
+        # kernel would then be considered "complete" by Kaggle with the
+        # worker never having actually run).
+        cells.append(
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": "run-cell",
+                "metadata": {},
+                "outputs": [],
+                "source": _lines_with_newlines("!python inference_server_kaggle.py"),
+            }
+        )
 
         notebook = {
-            "cells": [
-                {
-                    "cell_type": "code",
-                    "execution_count": None,
-                    "id": "config-cell",
-                    "metadata": {},
-                    "outputs": [],
-                    "source": _lines_with_newlines(config_cell_text),
-                },
-                {
-                    "cell_type": "code",
-                    "execution_count": None,
-                    "id": "run-cell",
-                    "metadata": {},
-                    "outputs": [],
-                    "source": _lines_with_newlines(run_cell_text),
-                },
-            ],
+            "cells": cells,
             "metadata": {
                 "kernelspec": {
                     "display_name": "Python 3",
@@ -1995,10 +2042,7 @@ class Orchestrator:
                     "payload. Refusing to start with the API unauthenticated."
                 )
 
-            self.generator = NotebookGenerator(
-                self.config.notebook_template_url,
-                self.config.inference_subprocess_file
-            )
+            self.generator = self._build_notebook_generator()
             self.hf = HuggingFaceService(self.config.hf_token)
 
             logger.info("Loading saved state...")
@@ -2344,6 +2388,43 @@ class Orchestrator:
             f"{stale_removed_count} stale deployments removed"
         )
 
+    def _load_source_file(self, path: str, label: str) -> str:
+        """
+        Reads a worker script's full source text from a local file.
+
+        The generated notebook embeds worker sources directly via
+        `%%writefile` cells, so the local files are required -- there are
+        no URLs anymore. Raises a clear RuntimeError if the file cannot be
+        read so a misconfigured deployment fails loudly at startup instead
+        of silently shipping a broken notebook.
+        """
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to read {label} from {path}: {e}. The notebook embeds "
+                f"worker sources via %%writefile cells, so the local files are "
+                f"required -- there are no URLs anymore. Set 'inference_client_file' "
+                f"in the config to point at the inference client script."
+            ) from e
+
+    def _build_notebook_generator(self) -> NotebookGenerator:
+        """
+        Builds the NotebookGenerator from local file sources (never URLs):
+        the inference client source is mandatory; the subprocess runner
+        source is embedded too whenever `inference_subprocess_file` is set.
+        """
+        worker_source = self._load_source_file(
+            self.config.inference_client_file, "inference client script"
+        )
+        subprocess_source = None
+        if self.config.inference_subprocess_file:
+            subprocess_source = self._load_source_file(
+                self.config.inference_subprocess_file, "inference subprocess script"
+            )
+        return NotebookGenerator(worker_source, subprocess_source)
+
     def _load_config(self) -> OrchestratorConfig:
         """
         Loads config from the ORCHESTRATOR_CONFIG env var: base64-encoded
@@ -2385,19 +2466,27 @@ class Orchestrator:
                     f"it matches what Kaggle expects."
                 )
 
+            # Worker sources are embedded into generated notebooks via
+            # %%writefile cells, so only local paths are needed -- never
+            # URLs. Default to the sibling Proxy-Client/ directory next to
+            # this file (which the Dockerfile also copies into the image).
+            _orchestrator_dir = Path(__file__).resolve().parent
+            _default_client_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inferece_client.py")
+            _default_subprocess_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inference_runner_proc.py")
+
             return OrchestratorConfig(
                 proxy_url=config_dict.get("proxy_url", ""),
                 proxy_shared_secret=config_dict.get("proxy_shared_secret", ""),
                 orchestrator_port=config_dict.get("orchestrator_port", 5000),
                 accounts=config_dict.get("accounts", []),
                 hf_token=config_dict.get("hf_token"),
-                notebook_template_url=config_dict.get("notebook_template_url", ""),
+                inference_client_file=config_dict.get("inference_client_file") or _default_client_file,
                 quota_refresh_interval_minutes=config_dict.get("quota_refresh_interval_minutes", 10),
                 deployment_status_check_interval_seconds=config_dict.get("deployment_status_check_interval_seconds", 30),
                 orchestrator_api_shared_secret=config_dict.get("orchestrator_api_shared_secret", ""),
                 machine_shape=machine_shape,
                 enable_tpu=config_dict.get("enable_tpu", False),
-                inference_subprocess_file=config_dict.get("inference_subprocess_file"),
+                inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
                 max_deployment_age_hours=config_dict.get("max_deployment_age_hours", 24.0),
             )
         except HTTPException:

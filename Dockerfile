@@ -61,6 +61,10 @@ RUN pip install -r /tmp/orch_reqs.txt -r /tmp/proxy_reqs.txt \
 # Copy application files
 COPY Orchestrator/ ./Orchestrator/
 COPY Proxy-Server/ ./Proxy-Server/
+# Worker scripts (inferece_client.py / inference_runner_proc.py) are
+# embedded into generated Kaggle notebooks via %%writefile cells, so they
+# must be present in the image -- no URLs are fetched at deploy time.
+COPY Proxy-Client/ ./Proxy-Client/
 
 # Copy the built dashboard from Stage 1
 COPY --from=builder /workspace/artifacts/dashboard/dist/public ./dashboard/dist/public
