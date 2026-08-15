@@ -78,6 +78,19 @@ login nor the fallback produces a session for some account -- that
 account's quota refresh is simply skipped (see the health/`/api/accounts`
 surfacing of `session_status`) until a later reauth attempt succeeds.
 
+REDIS PERSISTENCE: login sessions (Playwright storage_state) and the
+latest quota snapshot are persisted to Redis whenever `redis_url` is
+present in the orchestrator config, so a restarted orchestrator reuses
+its last known sessions instead of logging into every Kaggle account
+headlessly again. All keys are namespaced with "-llama-cpp" (see
+`SESSION_REDIS_KEY_PREFIX` / `QUOTA_REDIS_KEY_PREFIX`) so several
+orchestrator deployments can share one Redis instance without
+colliding. Redis is entirely optional and degrades gracefully: if no
+`redis_url` is configured (or Redis is unreachable) every store call is
+a no-op and behavior falls back to the in-memory startup-login model.
+Sessions acquired via startup login or reauthentication are written
+back to Redis; quota refreshes write the latest snapshot back as well.
+
 NOTEBOOK FORMAT: the generated notebook embeds the worker scripts
 directly as IPython `%%writefile` cell magics -- there are no external
 URLs to fetch from, so no `notebook_template_url` / download step is
@@ -199,6 +212,21 @@ WS_CLOSE_POLICY_VIOLATION = 1008
 # attempt reauthentication in lockstep.
 REAUTH_MIN_DAYS = 2.0
 REAUTH_MAX_DAYS = 5.0
+
+# Redis-backed session/quota persistence. Login sessions (Playwright
+# storage_state) and the latest quota snapshot are stored in Redis so a
+# restart doesn't force a fresh headless login for every account. Keys
+# are namespaced with "-llama-cpp" so multiple orchestrator deployments
+# can share one Redis instance without colliding (override the suffix
+# via the REDIS_KEY_SUFFIX env var if you want a different namespace).
+REDIS_KEY_SUFFIX = os.environ.get("REDIS_KEY_SUFFIX", "llama-cpp")
+SESSION_REDIS_KEY_PREFIX = f"kaggle-session-{REDIS_KEY_SUFFIX}"
+QUOTA_REDIS_KEY_PREFIX = f"kaggle-quota-{REDIS_KEY_SUFFIX}"
+# TTL for persisted keys. Session reauth windows are 2-5 days, so a
+# week-long TTL keeps them available as long as they're trusted without
+# letting stale keys accumulate forever; quotas refresh weekly on Kaggle.
+SESSION_REDIS_TTL_SECONDS = 7 * 24 * 3600
+QUOTA_REDIS_TTL_SECONDS = 7 * 24 * 3600
 
 # Kaggle homepage used purely as an "are we actually logged in" probe
 # after loading a storage_state into a fresh browser context, and to
@@ -349,6 +377,11 @@ class OrchestratorConfig:
     hf_token: Optional[str]
     quota_refresh_interval_minutes: int
     deployment_status_check_interval_seconds: int
+    # Optional redis:// URL used to persist Kaggle login sessions and the
+    # latest quota snapshot (see REDIS PERSISTENCE in the module docstring).
+    # When unset/None, everything runs in-memory only (startup login per
+    # restart). Keys are namespaced with "-llama-cpp".
+    redis_url: Optional[str] = None
     # Local path to the inference client script (inferece_client.py) whose
     # source is embedded into every generated notebook via a `%%writefile`
     # cell -- no URL is needed anymore. Defaults to
@@ -440,6 +473,144 @@ def _websocket_secret_is_valid(websocket: WebSocket) -> bool:
 
 
 ###############################################################################
+# Redis Store (persistent login sessions + quota snapshots)
+###############################################################################
+
+
+class RedisStore:
+    """
+    Minimal Redis-backed JSON key/value store for Kaggle login sessions
+    (Playwright storage_state) and quota snapshots, so a restarted
+    orchestrator reuses its last known sessions instead of logging into
+    every account headlessly again.
+
+    Fully optional: when no `redis_url` is configured (or Redis is
+    unreachable/absent) every operation is a graceful no-op and the
+    orchestrator falls back to the in-memory startup-login model. Keys
+    are namespaced with "-llama-cpp" (see SESSION_REDIS_KEY_PREFIX /
+    QUOTA_REDIS_KEY_PREFIX) so several deployments can share one Redis
+    instance without collisions.
+    """
+
+    def __init__(self, url: Optional[str] = None):
+        self.url = url or None
+        self._client = None
+        self._disabled = False
+        self._lock = threading.Lock()
+
+    def _connect(self):
+        """Lazily creates the redis client on first use. Never raises."""
+        if self._client is not None or self._disabled:
+            return self._client
+        if not self.url:
+            self._disabled = True
+            return None
+        try:
+            import redis as redis_lib
+
+            with self._lock:
+                if self._client is None and not self._disabled:
+                    client = redis_lib.Redis.from_url(
+                        self.url,
+                        decode_responses=True,
+                        socket_connect_timeout=5,
+                        socket_timeout=5,
+                    )
+                    client.ping()
+                    self._client = client
+        except Exception as e:
+            logger.warning(
+                f"RedisStore: disabled (could not connect to {self.url}): {e}"
+            )
+            self._client = None
+            self._disabled = True
+        return self._client
+
+    @property
+    def available(self) -> bool:
+        return self._connect() is not None
+
+    # -- key namespaces ---------------------------------------------------
+
+    @staticmethod
+    def session_key(account_id: str) -> str:
+        return f"{SESSION_REDIS_KEY_PREFIX}:{account_id}"
+
+    @staticmethod
+    def quota_key(account_id: str) -> str:
+        return f"{QUOTA_REDIS_KEY_PREFIX}:{account_id}"
+
+    # -- low-level JSON get/set -------------------------------------------
+
+    def get_json(self, key: str) -> Optional[dict]:
+        client = self._connect()
+        if client is None:
+            return None
+        try:
+            raw = client.get(key)
+            if not raw:
+                return None
+            value = json.loads(raw)
+            return value if isinstance(value, dict) else None
+        except Exception as e:
+            logger.warning(f"RedisStore: get {key} failed: {e}")
+            return None
+
+    def set_json(self, key: str, value: dict, ttl: int = SESSION_REDIS_TTL_SECONDS) -> bool:
+        client = self._connect()
+        if client is None:
+            return False
+        try:
+            client.set(key, json.dumps(value, default=_json_safe_default), ex=ttl)
+            return True
+        except Exception as e:
+            logger.warning(f"RedisStore: set {key} failed: {e}")
+            return False
+
+    def delete(self, key: str) -> bool:
+        client = self._connect()
+        if client is None:
+            return False
+        try:
+            client.delete(key)
+            return True
+        except Exception as e:
+            logger.warning(f"RedisStore: delete {key} failed: {e}")
+            return False
+
+    # -- sessions ----------------------------------------------------------
+
+    def load_session(self, account_id: str) -> Optional[dict]:
+        return self.get_json(self.session_key(account_id))
+
+    def save_session(self, account_id: str, session: dict) -> bool:
+        return self.set_json(self.session_key(account_id), session)
+
+    def delete_session(self, account_id: str) -> bool:
+        return self.delete(self.session_key(account_id))
+
+    # -- quotas -------------------------------------------------------------
+
+    def load_quota(self, account_id: str) -> Optional[dict]:
+        return self.get_json(self.quota_key(account_id))
+
+    def save_quota(self, account_id: str, quota: dict) -> bool:
+        return self.set_json(self.quota_key(account_id), quota, ttl=QUOTA_REDIS_TTL_SECONDS)
+
+    def delete_quota(self, account_id: str) -> bool:
+        return self.delete(self.quota_key(account_id))
+
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+        self._disabled = True
+
+
+###############################################################################
 # Kaggle Session Manager (Playwright storage-state based quota auth)
 ###############################################################################
 
@@ -497,6 +668,11 @@ class KaggleSessionManager:
         self._sessions: Dict[str, dict] = {}
         self._loaded = False
         self._playwright = None  # lazily started, shared across calls
+        # Optional RedisStore for persisting sessions/quota across
+        # restarts (see the REDIS PERSISTENCE docstring). Set by
+        # Orchestrator.startup from config.redis_url; None means
+        # in-memory only.
+        self.redis: Optional["RedisStore"] = None
 
         # CRITICAL: Playwright's sync API is greenlet-based and binds its
         # internal dispatch loop to whichever OS thread called
@@ -621,6 +797,61 @@ class KaggleSessionManager:
             f"KaggleSessionManager: loaded {len(sessions)} account session(s) from "
             f"{SESSIONS_ENV_VAR} (decoded once; kept in memory only)."
         )
+
+    def load_sessions_from_redis(self, account_ids: Set[str]) -> Set[str]:
+        """
+        Loads persisted sessions for `account_ids` from Redis (if a
+        RedisStore is configured), so a restarted orchestrator reuses its
+        last known Kaggle sessions instead of logging in headlessly again.
+
+        Returns the set of account_ids successfully restored. Only
+        accounts the caller still needs a session for should be passed
+        in; accounts already holding an in-memory session are left
+        untouched. A missing/invalid entry (no storage_state) is simply
+        skipped -- it just means that account will need a fresh login.
+        """
+        if self.redis is None:
+            return set()
+
+        restored: Set[str] = set()
+        for account_id in account_ids:
+            entry = self.redis.load_session(account_id)
+            if not isinstance(entry, dict) or "storage_state" not in entry:
+                continue
+            storage_state = entry["storage_state"]
+            if not isinstance(storage_state, dict):
+                continue
+            with self._lock:
+                self._sessions[account_id] = {
+                    "storage_state": storage_state,
+                    "generated_at": entry.get("generated_at"),
+                    "last_verified": entry.get("last_verified"),
+                    "next_reauth_after": entry.get("next_reauth_after")
+                    or self._format_iso(self._random_reauth_deadline()),
+                    "last_auth_failure": entry.get("last_auth_failure"),
+                    "status": entry.get("status", "ok"),
+                }
+                self._loaded = True
+            restored.add(account_id)
+
+        if restored:
+            logger.info(
+                f"KaggleSessionManager: restored {len(restored)} session(s) from Redis: "
+                f"{sorted(restored)}"
+            )
+        return restored
+
+    def _persist_session(self, account_id: str) -> None:
+        """Writes the current in-memory session for `account_id` back to
+        Redis (no-op when no RedisStore is configured)."""
+        if self.redis is None:
+            return
+        with self._lock:
+            entry = self._sessions.get(account_id)
+            if entry is None:
+                return
+            session_copy = dict(entry)
+        self.redis.save_session(account_id, session_copy)
 
     @property
     def loaded(self) -> bool:
@@ -944,6 +1175,7 @@ class KaggleSessionManager:
                 "last_auth_failure": None,
                 "status": "ok",
             }
+        self._persist_session(account.account_id)
         logger.info(
             f"KaggleSessionManager: session refreshed via Playwright login for "
             f"{account.account_id}; next_reauth_after={new_deadline}"
@@ -1020,6 +1252,7 @@ class KaggleSessionManager:
                         "status": "ok",
                     }
                     self._loaded = True
+                self._persist_session(account_id)
                 succeeded.add(account_id)
                 logger.info(f"KaggleSessionManager: startup login succeeded for {account_id}.")
 
@@ -1174,6 +1407,7 @@ class KaggleSessionManager:
                 entry["status"] = "ok"
                 entry["last_verified"] = self._format_iso(datetime.now(timezone.utc))
                 entry["last_auth_failure"] = None
+        self._persist_session(account_id)
 
     def _mark_expired(self, account_id: str, error_detail: str) -> None:
         with self._lock:
@@ -1181,6 +1415,7 @@ class KaggleSessionManager:
             if entry is not None:
                 entry["status"] = "SESSION_EXPIRED"
                 entry["last_auth_failure"] = self._format_iso(datetime.now(timezone.utc))
+        self._persist_session(account_id)
         logger.error(f"KaggleSessionManager: marking {account_id} SESSION_EXPIRED: {error_detail}")
 
 
@@ -2087,44 +2322,68 @@ class Orchestrator:
                     )
 
             # SESSIONS: primary path is now a live, headless Playwright
-            # login for every account, run right here at process
-            # startup (not at image-build time -- Kaggle sessions/cookies
-            # would go stale sitting in a built image anyway). This
-            # replaces the old "load_from_env is the only source" model.
+            # login for every account that doesn't already have a session
+            # persisted in Redis (when redis_url is configured). Sessions
+            # are reused across restarts via Redis; only accounts still
+            # missing a session after that get a live login, and those
+            # logins (plus any reauth) are written back to Redis.
             #
-            # Because this runs headless with no human present, some or
-            # all accounts may hit a CAPTCHA/bot-detection challenge and
-            # fail -- that's expected on many server IPs. Each failure is
-            # logged and skipped (never aborts startup); KAGGLE_SESSIONS_JSON
-            # (or the on-disk sessions file) is then consulted, but only
-            # to fill in whichever accounts didn't get a session here.
-            logger.info(
-                f"Logging into {len(self.accounts)} Kaggle account(s) headlessly "
-                f"at startup..."
-            )
-            logged_in = self.sessions.login_all_accounts(list(self.accounts.values()))
-            logger.info(
-                f"Startup login: {len(logged_in)}/{len(self.accounts)} account(s) "
-                f"succeeded directly."
-            )
+            # Because startup login runs headless with no human present,
+            # some or all accounts may hit a CAPTCHA/bot-detection
+            # challenge and fail -- that's expected on many server IPs.
+            # Each failure is logged and skipped (never aborts startup);
+            # KAGGLE_SESSIONS_JSON (or the on-disk sessions file) is then
+            # consulted, but only to fill in whichever accounts still have
+            # no session at all.
+            self.sessions.redis = RedisStore(self.config.redis_url)
+            if self.sessions.redis.available:
+                logger.info("Redis persistence enabled for Kaggle sessions and quota snapshots.")
+            else:
+                logger.info(
+                    "No usable redis_url configured; running with in-memory sessions only "
+                    "(startup login per restart)."
+                )
 
-            missing = set(self.accounts.keys()) - logged_in
+            redis_loaded = self.sessions.load_sessions_from_redis(set(self.accounts.keys()))
+            missing = set(self.accounts.keys()) - redis_loaded
+            logged_in: Set[str] = set()
             if missing:
                 logger.info(
-                    f"Attempting {SESSIONS_ENV_VAR}/fallback-file session for "
-                    f"{len(missing)} account(s) that failed startup login: "
-                    f"{sorted(missing)}"
+                    f"Logging into {len(missing)} Kaggle account(s) headlessly (no "
+                    f"Redis session for them: {sorted(missing)})..."
                 )
-                self.sessions.load_fallback_for_missing(missing)
+                logged_in = self.sessions.login_all_accounts(
+                    [self.accounts[a] for a in missing]
+                )
+                logger.info(
+                    f"Startup login: {len(logged_in)}/{len(missing)} of the missing "
+                    f"account(s) succeeded directly."
+                )
+            else:
+                logger.info(
+                    f"All {len(self.accounts)} account session(s) restored from Redis; "
+                    f"no startup login needed."
+                )
+
+            still_missing = missing - logged_in
+            if still_missing:
+                logger.info(
+                    f"Attempting {SESSIONS_ENV_VAR}/fallback-file session for "
+                    f"{len(still_missing)} account(s) that failed startup login: "
+                    f"{sorted(still_missing)}"
+                )
+                self.sessions.load_fallback_for_missing(still_missing)
 
             for account_id in self.accounts:
                 if not self.sessions.has_session(account_id):
                     logger.warning(
-                        f"Account {account_id} has no Kaggle session at all (startup "
-                        f"login failed and no fallback entry exists); quota refresh "
-                        f"will be skipped for this account until the next reauth "
-                        f"attempt or a fallback session is provided."
+                        f"Account {account_id} has no Kaggle session at all (no Redis "
+                        f"entry, startup login failed, and no fallback entry exists); "
+                        f"quota refresh will be skipped for this account until the "
+                        f"next reauth attempt or a fallback session is provided."
                     )
+
+            self._load_quotas_from_redis()
 
             logger.info("Refreshing quotas (using freshly logged-in / stored Playwright sessions)...")
             await self.refresh_quotas()
@@ -2152,6 +2411,11 @@ class Orchestrator:
             self.sessions.close()
         except Exception as e:
             logger.warning(f"Error during KaggleSessionManager shutdown: {e}")
+        try:
+            if self.sessions.redis is not None:
+                self.sessions.redis.close()
+        except Exception as e:
+            logger.warning(f"Error during RedisStore shutdown: {e}")
 
     async def _reconcile_account_deployment(self, account: "AccountState") -> Optional[str]:
         """
@@ -2425,6 +2689,33 @@ class Orchestrator:
             )
         return NotebookGenerator(worker_source, subprocess_source)
 
+    def _load_quotas_from_redis(self) -> None:
+        """
+        Pre-populates each account's quota fields from the last snapshot
+        persisted in Redis (when redis_url is configured), so a restart
+        shows the previous quota immediately instead of zeros until the
+        first live refresh lands. A missing snapshot for an account is
+        simply skipped -- the startup refresh will fill it in.
+        """
+        if self.sessions.redis is None:
+            return
+        restored = 0
+        for account in self.accounts.values():
+            quota = self.sessions.redis.load_quota(account.account_id)
+            if not quota:
+                continue
+            account.gpu_quota_total_seconds = quota.get("gpu_quota_total_seconds", 0) or 0
+            account.gpu_quota_used_seconds = quota.get("gpu_quota_used_seconds", 0) or 0
+            account.gpu_quota_remaining_seconds = quota.get("gpu_quota_remaining_seconds", 0) or 0
+            account.gpu_quota_refresh_time = quota.get("gpu_quota_refresh_time", "") or ""
+            account.last_quota_update = quota.get("last_quota_update", 0) or 0
+            restored += 1
+        if restored:
+            logger.info(
+                f"Restored quota snapshots for {restored}/{len(self.accounts)} "
+                f"account(s) from Redis."
+            )
+
     def _load_config(self) -> OrchestratorConfig:
         """
         Loads config from the ORCHESTRATOR_CONFIG env var: base64-encoded
@@ -2481,6 +2772,7 @@ class Orchestrator:
                 accounts=config_dict.get("accounts", []),
                 hf_token=config_dict.get("hf_token"),
                 inference_client_file=config_dict.get("inference_client_file") or _default_client_file,
+                redis_url=config_dict.get("redis_url"),
                 quota_refresh_interval_minutes=config_dict.get("quota_refresh_interval_minutes", 10),
                 deployment_status_check_interval_seconds=config_dict.get("deployment_status_check_interval_seconds", 30),
                 orchestrator_api_shared_secret=config_dict.get("orchestrator_api_shared_secret", ""),
@@ -2530,6 +2822,15 @@ class Orchestrator:
                 account.gpu_quota_remaining_seconds = remaining
                 account.gpu_quota_refresh_time = refresh_time
                 account.last_quota_update = time.time()
+
+                if self.sessions.redis is not None:
+                    self.sessions.redis.save_quota(account.account_id, {
+                        "gpu_quota_total_seconds": total,
+                        "gpu_quota_used_seconds": used,
+                        "gpu_quota_remaining_seconds": remaining,
+                        "gpu_quota_refresh_time": refresh_time,
+                        "last_quota_update": time.time(),
+                    })
 
                 logger.info(f"Updated quota for {account.account_id}: {remaining}s remaining")
 
@@ -2960,6 +3261,15 @@ async def _refresh_account_bg(account_id: str):
             account.gpu_quota_remaining_seconds = remaining
             account.gpu_quota_refresh_time = refresh_time
             account.last_quota_update = time.time()
+
+            if orch.sessions.redis is not None:
+                orch.sessions.redis.save_quota(account.account_id, {
+                    "gpu_quota_total_seconds": total,
+                    "gpu_quota_used_seconds": used,
+                    "gpu_quota_remaining_seconds": remaining,
+                    "gpu_quota_refresh_time": refresh_time,
+                    "last_quota_update": time.time(),
+                })
 
             await orch.websocket.broadcast({
                 "event": "quota_update",

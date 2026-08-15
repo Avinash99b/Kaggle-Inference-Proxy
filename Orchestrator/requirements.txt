@@ -18,6 +18,9 @@ playwright>=1.57.0
 websockets>=12.0
 sse-starlette>=3.4.5
 
+# Redis-backed persistence for Kaggle login sessions + quota snapshots
+redis>=5.0.0
+
 # Development & Testing
 pytest>=7.4.3
 pytest-asyncio>=0.21.1
