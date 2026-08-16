@@ -5,6 +5,7 @@
  * Orchestrator Dashboard API — proxies to the remote orchestrator
  * OpenAPI spec version: 0.1.0
  */
+import type { DeploymentConfig } from './deploymentConfig';
 
 export interface DeploymentInput {
   account_id: string;
@@ -12,4 +13,5 @@ export interface DeploymentInput {
   model_file: string;
   model_name: string;
   estimated_quota_hours: number;
+  config?: DeploymentConfig;
 }

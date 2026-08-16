@@ -303,6 +303,22 @@ export function DeploymentsTab() {
                         </span>
                       </div>
                     )}
+                    {dep.config?.gpu && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-muted-foreground">Split</span>
+                        <span className="font-mono text-foreground font-medium">
+                          {dep.config.gpu.attempt_dual_gpu_split === false ? 'single' : dep.config.gpu.split_mode ?? 'tensor'}
+                        </span>
+                      </div>
+                    )}
+                    {dep.config?.gpu && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-muted-foreground">n_ctx / batch</span>
+                        <span className="font-mono text-foreground font-medium">
+                          {String(dep.config.gpu.n_ctx ?? 'max')} / {String(dep.config.gpu.n_batch ?? 1024)}
+                        </span>
+                      </div>
+                    )}
                     {dep.error_message && (
                       <div className="mt-2 p-2 bg-destructive/10 text-destructive text-xs rounded-sm font-mono whitespace-pre-wrap break-all border border-destructive/20">
                         {dep.error_message}

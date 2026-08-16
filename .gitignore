@@ -6,3 +6,9 @@ loadtest_results.json
 tool_call_test_results.json
 worker.log
 __pycache__
+testing
+
+# Runtime state / session transcripts contain live Kaggle credentials and
+# must never be committed.
+orchestrator_state.json
+session-*.md

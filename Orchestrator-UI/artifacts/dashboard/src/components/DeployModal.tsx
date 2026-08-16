@@ -4,6 +4,11 @@ import { useHuggingFaceGgufFiles } from '@/hooks/useHuggingFaceGgufFiles';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { useToast } from '@/hooks/use-toast';
 import {
+  LlamaConfigFields,
+  DEFAULT_LLAMA_CONFIG,
+  buildConfigFromState,
+} from '@/components/LlamaConfigFields';
+import {
   Dialog,
   DialogContent,
   DialogHeader,
@@ -308,6 +313,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const [modelFile, setModelFile] = useState('');
   const [modelName, setModelName] = useState('');
   const [hours, setHours] = useState('1');
+  const [llamaConfig, setLlamaConfig] = useState(DEFAULT_LLAMA_CONFIG);
 
   const { toast } = useToast();
   const { invalidateAll } = useQueryInvalidation();
@@ -350,6 +356,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
           model_file: modelFile,
           model_name: modelName || modelFile.split('/').pop()?.replace('.gguf', '') || modelFile,
           estimated_quota_hours: parseFloat(hours),
+          config: buildConfigFromState(llamaConfig),
         },
       },
       {
@@ -493,6 +500,9 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
               </p>
             )}
           </div>
+
+          {/* llama.cpp / GPU settings */}
+          <LlamaConfigFields value={llamaConfig} onChange={setLlamaConfig} />
 
           {/* Actions */}
           <div className="flex justify-end gap-2 pt-2">

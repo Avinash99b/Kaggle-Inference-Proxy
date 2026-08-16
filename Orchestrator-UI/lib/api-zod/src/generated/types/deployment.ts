@@ -5,6 +5,7 @@
  * Orchestrator Dashboard API — proxies to the remote orchestrator
  * OpenAPI spec version: 0.1.0
  */
+import type { DeploymentConfig } from './deploymentConfig';
 import type { DeploymentNotebookStatus } from './deploymentNotebookStatus';
 import type { DeploymentStatus } from './deploymentStatus';
 
@@ -24,4 +25,5 @@ export interface Deployment {
   error_message?: string | null;
   notebook_status?: DeploymentNotebookStatus;
   quota_reserved_seconds?: number;
+  config?: DeploymentConfig;
 }

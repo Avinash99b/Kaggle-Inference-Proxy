@@ -196,8 +196,11 @@ DEFAULT_CONFIG = {
     },
     "gpu": {
         "attempt_dual_gpu_split": True,
+        "split_mode": "tensor",
+        "tensor_split": None,
+        "flash_attn": True,
         "n_ctx": "max",
-        "n_batch": 512,
+        "n_batch": 1024,
         "n_threads": 0,
         "n_gpu_layers": -1,
     },
@@ -471,6 +474,12 @@ def ensure_llama_cpp_backend():
 
 ensure_llama_cpp_backend()
 from llama_cpp import Llama  # noqa: E402
+
+try:
+    from llama_cpp import LLAMA_SPLIT_MODE_TENSOR, LLAMA_SPLIT_MODE_LAYER  # type: ignore
+except ImportError:  # older llama-cpp-python wheels may not export these
+    LLAMA_SPLIT_MODE_TENSOR = 3
+    LLAMA_SPLIT_MODE_LAYER = 1
 
 # --------------------------------------------------------------------------- #
 # Step 4: disk cache manager (LRU eviction)
@@ -785,6 +794,8 @@ class ModelManager:
         self.n_batch: Optional[int] = None
         self.n_threads: Optional[int] = None
         self.tensor_split: Optional[List[float]] = None
+        self.split_mode: Optional[int] = None
+        self.flash_attn: bool = True
 
     def _remote_file_size(self, repo: str, filename: str, token: Optional[str]) -> Optional[int]:
         try:
@@ -843,7 +854,10 @@ class ModelManager:
         raise RuntimeError(f"Failed to download model '{self.target_model_id}' after {max_retries} attempts: {last_err}")
 
     def _try_load_probe(self, n_ctx: int, n_gpu_layers: int, n_batch: int,
-                         n_threads: int, attempt_dual: bool) -> None:
+                         n_threads: int, attempt_dual: bool,
+                         preferred_split_mode: Optional[int] = None,
+                         flash_attn: bool = True,
+                         tensor_split: Optional[List[float]] = None) -> None:
         """Loads the model in-process JUST to validate that these settings
         actually work (VRAM fits, no OOM), then immediately releases it.
         The real inference calls happen in a persistent child process via
@@ -857,6 +871,7 @@ class ModelManager:
             n_batch=n_batch,
             n_threads=n_threads,
             n_gpu_layers=n_gpu_layers,
+            flash_attn=flash_attn,
             # Match whatever the real per-job runner subprocess will load
             # with (see PersistentRunner.start()'s load_req) -- embedding
             # output changes the compute graph enough that a probe done
@@ -868,19 +883,36 @@ class ModelManager:
         llm = None
         try:
             if attempt_dual:
-                try:
-                    split = [1.0 / GPU_COUNT] * GPU_COUNT
-                    llm = Llama(tensor_split=split, **kwargs)
-                    self.tensor_split = split
-                except Exception as e:
-                    if is_cuda_oom_error(e):
-                        raise
-                    logger.warning("Dual-GPU split failed/did not help (%s); falling back.", e)
+                split = tensor_split or ([1.0 / GPU_COUNT] * GPU_COUNT)
+                modes = [LLAMA_SPLIT_MODE_TENSOR, LLAMA_SPLIT_MODE_LAYER]
+                if preferred_split_mode is not None:
+                    modes.remove(preferred_split_mode)
+                    modes.insert(0, preferred_split_mode)
+                for mode in modes:
+                    try:
+                        llm = Llama(split_mode=mode, tensor_split=split, **kwargs)
+                        self.tensor_split = split
+                        self.split_mode = mode
+                        break
+                    except Exception as e:
+                        if is_cuda_oom_error(e):
+                            raise
+                        logger.warning(
+                            "Dual-GPU split mode %s failed/did not help (%s); "
+                            "trying next split mode.",
+                            mode, e)
+                        if llm is not None:
+                            del llm
+                            llm = None
+                else:
+                    logger.warning("All dual-GPU split modes failed; falling back to single-GPU.")
                     llm = Llama(**kwargs)
                     self.tensor_split = None
+                    self.split_mode = None
             else:
                 llm = Llama(**kwargs)
                 self.tensor_split = None
+                self.split_mode = None
         finally:
             if llm is not None:
                 del llm
@@ -911,8 +943,10 @@ class ModelManager:
             gpu_cfg = self.config.get("gpu", {})
             configured_n_ctx = gpu_cfg.get("n_ctx", "max")
             n_gpu_layers = gpu_cfg.get("n_gpu_layers", -1) if GPU_COUNT > 0 else 0
-            n_batch = gpu_cfg.get("n_batch", 512)
+            n_batch = gpu_cfg.get("n_batch", 1024)
             n_threads = gpu_cfg.get("n_threads", 0) or os.cpu_count() or 4
+            flash_attn = bool(gpu_cfg.get("flash_attn", True))
+            configured_tensor_split = gpu_cfg.get("tensor_split")
 
             # Probe GGUF metadata
             hyper = probe_gguf_hyperparams(model_path)
@@ -935,6 +969,17 @@ class ModelManager:
 
             # GPU split configuration
             attempt_dual = GPU_COUNT >= 2 and gpu_cfg.get("attempt_dual_gpu_split", True)
+            configured_split_mode = gpu_cfg.get("split_mode")
+            if isinstance(configured_split_mode, str):
+                configured_split_mode = configured_split_mode.lower()
+                _SPLIT_MODES_BY_NAME = {
+                    "tensor": LLAMA_SPLIT_MODE_TENSOR,
+                    "layer": LLAMA_SPLIT_MODE_LAYER,
+                    "auto": None,
+                }
+                configured_split_mode = _SPLIT_MODES_BY_NAME.get(configured_split_mode)
+            if configured_split_mode is not None:
+                logger.info("GPU split mode override from config: %r", configured_split_mode)
 
             # VRAM management: be conservative on small GPUs
             vram_cfg = self.config.get("vram_management", {})
@@ -969,13 +1014,16 @@ class ModelManager:
                                 self.target_model_id, attempts, max_retries + 1,
                                 n_ctx, n_gpu_layers)
 
-                    self._try_load_probe(n_ctx, n_gpu_layers, n_batch, n_threads, attempt_dual)
+                    self._try_load_probe(n_ctx, n_gpu_layers, n_batch, n_threads,
+                                         attempt_dual, configured_split_mode,
+                                         flash_attn, configured_tensor_split)
 
                     # Success! Store resolved settings for per-job runners.
                     self.n_ctx = n_ctx
                     self.n_gpu_layers = n_gpu_layers
                     self.n_batch = n_batch
                     self.n_threads = n_threads
+                    self.flash_attn = flash_attn
                     self.status = "idle"
                     gpu_stats = aggregate_gpu_stats()
                     logger.info("✓ Verified '%s' loads with n_ctx=%d. GPU: %.1f/%.1f GB used "
@@ -1149,6 +1197,8 @@ class PersistentRunner:
             "n_threads": MODELS.n_threads,
             "n_gpu_layers": MODELS.n_gpu_layers,
             "tensor_split": MODELS.tensor_split,
+            "split_mode": MODELS.split_mode,
+            "flash_attn": MODELS.flash_attn,
             # Mirrors ENABLE_EMBEDDINGS -- must be set at load time (llama.cpp
             # needs a different compute graph for embedding output), so
             # every (re)spawn of the runner subprocess needs to pass it, not

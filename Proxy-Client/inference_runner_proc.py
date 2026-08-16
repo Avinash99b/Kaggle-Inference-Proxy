@@ -34,7 +34,11 @@ model:
 
     {"type": "load", "model_path": "...", "n_ctx": 4096, "n_batch": 512,
      "n_threads": 8, "n_gpu_layers": -1, "tensor_split": [0.5, 0.5] | null,
-     "embedding": false}
+     "split_mode": 3, "embedding": false}
+
+"split_mode" (default 1 = LAYER) is llama.cpp's split mode; 3 = TENSOR
+splits individual tensors across both GPUs, which measures ~2x faster
+decode than LAYER on dual-GPU. Ignored when "tensor_split" is null.
 
 "embedding" (default false) tells llama.cpp to build the model with
 embedding output enabled, which is required before any "embeddings"-kind
@@ -1474,6 +1478,8 @@ def main() -> None:
     n_threads = load_req.get("n_threads") or (os.cpu_count() or 4)
     n_gpu_layers = load_req.get("n_gpu_layers", -1)
     tensor_split = load_req.get("tensor_split")
+    split_mode = load_req.get("split_mode")
+    flash_attn = bool(load_req.get("flash_attn", True))
     # Must be set at load time -- llama.cpp builds a different compute
     # graph/pooling head for embedding output. A model loaded with
     # embedding=False can still run chat/completion jobs fine, but any
@@ -1534,6 +1540,7 @@ def main() -> None:
                 n_batch=n_batch,
                 n_threads=n_threads,
                 n_gpu_layers=n_gpu_layers,
+                flash_attn=flash_attn,
                 embedding=embedding,
                 chat_format=chat_format,
                 verbose=True,
@@ -1548,6 +1555,8 @@ def main() -> None:
                         "n_threads": n_threads,
                         "n_gpu_layers": n_gpu_layers,
                         "tensor_split": tensor_split,
+                        "split_mode": split_mode,
+                        "flash_attn": flash_attn,
                         "embedding": embedding,
                         "chat_format": chat_format,
                         "verbose": True,
@@ -1557,7 +1566,7 @@ def main() -> None:
             )
 
             if tensor_split:
-                llm = Llama(tensor_split=tensor_split, **kwargs)
+                llm = Llama(split_mode=split_mode or 1, tensor_split=tensor_split, **kwargs)
             else:
                 llm = Llama(**kwargs)
             break

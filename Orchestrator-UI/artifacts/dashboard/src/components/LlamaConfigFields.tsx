@@ -1,0 +1,263 @@
+import { useState, useEffect } from 'react';
+import type { DeploymentConfig } from '@workspace/api-client-react';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { ChevronDown, Cpu } from 'lucide-react';
+import { cn } from '@/lib/utils';
+
+// ---------------------------------------------------------------------------
+// llama.cpp / worker config form fields.
+//
+// Controls the per-deployment config override that gets written as a partial
+// inference_server_config.json in the generated notebook and merged over the
+// worker's DEFAULT_CONFIG key-by-key. Only non-default values are emitted.
+// ---------------------------------------------------------------------------
+
+export interface LlamaConfigState {
+  gpu: {
+    attempt_dual_gpu_split: boolean;
+    split_mode: 'tensor' | 'layer' | 'auto';
+    flash_attn: boolean;
+    n_ctx: string; // "max" or a number string
+    n_batch: string;
+    n_threads: string;
+    n_gpu_layers: string;
+    tensor_split: string; // comma-separated, empty = auto
+  };
+}
+
+export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
+  gpu: {
+    attempt_dual_gpu_split: true,
+    split_mode: 'tensor',
+    flash_attn: true,
+    n_ctx: 'max',
+    n_batch: '1024',
+    n_threads: '0',
+    n_gpu_layers: '-1',
+    tensor_split: '',
+  },
+};
+
+function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
+  const gpu = config?.gpu ?? {};
+  return {
+    gpu: {
+      attempt_dual_gpu_split: gpu.attempt_dual_gpu_split ?? true,
+      split_mode: gpu.split_mode ?? 'tensor',
+      flash_attn: gpu.flash_attn ?? true,
+      n_ctx: gpu.n_ctx === undefined ? 'max' : String(gpu.n_ctx),
+      n_batch: gpu.n_batch === undefined ? '1024' : String(gpu.n_batch),
+      n_threads: gpu.n_threads === undefined ? '0' : String(gpu.n_threads),
+      n_gpu_layers: gpu.n_gpu_layers === undefined ? '-1' : String(gpu.n_gpu_layers),
+      tensor_split: gpu.tensor_split?.join(',') ?? '',
+    },
+  };
+}
+
+/** Build the partial DeploymentConfig from the form state (undefined = unset). */
+export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig | undefined {
+  const gpu: NonNullable<DeploymentConfig['gpu']> = {};
+  if (state.gpu.attempt_dual_gpu_split !== true) gpu.attempt_dual_gpu_split = state.gpu.attempt_dual_gpu_split;
+  if (state.gpu.split_mode !== 'tensor') gpu.split_mode = state.gpu.split_mode;
+  if (state.gpu.flash_attn !== true) gpu.flash_attn = state.gpu.flash_attn;
+  if (state.gpu.n_ctx !== 'max') {
+    const parsed = parseInt(state.gpu.n_ctx, 10);
+    if (!Number.isNaN(parsed)) gpu.n_ctx = parsed;
+  }
+  if (state.gpu.n_batch !== '1024') {
+    const parsed = parseInt(state.gpu.n_batch, 10);
+    if (!Number.isNaN(parsed)) gpu.n_batch = parsed;
+  }
+  if (state.gpu.n_threads !== '0') {
+    const parsed = parseInt(state.gpu.n_threads, 10);
+    if (!Number.isNaN(parsed)) gpu.n_threads = parsed;
+  }
+  if (state.gpu.n_gpu_layers !== '-1') {
+    const parsed = parseInt(state.gpu.n_gpu_layers, 10);
+    if (!Number.isNaN(parsed)) gpu.n_gpu_layers = parsed;
+  }
+  const split = state.gpu.tensor_split
+    .split(',')
+    .map((s) => parseFloat(s.trim()))
+    .filter((n) => !Number.isNaN(n));
+  if (split.length > 0) gpu.tensor_split = split;
+
+  return Object.keys(gpu).length > 0 ? { gpu } : undefined;
+}
+
+// ---------------------------------------------------------------------------
+
+interface LlamaConfigFieldsProps {
+  value: LlamaConfigState;
+  onChange: (v: LlamaConfigState) => void;
+  /** True when only one GPU is available (dual-GPU controls are moot). */
+  singleGpu?: boolean;
+}
+
+function Row({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <Label className="text-foreground text-sm">{label}</Label>
+        {hint && <span className="text-[11px] text-muted-foreground/70 font-mono">{hint}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaConfigFieldsProps) {
+  const [open, setOpen] = useState(false);
+  const gpu = value.gpu;
+
+  const set = (patch: Partial<LlamaConfigState['gpu']>) =>
+    onChange({ ...value, gpu: { ...gpu, ...patch } });
+
+  return (
+    <div className="rounded-md border border-border/60 bg-background/40">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between px-3 py-2.5 text-left"
+        data-testid="toggle-llama-config"
+      >
+        <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+          <Cpu className="w-4 h-4 text-muted-foreground" />
+          llama.cpp / GPU settings
+        </span>
+        <span className="flex items-center gap-2">
+          {!open && (
+            <span className="text-[11px] text-muted-foreground font-mono">
+              {gpu.split_mode}
+              {singleGpu ? '' : ` · ${gpu.attempt_dual_gpu_split ? 'dual-GPU' : 'single'}`}
+              {gpu.n_ctx !== 'max' ? ` · ${gpu.n_ctx}` : ''}
+            </span>
+          )}
+          <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', open && 'rotate-180')} />
+        </span>
+      </button>
+
+      {open && (
+        <div className="space-y-3.5 border-t border-border/60 px-3 py-3.5">
+          {/* Dual GPU / tensor parallelism */}
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <Label className="text-foreground text-sm">Use both GPUs</Label>
+              <p className="text-xs text-muted-foreground">
+                Split across all detected GPUs when available.
+              </p>
+            </div>
+            <Switch
+              checked={gpu.attempt_dual_gpu_split}
+              onCheckedChange={(v) => set({ attempt_dual_gpu_split: v })}
+              disabled={singleGpu}
+              data-testid="switch-dual-gpu"
+            />
+          </div>
+
+          <Row label="Tensor parallelism" hint="split mode">
+            <Select
+              value={gpu.split_mode}
+              onValueChange={(v) =>
+                set({ split_mode: v as LlamaConfigState['gpu']['split_mode'] })
+              }
+              disabled={!gpu.attempt_dual_gpu_split}
+            >
+              <SelectTrigger className="bg-background border-border font-mono text-sm" data-testid="select-split-mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="tensor">
+                  TENSOR — split tensors across GPUs (fastest, ~2× LAYER on dual-T4)
+                </SelectItem>
+                <SelectItem value="layer">
+                  LAYER — split whole layers across GPUs
+                </SelectItem>
+                <SelectItem value="auto">
+                  AUTO — try TENSOR, fall back to LAYER
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </Row>
+
+          <Row label="Flash attention" hint="llama.cpp">
+            <Switch
+              checked={gpu.flash_attn}
+              onCheckedChange={(v) => set({ flash_attn: v })}
+              data-testid="switch-flash-attn"
+            />
+          </Row>
+
+          <Row label="Context window (n_ctx)" hint='"max" = GGUF train ctx'>
+            <Input
+              value={gpu.n_ctx}
+              onChange={(e) => set({ n_ctx: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              placeholder="max"
+              data-testid="input-n-ctx"
+            />
+          </Row>
+
+          <Row label="Batch size (n_batch)">
+            <Input
+              type="number"
+              value={gpu.n_batch}
+              onChange={(e) => set({ n_batch: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              data-testid="input-n-batch"
+            />
+          </Row>
+
+          <Row label="GPU layers (n_gpu_layers)" hint="-1 = all">
+            <Input
+              type="number"
+              value={gpu.n_gpu_layers}
+              onChange={(e) => set({ n_gpu_layers: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              data-testid="input-n-gpu-layers"
+            />
+          </Row>
+
+          <Row label="CPU threads (n_threads)" hint="0 = auto">
+            <Input
+              type="number"
+              value={gpu.n_threads}
+              onChange={(e) => set({ n_threads: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              data-testid="input-n-threads"
+            />
+          </Row>
+
+          <Row label="Tensor split ratios" hint="e.g. 0.5, 0.5; empty = auto">
+            <Input
+              value={gpu.tensor_split}
+              onChange={(e) => set({ tensor_split: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              placeholder="0.5, 0.5"
+              data-testid="input-tensor-split"
+            />
+          </Row>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export { parseGpuConfig };

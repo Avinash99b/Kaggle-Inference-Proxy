@@ -333,6 +333,11 @@ class DeploymentState:
     last_status_check: float = field(default_factory=time.time)
     error_message: Optional[str] = None
     quota_reserved_seconds: int = 0
+    # Optional per-deployment llama.cpp/worker config override, merged over
+    # the worker's DEFAULT_CONFIG at notebook run time (see the worker's
+    # load_or_create_config()). Nested dict sections are merged key-by-key,
+    # so a partial override like {"gpu": {"split_mode": "tensor"}} works.
+    config: Optional[dict] = None
 
 
 @dataclass
@@ -1535,6 +1540,35 @@ class NotebookGenerator:
                 "outputs": [],
                 "source": _lines_with_newlines(config_cell_text),
             },
+        ]
+
+        # Optional per-deployment llama.cpp/worker config override. Written as
+        # a partial inference_server_config.json; the worker merges it over its
+        # own DEFAULT_CONFIG at startup (load_or_create_config merges dict
+        # sections key-by-key), so only the keys the dashboard set need to be
+        # present here.
+        if deployment.config:
+            config_json = json.dumps(deployment.config, indent=2)
+            config_write_text = (
+                "import json\n"
+                f"config_override = json.loads({config_json!r})\n"
+                "with open('inference_server_config.json', 'w') as f:\n"
+                "    json.dump(config_override, f, indent=2)\n"
+                "print('[worker] Wrote per-deployment inference_server_config.json override: ')\n"
+                "print(json.dumps(config_override, indent=2))"
+            )
+            cells.append(
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "id": "write-config-cell",
+                    "metadata": {},
+                    "outputs": [],
+                    "source": _lines_with_newlines(config_write_text),
+                }
+            )
+
+        cells.append(
             {
                 "cell_type": "code",
                 "execution_count": None,
@@ -1547,8 +1581,8 @@ class NotebookGenerator:
                 "source": _lines_with_newlines(
                     f"%%writefile inference_server_kaggle.py\n{self.worker_script_source}"
                 ),
-            },
-        ]
+            }
+        )
 
         if self.inference_subprocess_file_source:
             cells.append(
@@ -2971,6 +3005,7 @@ class Orchestrator:
         model_file: str,
         model_name: str,
         estimated_hours: int,
+        config: Optional[dict] = None,
     ) -> DeploymentState:
         """Create and deploy a new inference server."""
 
@@ -3029,6 +3064,7 @@ class Orchestrator:
                 worker_id=account_id,
                 created_at=time.time(),
                 quota_reserved_seconds=quota_needed,
+                config=config,
             )
 
             logger.info(f"Generating notebook for {deployment_id}...")
@@ -3318,6 +3354,7 @@ async def list_deployments():
                 "last_status_check": d.last_status_check,
                 "error_message": d.error_message,
                 "quota_reserved_seconds": d.quota_reserved_seconds,
+                "config": d.config,
             }
             for d in orch.deployments.values()
         ]
@@ -3346,6 +3383,7 @@ async def get_deployment(deployment_id: str):
         "last_status_check": d.last_status_check,
         "error_message": d.error_message,
         "quota_reserved_seconds": d.quota_reserved_seconds,
+        "config": d.config,
     }
 
 
@@ -3358,11 +3396,18 @@ async def deploy(body: dict):
         model_file = body.get("model_file")
         model_name = body.get("model_name")
         estimated_hours = body.get("estimated_quota_hours", 1)
+        deploy_config = body.get("config")
 
         if not all([account_id, model_repo, model_file, model_name]):
             raise HTTPException(
                 status_code=400,
                 detail="Missing required fields: account_id, model_repo, model_file, model_name"
+            )
+
+        if deploy_config is not None and not isinstance(deploy_config, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="'config' must be a JSON object of worker/llama.cpp settings."
             )
 
         deployment = await orch.create_deployment(
@@ -3371,6 +3416,7 @@ async def deploy(body: dict):
             model_file=model_file,
             model_name=model_name,
             estimated_hours=estimated_hours,
+            config=deploy_config,
         )
 
         return {

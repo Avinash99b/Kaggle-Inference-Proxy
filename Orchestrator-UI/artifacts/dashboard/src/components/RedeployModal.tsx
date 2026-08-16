@@ -19,6 +19,12 @@ import {
 } from '@/components/ui/select';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
+import {
+  LlamaConfigFields,
+  DEFAULT_LLAMA_CONFIG,
+  buildConfigFromState,
+  parseGpuConfig,
+} from '@/components/LlamaConfigFields';
 import { Loader2, AlertCircle, RotateCcw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -43,12 +49,20 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
   const { toast } = useToast();
 
   const [selectedAccountId, setSelectedAccountId] = useState('');
+  const [llamaConfig, setLlamaConfig] = useState(DEFAULT_LLAMA_CONFIG);
 
   // Reset the picker whenever the modal opens for a (possibly different)
   // deployment.
   useEffect(() => {
     if (isOpen) setSelectedAccountId('');
   }, [isOpen, deployment?.deployment_id]);
+
+  // Load the deployment's saved llama.cpp config (if any) into the form.
+  useEffect(() => {
+    if (isOpen && deployment) {
+      setLlamaConfig(parseGpuConfig(deployment.config));
+    }
+  }, [isOpen, deployment]);
 
   const accounts = useMemo(() => {
     const list = accountsData?.accounts ?? [];
@@ -77,6 +91,7 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
           model_file: deployment.model_file,
           model_name: deployment.model_name,
           estimated_quota_hours: hours,
+          config: buildConfigFromState(llamaConfig),
         },
       },
       {
@@ -142,6 +157,9 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
               </span>
             </div>
           </div>
+
+          {/* llama.cpp / GPU settings */}
+          <LlamaConfigFields value={llamaConfig} onChange={setLlamaConfig} />
 
           {/* Target account picker */}
           <div className="space-y-1.5">

@@ -311,6 +311,8 @@ components:
           - completed
         quota_reserved_seconds:
           type: number
+        config:
+          $ref: '#/components/schemas/DeploymentConfig'
       required:
       - deployment_id
       - account_id
@@ -320,6 +322,88 @@ components:
       - notebook_url
       - status
       - created_at
+    DeploymentConfig:
+      type: object
+      description: >
+        Optional per-deployment worker/llama.cpp settings. Each section is
+        merged key-by-key over the worker's DEFAULT_CONFIG at notebook run
+        time (see the worker's load_or_create_config()), so only the keys
+        you set here override the defaults. Sections mirror the worker's
+        inference_server_config.json shape.
+      properties:
+        gpu:
+          type: object
+          description: llama.cpp / GPU load settings.
+          properties:
+            attempt_dual_gpu_split:
+              type: boolean
+              description: Use both GPUs when available (2+ GPUs detected).
+            split_mode:
+              type: string
+              enum:
+              - tensor
+              - layer
+              - auto
+              description: >
+                tensor = split tensors across GPUs (best decode TPS, ~2x LAYER
+                on dual-T4); layer = split whole layers; auto = try tensor then
+                fall back to layer.
+            tensor_split:
+              type:
+              - array
+              - 'null'
+              items:
+                type: number
+              description: Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (1/GPU_COUNT each).
+            flash_attn:
+              type: boolean
+              description: Enable llama.cpp flash attention (small decode boost; requires CUDA build).
+            n_ctx:
+              type:
+              - integer
+              - string
+              description: 'Context window size, or "max" to use the GGUF train context.'
+            n_batch:
+              type: integer
+              description: Prompt batch size passed to llama.cpp (1024 measured best on dual-T4).
+            n_threads:
+              type: integer
+              description: CPU thread count (0 = auto).
+            n_gpu_layers:
+              type: integer
+              description: Number of layers to offload to GPU (-1 = all).
+        vram_management:
+          type: object
+          description: VRAM / context-shrink safety knobs.
+          properties:
+            headroom_fraction:
+              type: number
+              description: Fraction of VRAM kept as headroom (0.05 = 5%).
+            min_n_ctx:
+              type: integer
+              description: Floor for automatic context shrinking on OOM.
+            oom_shrink_factor:
+              type: number
+              description: Factor to shrink n_ctx by on each OOM retry.
+            max_oom_retries:
+              type: integer
+              description: Max context-shrink retries before giving up.
+            max_auto_n_ctx:
+              type: integer
+              description: Cap for auto-selected context size.
+        default_generation:
+          type: object
+          description: Default generation sampling settings.
+          properties:
+            temperature:
+              type: number
+            top_p:
+              type: number
+            max_tokens:
+              type:
+              - integer
+              - 'null'
+      additionalProperties: true
     DeploymentsResponse:
       type: object
       properties:
@@ -342,6 +426,8 @@ components:
           type: string
         estimated_quota_hours:
           type: number
+        config:
+          $ref: '#/components/schemas/DeploymentConfig'
       required:
       - account_id
       - model_repo

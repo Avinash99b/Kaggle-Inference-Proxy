@@ -50,6 +50,82 @@ export const DeploymentNotebookStatus = {
   completed: 'completed',
 } as const;
 
+/**
+ * tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.
+ */
+export type DeploymentConfigGpuSplitMode = typeof DeploymentConfigGpuSplitMode[keyof typeof DeploymentConfigGpuSplitMode];
+
+
+export const DeploymentConfigGpuSplitMode = {
+  tensor: 'tensor',
+  layer: 'layer',
+  auto: 'auto',
+} as const;
+
+/**
+ * llama.cpp / GPU load settings.
+ */
+export type DeploymentConfigGpu = {
+  /** Use both GPUs when available (2+ GPUs detected). */
+  attempt_dual_gpu_split?: boolean;
+  /** tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer. */
+  split_mode?: DeploymentConfigGpuSplitMode;
+  /**
+     * Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (1/GPU_COUNT each).
+     * @nullable
+     */
+  tensor_split?: number[] | null;
+  /** Enable llama.cpp flash attention (small decode boost; requires CUDA build). */
+  flash_attn?: boolean;
+  /** Context window size, or "max" to use the GGUF train context. */
+  n_ctx?: number | string;
+  /** Prompt batch size passed to llama.cpp (1024 measured best on dual-T4). */
+  n_batch?: number;
+  /** CPU thread count (0 = auto). */
+  n_threads?: number;
+  /** Number of layers to offload to GPU (-1 = all). */
+  n_gpu_layers?: number;
+};
+
+/**
+ * VRAM / context-shrink safety knobs.
+ */
+export type DeploymentConfigVramManagement = {
+  /** Fraction of VRAM kept as headroom (0.05 = 5%). */
+  headroom_fraction?: number;
+  /** Floor for automatic context shrinking on OOM. */
+  min_n_ctx?: number;
+  /** Factor to shrink n_ctx by on each OOM retry. */
+  oom_shrink_factor?: number;
+  /** Max context-shrink retries before giving up. */
+  max_oom_retries?: number;
+  /** Cap for auto-selected context size. */
+  max_auto_n_ctx?: number;
+};
+
+/**
+ * Default generation sampling settings.
+ */
+export type DeploymentConfigDefaultGeneration = {
+  temperature?: number;
+  top_p?: number;
+  /** @nullable */
+  max_tokens?: number | null;
+};
+
+/**
+ * Optional per-deployment worker/llama.cpp settings. Each section is merged key-by-key over the worker's DEFAULT_CONFIG at notebook run time (see the worker's load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker's inference_server_config.json shape.
+ */
+export interface DeploymentConfig {
+  /** llama.cpp / GPU load settings. */
+  gpu?: DeploymentConfigGpu;
+  /** VRAM / context-shrink safety knobs. */
+  vram_management?: DeploymentConfigVramManagement;
+  /** Default generation sampling settings. */
+  default_generation?: DeploymentConfigDefaultGeneration;
+  [key: string]: unknown;
+ }
+
 export interface Deployment {
   deployment_id: string;
   account_id: string;
@@ -66,6 +142,7 @@ export interface Deployment {
   error_message?: string | null;
   notebook_status?: DeploymentNotebookStatus;
   quota_reserved_seconds?: number;
+  config?: DeploymentConfig;
 }
 
 export interface DeploymentsResponse {
@@ -78,6 +155,7 @@ export interface DeploymentInput {
   model_file: string;
   model_name: string;
   estimated_quota_hours: number;
+  config?: DeploymentConfig;
 }
 
 export interface DeploymentResult {
