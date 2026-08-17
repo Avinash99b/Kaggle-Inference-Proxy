@@ -16,6 +16,7 @@ export interface ErrorResponse {
 export interface Account {
   account_id: string;
   username: string;
+  kaggle_username?: string;
   gpu_quota_total_seconds: number;
   gpu_quota_used_seconds: number;
   gpu_quota_remaining_seconds: number;

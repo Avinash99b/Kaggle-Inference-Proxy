@@ -25,6 +25,7 @@ export const ListAccountsResponse = zod.object({
   "accounts": zod.array(zod.object({
   "account_id": zod.string(),
   "username": zod.string(),
+  "kaggle_username": zod.string().optional(),
   "gpu_quota_total_seconds": zod.number(),
   "gpu_quota_used_seconds": zod.number(),
   "gpu_quota_remaining_seconds": zod.number(),

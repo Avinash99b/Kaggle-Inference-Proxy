@@ -199,7 +199,16 @@ export function AccountsTab() {
                     className="group hover:bg-muted/20 border-border/60 transition-colors"
                   >
                     <TableCell className="font-medium font-mono text-sm text-foreground">
-                      {account.username}
+                      <div className="flex flex-col">
+                        <span className="font-medium text-foreground">
+                          {account.kaggle_username || account.username}
+                        </span>
+                        {account.kaggle_username && (
+                          <span className="text-xs text-muted-foreground font-mono truncate max-w-[200px]">
+                            {account.username}
+                          </span>
+                        )}
+                      </div>
                     </TableCell>
 
                     <TableCell>

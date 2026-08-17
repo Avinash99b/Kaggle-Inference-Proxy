@@ -236,6 +236,8 @@ components:
           type: string
         username:
           type: string
+        kaggle_username:
+          type: string
         gpu_quota_total_seconds:
           type: number
         gpu_quota_used_seconds:
