@@ -20,7 +20,8 @@
   },
   "routing": {
     "prefer_least_busy_gpu": true,
-    "fallback_to_round_robin": true
+    "fallback_to_round_robin": true,
+    "affinity_header": "X-Worker-Id"
   },
   "logging": {
     "level": "INFO",

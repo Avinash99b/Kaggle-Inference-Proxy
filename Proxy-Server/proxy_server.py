@@ -160,6 +160,7 @@ DEFAULT_CONFIG = {
     "routing": {
         "prefer_least_busy_gpu": True,
         "fallback_to_round_robin": True,
+        "affinity_header": "X-Worker-Id",
     },
     "logging": {
         "level": "INFO",
@@ -687,8 +688,19 @@ class WorkerRegistry:
         rr = next(self._rr_counter) if CONFIG["routing"].get("fallback_to_round_robin", True) else 0
         return (in_flight, utilization, recency, rr)
 
-    def route_request(self, model: str) -> Optional[WorkerState]:
-        """Pick the best online worker currently serving `model`."""
+    def route_request(self, model: str,
+                      affinity_worker_id: Optional[str] = None) -> Optional[WorkerState]:
+        """Pick the best online worker currently serving `model`.
+
+        If `affinity_worker_id` is given (from an affinity header), that
+        specific worker is returned whenever it is online and serves the
+        model -- enabling deterministic request->worker pinning (e.g. for
+        prefix-cache reuse verification). Otherwise the least-busy worker
+        is chosen."""
+        if affinity_worker_id:
+            pinned = self.workers.get(affinity_worker_id)
+            if pinned is not None and pinned.is_online() and model in pinned.models:
+                return pinned
         candidates = [
             w for w in self.workers.values()
             if w.is_online() and model in w.models
@@ -1621,9 +1633,27 @@ def normalize_generation_params(body: dict) -> dict:
     return res
 
 
-def route_or_503(model: str) -> WorkerState:
-    """Find the best worker for `model`, or raise a clean 503."""
-    worker = REGISTRY.route_request(model)
+def affinity_worker_id(request: Request) -> Optional[str]:
+    """Read the optional worker-affinity header from an incoming request.
+
+    Returns the raw header value (or None). Empty/whitespace-only values
+    are treated as absent. The header name is configurable via
+    CONFIG["routing"]["affinity_header"] (default "X-Worker-Id")."""
+    header = CONFIG["routing"].get("affinity_header", "X-Worker-Id")
+    value = request.headers.get(header)
+    if not value:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def route_or_503(model: str,
+                 affinity_worker_id: Optional[str] = None) -> WorkerState:
+    """Find the best worker for `model`, or raise a clean 503.
+
+    If `affinity_worker_id` is supplied it is used to pin the request to a
+    specific worker (see WorkerRegistry.route_request)."""
+    worker = REGISTRY.route_request(model, affinity_worker_id)
     if worker is None:
         # Distinguish "model unknown anywhere" from "model exists but all
         # workers serving it are offline" for a clearer error message.
@@ -1754,7 +1784,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
             validation_error, "invalid_request_error"))
     stream = bool(body.get("stream", False))
 
-    worker = route_or_503(model)
+    affinity = affinity_worker_id(request)
+    worker = route_or_503(model, affinity)
 
     if stream and worker_supports_real_streaming(worker):
         payload = {
@@ -1795,7 +1826,8 @@ async def completions(request: Request, authorization: Optional[str] = Header(No
             "'model' and 'prompt' are required.", "invalid_request_error"))
     stream = bool(body.get("stream", False))
 
-    worker = route_or_503(model)
+    affinity = affinity_worker_id(request)
+    worker = route_or_503(model, affinity)
 
     if stream and worker_supports_real_streaming(worker):
         payload = {
@@ -1850,7 +1882,8 @@ async def embeddings(request: Request, authorization: Optional[str] = Header(Non
     # a bare string or an array.
     inputs = input_ if isinstance(input_, list) else [input_]
 
-    worker = route_or_503(model)
+    affinity = affinity_worker_id(request)
+    worker = route_or_503(model, affinity)
     payload = {
         "kind": "embeddings",
         "model": model,

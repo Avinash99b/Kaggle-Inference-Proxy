@@ -7,8 +7,9 @@ tool_call_test_results.json
 worker.log
 __pycache__
 testing
-
+proxy_server.log
 # Runtime state / session transcripts contain live Kaggle credentials and
 # must never be committed.
 orchestrator_state.json
 session-*.md
+proxy_server.log
