@@ -414,6 +414,14 @@ class OrchestratorConfig:
     # cleared) by deployment_status_loop's periodic sweep. Default is one
     # day. Set to 0 or a negative value to disable the sweep entirely.
     max_deployment_age_hours: float = 24.0
+    # How often (seconds) the deployment_reconcile_loop re-checks every
+    # account against Kaggle's live kernel list. Kaggle is the source of
+    # truth: if an orchestrator-owned kernel has disappeared out-of-band
+    # (deleted manually, rejected with a wrong slug, "failed" and cleaned
+    # up by Kaggle, etc.) the account's local deployment pointer -- and
+    # hence /api/accounts' `has_deployment` -- is corrected to match.
+    # Default is 300 (5 minutes), per account.
+    deployment_reconcile_interval_seconds: int = 300
 
 
 ###############################################################################
@@ -2430,7 +2438,8 @@ class Orchestrator:
             logger.info("Starting background tasks...")
             task1 = asyncio.create_task(self.quota_refresh_loop())
             task2 = asyncio.create_task(self.deployment_status_loop())
-            self.background_tasks = [task1, task2]
+            task3 = asyncio.create_task(self.deployment_reconcile_loop())
+            self.background_tasks = [task1, task2, task3]
 
             logger.info(f"Orchestrator started: {len(self.accounts)} accounts, "
                        f"{len(self.deployments)} deployments")
@@ -2814,6 +2823,9 @@ class Orchestrator:
                 enable_tpu=config_dict.get("enable_tpu", False),
                 inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
                 max_deployment_age_hours=config_dict.get("max_deployment_age_hours", 24.0),
+                deployment_reconcile_interval_seconds=config_dict.get(
+                    "deployment_reconcile_interval_seconds", 300
+                ),
             )
         except HTTPException:
             raise
@@ -2891,6 +2903,61 @@ class Orchestrator:
                 self.state.save(self.accounts, self.deployments)
             except Exception as e:
                 logger.error(f"Quota refresh loop error: {e}")
+
+    async def deployment_reconcile_loop(self):
+        """
+        Background task: re-check every account's live Kaggle kernels on
+        a fixed schedule (config.deployment_reconcile_interval_seconds,
+        default 5 minutes per account) and reconcile local deployment
+        state to match -- Kaggle is the source of truth.
+
+        A kernel can disappear on Kaggle's side without the orchestrator
+        ever getting a clean delete/status signal: a notebook rejected at
+        push time ("wrong slug"), a kernel that transitioned to "error"
+        and was cleaned up, an out-of-band manual delete, or a transient
+        Kaggle-side failure after push. In all those cases
+        _reconcile_account_deployment (the same per-account logic startup
+        reconciliation uses) lists the account's kernels, and if no
+        orchestrator-owned kernel is found it clears account.deployment /
+        self.deployments -- which is exactly what flips /api/accounts'
+        `has_deployment` back to false and frees the account for a new
+        deploy.
+
+        Never raises: a failure reconciling one account is logged and
+        skipped by _reconcile_account_deployment itself, and never aborts
+        the rest of the accounts or the loop.
+        """
+        interval = self.config.deployment_reconcile_interval_seconds if self.config else 300
+        if interval <= 0:
+            logger.info("Deployment reconcile loop disabled (interval <= 0).")
+            return
+
+        while True:
+            try:
+                await asyncio.sleep(interval)
+
+                changed = 0
+                for account in self.accounts.values():
+                    old_deployment_id = account.deployment.deployment_id if account.deployment else None
+                    deployment_id = await self._reconcile_account_deployment(account)
+                    if old_deployment_id != deployment_id:
+                        changed += 1
+                        if deployment_id:
+                            logger.info(
+                                f"Reconciled deployment for {account.account_id}: "
+                                f"{old_deployment_id} -> {deployment_id}"
+                            )
+                        elif old_deployment_id:
+                            logger.info(
+                                f"Reconciled account {account.account_id}: deployment "
+                                f"{old_deployment_id} is no longer live on Kaggle; "
+                                f"cleared local state (has_deployment=false)."
+                            )
+
+                if changed:
+                    self.state.save(self.accounts, self.deployments)
+            except Exception as e:
+                logger.error(f"Deployment reconcile loop error: {e}")
 
     async def _cleanup_expired_deployments(self):
         """
