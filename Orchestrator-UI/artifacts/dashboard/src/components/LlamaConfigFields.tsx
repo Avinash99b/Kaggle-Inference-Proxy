@@ -106,10 +106,12 @@ interface LlamaConfigFieldsProps {
 function Row({
   label,
   hint,
+  description,
   children,
 }: {
   label: string;
   hint?: string;
+  description?: string;
   children: React.ReactNode;
 }) {
   return (
@@ -118,6 +120,7 @@ function Row({
         <Label className="text-foreground text-sm">{label}</Label>
         {hint && <span className="text-[11px] text-muted-foreground/70 font-mono">{hint}</span>}
       </div>
+      {description && <p className="text-xs text-muted-foreground">{description}</p>}
       {children}
     </div>
   );
@@ -172,7 +175,11 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </div>
 
-          <Row label="Tensor parallelism" hint="split mode">
+          <Row
+            label="Tensor parallelism"
+            hint="split mode"
+            description="Controls how model layers are split across GPUs. TENSOR is fastest on dual-T4 setups."
+          >
             <Select
               value={gpu.split_mode}
               onValueChange={(v) =>
@@ -184,14 +191,14 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="tensor">
-                  TENSOR — split tensors across GPUs (fastest, ~2× LAYER on dual-T4)
+                <SelectItem value="tensor" title="Split tensors across GPUs (fastest, ~2× LAYER on dual-T4)">
+                  TENSOR
                 </SelectItem>
-                <SelectItem value="layer">
-                  LAYER — split whole layers across GPUs
+                <SelectItem value="layer" title="Split whole layers across GPUs">
+                  LAYER
                 </SelectItem>
-                <SelectItem value="auto">
-                  AUTO — try TENSOR, fall back to LAYER
+                <SelectItem value="auto" title="Try TENSOR, fall back to LAYER">
+                  AUTO
                 </SelectItem>
               </SelectContent>
             </Select>

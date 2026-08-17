@@ -118,8 +118,8 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent
-        className="sm:max-w-[480px] border-border bg-card shadow-xl shadow-black/20"
+<DialogContent
+        className="sm:max-w-[480px] border-border bg-card shadow-xl shadow-black/20 scrollbar-hide"
         data-testid="modal-redeploy"
       >
         <DialogHeader>
