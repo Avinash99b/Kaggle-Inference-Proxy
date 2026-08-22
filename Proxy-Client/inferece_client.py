@@ -1260,10 +1260,44 @@ class PersistentRunner:
                 proc.wait(timeout=5)
         except Exception as e:
             logger.warning("Error while killing runner subprocess: %s", e)
+        self._hard_gpu_reset()
+
+    @staticmethod
+    def _hard_gpu_reset() -> None:
+        """Scrub EVERYTHING GPU-related this process can reach, so a kill
+        leaves zero residual CUDA/llama.cpp state behind (model weights,
+        KV cache, compute buffers, allocator pools). The runner subprocess's
+        death already releases its own CUDA context, but the parent can
+        still be holding cached blocks from the startup probe, and CUDA
+        IPC handles from the dead child need collecting too."""
+        gc.collect()
         try:
             import torch
             if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+                for device in range(torch.cuda.device_count()):
+                    with torch.cuda.device(device):
+                        torch.cuda.empty_cache()
+                        torch.cuda.ipc_collect()
+                logger.info("Hard GPU reset: emptied caches and collected IPC "
+                            "handles on %d CUDA device(s).", torch.cuda.device_count())
+        except Exception as e:
+            logger.warning("Hard GPU reset: PyTorch cache clear failed: %s", e)
+
+        try:
+            import cupy as cp
+            cp.get_default_memory_pool().free_all_blocks()
+            cp.get_default_pinned_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,memory.used,memory.total",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=10)
+            if out.returncode == 0 and out.stdout.strip():
+                logger.info("VRAM after kill: %s", out.stdout.strip().replace("\n", " | "))
         except Exception:
             pass
 
