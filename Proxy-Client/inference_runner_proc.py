@@ -1176,13 +1176,32 @@ def run_job(llm, job: dict, job_id: str) -> None:
         if max_tokens and max_tokens > 0:
             reserve = min(reserve, max_tokens)
         budget = max(n_ctx - reserve, min_prompt_budget)
+
+        # Log prompt sizing info for prefix cache diagnostics
+        prompt_tokens_original = sum(
+            len(str(m.get("content", ""))) for m in job["messages"]
+        ) // 4
         truncated, dropped = _truncate_messages_to_fit(llm, messages, budget, tools)
+        prompt_tokens_kept = sum(
+            len(str(m.get("content", ""))) for m in truncated
+        ) // 4
+
         if dropped:
             logger.warning(
-                "job %s: prompt too large for n_ctx=%d; dropped %d oldest message(s) "
-                "(reserving ~%d tokens for generation, prompt floor ~%d)",
-                job_id, n_ctx, dropped, reserve, budget,
+                "job %s: prompt too large for n_ctx=%d; dropped %d oldest message(s); "
+                "original %d tokens → kept %d tokens; reserved ~%d for generation, "
+                "budget %d",
+                job_id, n_ctx, dropped, prompt_tokens_original, prompt_tokens_kept,
+                reserve, budget,
             )
+        else:
+            logger.info(
+                "job %s: prompt fits within n_ctx=%d; %d tokens kept (of ~%d original); "
+                "reserved ~%d for generation, budget %d",
+                job_id, n_ctx, prompt_tokens_kept, prompt_tokens_original,
+                reserve, budget,
+            )
+
         chat_kwargs = {
             "messages": truncated,
             **gen_kwargs,
@@ -1461,6 +1480,64 @@ def _validate_chat_format(chat_format) -> None:
         ) from e
 
 
+_LLAMA_NATIVE_LOG_LEVEL = os.environ.get(
+    "LLAMA_NATIVE_LOG_LEVEL", "quiet"
+).strip().lower()
+
+# llama.cpp native log levels (ggml_log_level enum):
+#   0=NONE, 1=INFO, 2=WARN, 3=ERROR, 4=DEBUG, 5=CONT(continue previous line)
+# A filter threshold means "show only messages at this level or more severe
+# (numerically HIGHER)". "quiet" suppresses everything.
+_LLAMA_NATIVE_LOG_FILTERS = {
+    "quiet": None,        # suppress all native llama.cpp output
+    "error": {3},
+    "warn": {2, 3},
+    "info": {1, 2, 3},
+    "debug": None,        # pass everything through unchanged
+}
+
+
+# MUST keep a reference to the installed ctypes callback alive for the whole
+# process. ctypes does not hold a ref itself: if the CFUNCTYPE object gets
+# garbage-collected, llama.cpp's llama_log_set() keeps calling a dangling
+# function pointer -> SIGSEGV on the next native log line (e.g. during model
+# load). Module-level storage prevents that.
+_LLAMA_LOG_CALLBACK_KEEPALIVE = None
+
+
+def _install_llama_native_log_filter() -> None:
+    """Install a llama.cpp native-log callback that drops the noisy CUDA
+    graph warmup / ggml chatter llama.cpp prints to stderr (bypassing the
+    Llama(verbose=...) flag entirely). Controlled by the
+    LLAMA_NATIVE_LOG_LEVEL env var: "quiet" (default) silences everything,
+    "error"/"warn"/"info" allow progressively more through, and "debug"
+    passes everything through unchanged."""
+    global _LLAMA_LOG_CALLBACK_KEEPALIVE
+    allowed_levels = _LLAMA_NATIVE_LOG_FILTERS.get(_LLAMA_NATIVE_LOG_LEVEL)
+    try:
+        from llama_cpp import llama_cpp as lc
+
+        @lc.llama_log_callback
+        def _filter(level_code, text, user_data):
+            if allowed_levels is None:
+                if _LLAMA_NATIVE_LOG_LEVEL == "debug":
+                    sys.stderr.write(text.decode("utf-8", "replace"))
+                    sys.stderr.flush()
+            elif level_code in allowed_levels:
+                sys.stderr.write(text.decode("utf-8", "replace"))
+                sys.stderr.flush()
+            return 0
+
+        _LLAMA_LOG_CALLBACK_KEEPALIVE = _filter
+        lc.llama_log_set(_filter, None)
+        logger.info(
+            "llama native log filter installed (LLAMA_NATIVE_LOG_LEVEL=%s)",
+            _LLAMA_NATIVE_LOG_LEVEL,
+        )
+    except Exception as e:  # pragma: no cover - defensive; never crash on logging
+        logger.warning("could not install llama native log filter: %s", e)
+
+
 def main() -> None:
     load_req = _read_line()
     if not load_req or load_req.get("type") != "load":
@@ -1512,6 +1589,8 @@ def main() -> None:
         _emit({"type": "load_error", "error": f"could not import llama_cpp: {e}"})
         return
 
+    _install_llama_native_log_filter()
+
     # The n_ctx we're handed here was validated once by the parent's
     # startup probe, but that validation can go stale by the time this
     # (freshly spawned, separate) process actually tries to allocate its
@@ -1543,7 +1622,17 @@ def main() -> None:
                 flash_attn=flash_attn,
                 embedding=embedding,
                 chat_format=chat_format,
-                verbose=True,
+                # verbose=True makes llama-cpp-python print its KV-cache
+                # prefix-match decisions ("Llama.generate: N prefix-match hit,
+                # remaining M prompt tokens to eval" / "full prompt already
+                # cached, skipping reset"). That is the single most useful
+                # signal for diagnosing prefix-cache misses. The noisy native
+                # ggml/CUDA chatter (which verbose=True would normally also
+                # enable) is independently silenced by the llama_log_set filter
+                # installed in _install_llama_native_log_filter(), so turning
+                # this on is safe. Set LLAMA_CPP_VERBOSE=0 to disable.
+                verbose=os.environ.get("LLAMA_CPP_VERBOSE", "1").strip().lower()
+                not in ("0", "false", "no"),
             )
             logger.debug(
                 "Loading llama.cpp with config:\n%s",
@@ -1569,6 +1658,11 @@ def main() -> None:
                 llm = Llama(split_mode=split_mode or 1, tensor_split=tensor_split, **kwargs)
             else:
                 llm = Llama(**kwargs)
+            # Llama(verbose=True) installs its own llama_log_set callback that
+            # forwards ALL native llama.cpp output (CUDA graph warmup spam
+            # included) into Python logging. Re-apply our level filter AFTER
+            # construction so the quiet default actually wins.
+            _install_llama_native_log_filter()
             break
         except Exception as e:
             last_error = f"{e}\n{traceback.format_exc()}"

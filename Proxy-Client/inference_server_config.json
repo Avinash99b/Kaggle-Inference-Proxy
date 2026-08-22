@@ -30,7 +30,7 @@
     "min_n_ctx": 256,
     "oom_shrink_factor": 0.75,
     "max_oom_retries": 4,
-    "max_auto_n_ctx": 32768
+    "max_auto_n_ctx": 65536
   },
   "backend_build": {
     "prefer_prebuilt_wheel": true,

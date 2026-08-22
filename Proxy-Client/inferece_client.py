@@ -72,6 +72,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
+import copy
 import gc
 import hashlib
 import hmac
@@ -1713,6 +1714,118 @@ def _attach_runner_stderr_tail(error: str, job_id: str) -> str:
     return error
 
 
+_PREV_REQUEST_TRACKER = {
+    "raw_bytes": None,
+    "messages": None,
+    "count": 0,
+}
+
+
+def _log_request_diff(payload: dict) -> None:
+    """Byte-level comparison of consecutive inference requests.
+
+    The whole point of prefix-KV-cache reuse is that the NEXT request must
+    begin with exactly the same token stream as the previous one. Anything
+    the client changes up-front (system-prompt injection, message reorder,
+    tool-call churn, token-budget truncation, SquashSystemMessages, ...)
+    silently invalidates the cache and forces a full prefill. This helper
+    serializes the raw request (the same bytes the proxy forwarded) and
+    compares it against the previous request to surface exactly what
+    changed -- so we can tell whether a high-TTFT request is the model's
+    fault or the client's.
+    """
+    global _PREV_REQUEST_TRACKER
+    try:
+        raw = json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        prev_raw = _PREV_REQUEST_TRACKER["raw_bytes"]
+        _PREV_REQUEST_TRACKER["count"] += 1
+        count = _PREV_REQUEST_TRACKER["count"]
+
+        prev_messages = _PREV_REQUEST_TRACKER["messages"]
+        cur_messages = payload.get("messages")
+
+        if prev_raw is None:
+            logger.info(
+                "request-compare #%d %s: first request seen (no previous to compare). "
+                "messages=%d, raw_bytes=%d",
+                count, payload.get("kind", "?"), len(cur_messages or []), len(raw),
+            )
+        else:
+            # Byte-level longest common prefix of the FULL serialized request.
+            prefix = 0
+            for a, b in zip(prev_raw, raw):
+                if a != b:
+                    break
+                prefix += 1
+            identical = prev_raw == raw
+            if identical:
+                logger.info(
+                    "request-compare #%d %s: IDENTICAL to previous request "
+                    "(full byte match, raw_bytes=%d)",
+                    count, payload.get("kind", "?"), len(raw),
+                )
+            else:
+                delta = len(raw) - len(prev_raw)
+                logger.warning(
+                    "request-compare #%d %s: CHANGED vs previous. byte-prefix-match=%d/%d "
+                    "(%.2f%%), byte_delta=%+d, messages %d -> %d",
+                    count, payload.get("kind", "?"),
+                    prefix, min(len(prev_raw), len(raw)),
+                    100.0 * prefix / max(1, min(len(prev_raw), len(raw))),
+                    delta,
+                    len(prev_messages or []), len(cur_messages or []),
+                )
+                # Message-level diff (which position changed first).
+                if isinstance(prev_messages, list) and isinstance(cur_messages, list):
+                    n_common = 0
+                    for a, b in zip(prev_messages, cur_messages):
+                        if a == b:
+                            n_common += 1
+                        else:
+                            break
+                    if n_common == len(cur_messages) and len(cur_messages) == len(prev_messages):
+                        logger.info(
+                            "request-compare   detail: all messages equal but raw bytes differ "
+                            "(metadata/extra keys changed)."
+                        )
+                    else:
+                        logger.warning(
+                            "request-compare   detail: first %d message(s) identical; "
+                            "first diff at message index %d. prev[%d]=%s vs cur[%d]=%s",
+                            n_common,
+                            n_common,
+                            n_common,
+                            json.dumps(prev_messages[n_common])[:200] if n_common < len(prev_messages) else "<end>",
+                            n_common,
+                            json.dumps(cur_messages[n_common])[:200] if n_common < len(cur_messages) else "<end>",
+                        )
+                        # If a message was inserted/deleted up front, note that.
+                        if n_common == 0 and len(prev_messages) != len(cur_messages):
+                            logger.warning(
+                                "request-compare   NOTE: NO common prefix at all -- "
+                                "oldest message(s) were dropped/inserted up-front (prefix cache = full miss)."
+                            )
+                # Front-scan: does the message list still share a prefix at all?
+                if isinstance(prev_messages, list) and isinstance(cur_messages, list) and len(prev_messages) and len(cur_messages):
+                    dropped = 0
+                    while dropped < min(len(cur_messages), len(prev_messages)):
+                        if prev_messages[dropped] != cur_messages[dropped]:
+                            break
+                        dropped += 1
+                    if dropped == 0:
+                        logger.warning(
+                            "request-compare   front-scan: message[0] differs between requests "
+                            "-> prefix cache almost certainly NOT reusable."
+                        )
+
+        _PREV_REQUEST_TRACKER["raw_bytes"] = raw
+        _PREV_REQUEST_TRACKER["messages"] = copy.deepcopy(cur_messages)
+    except Exception as e:  # never let diagnostics break inference
+        logger.debug("request-compare: comparison skipped (%s)", e)
+
+
 def run_inference(payload: dict, job_id: str) -> dict:
     """Non-streaming path: blocking, called via run_in_executor. Runs on the
     persistent runner subprocess, which can be hard-killed by cancel_job()
@@ -1726,6 +1839,8 @@ def run_inference(payload: dict, job_id: str) -> dict:
 
     if MODELS.current_local_path is None or MODELS.n_ctx is None:
         return {"error": "model_load_failed: model is not loaded"}
+
+    _log_request_diff(payload)
 
     gen_kwargs = build_gen_kwargs(payload)
     job_dict = _build_runner_job_dict(payload, gen_kwargs)
@@ -1785,6 +1900,8 @@ def run_inference_streaming(payload: dict, job_id: str, on_token) -> dict:
         raise RuntimeError(f"model_not_available: this worker only serves '{MODELS.target_model_id}'")
     if MODELS.current_local_path is None or MODELS.n_ctx is None:
         raise RuntimeError("model_load_failed: model is not loaded")
+
+    _log_request_diff(payload)
 
     gen_kwargs = build_gen_kwargs(payload)
     job_dict = _build_runner_job_dict(payload, gen_kwargs)
