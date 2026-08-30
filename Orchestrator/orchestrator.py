@@ -144,6 +144,7 @@ import enum
 import hmac
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -338,6 +339,7 @@ class DeploymentState:
     # load_or_create_config()). Nested dict sections are merged key-by-key,
     # so a partial override like {"gpu": {"split_mode": "tensor"}} works.
     config: Optional[dict] = None
+    idle_since: Optional[float] = None
 
 
 @dataclass
@@ -3058,12 +3060,101 @@ class Orchestrator:
                                 "timestamp": datetime.now(timezone.utc).isoformat(),
                             })
 
+                    if deployment.notebook_status == "idle":
+                        if deployment.idle_since is None:
+                            deployment.idle_since = deployment.started_at if deployment.started_at is not None else time.time()
+
+                        idle_duration = time.time() - deployment.idle_since
+                        if idle_duration >= 60:
+                            logger.warning(
+                                f"Deployment {deployment.deployment_id} on account {deployment.account_id} "
+                                f"has been idle/queued for {idle_duration:.1f}s (>60s). Initiating failover..."
+                            )
+                            await self._failover_idle_deployment(deployment)
+                    else:
+                        deployment.idle_since = None
+
                 await self._cleanup_expired_deployments()
 
                 self.state.save(self.accounts, self.deployments)
 
             except Exception as e:
                 logger.error(f"Deployment status loop error: {e}")
+
+    async def _failover_idle_deployment(self, deployment: DeploymentState):
+        """
+        Handles auto-failover when a deployment is queued with status 'idle' for >60s.
+        Duplicates the deployment to another available account and starts it before
+        terminating the old deployment. If failover to all candidate accounts fails,
+        marks the deployment as failed ('error').
+        """
+        old_dep_id = deployment.deployment_id
+        quota_needed = deployment.quota_reserved_seconds or 3600
+        estimated_hours = max(1, math.ceil(quota_needed / 3600)) if isinstance(quota_needed, (int, float)) else 1
+
+        candidate_accounts = [
+            acc for acc in self.accounts.values()
+            if acc.account_id != deployment.account_id
+            and acc.kaggle_api_token
+            and acc.gpu_quota_remaining_seconds >= quota_needed
+        ]
+        candidate_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
+
+        new_deployment: Optional[DeploymentState] = None
+
+        for candidate_acc in candidate_accounts:
+            try:
+                live_dep_id = await self._reconcile_account_deployment(candidate_acc)
+                if live_dep_id or candidate_acc.deployment is not None:
+                    continue
+
+                logger.info(
+                    f"Duplicating idle deployment {old_dep_id} to account {candidate_acc.account_id} before termination..."
+                )
+                new_deployment = await self.create_deployment(
+                    account_id=candidate_acc.account_id,
+                    model_repo=deployment.model_repo,
+                    model_file=deployment.model_file,
+                    model_name=deployment.model_name,
+                    estimated_hours=estimated_hours,
+                    config=deployment.config,
+                )
+                logger.info(
+                    f"Successfully duplicated deployment {old_dep_id} -> {new_deployment.deployment_id} on account {candidate_acc.account_id}"
+                )
+                break
+            except Exception as e:
+                logger.error(
+                    f"Failover duplicate attempt for {old_dep_id} on account {candidate_acc.account_id} failed: {e}"
+                )
+
+        # Automatically stop and delete the old idle notebook
+        try:
+            await self.delete_deployment(old_dep_id)
+        except Exception as e:
+            logger.error(f"Error stopping old idle deployment {old_dep_id}: {e}")
+
+        if new_deployment is None:
+            # Mark deployment as failed if all candidate failovers failed
+            deployment.notebook_status = "error"
+            deployment.error_message = "Idle timeout (>60s) in queue; failover to all candidate accounts failed"
+            if deployment.account_id in self.accounts and self.accounts[deployment.account_id].deployment == deployment:
+                self.accounts[deployment.account_id].deployment = None
+
+            await self.websocket.broadcast({
+                "event": "deployment_error",
+                "deployment_id": old_dep_id,
+                "error": deployment.error_message,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+        else:
+            await self.websocket.broadcast({
+                "event": "deployment_failover",
+                "old_deployment_id": old_dep_id,
+                "new_deployment_id": new_deployment.deployment_id,
+                "new_account_id": new_deployment.account_id,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
 
     async def create_deployment(
         self,
