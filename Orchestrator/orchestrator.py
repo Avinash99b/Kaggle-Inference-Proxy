@@ -2216,7 +2216,7 @@ class StateManager:
     def load(self) -> tuple:
         """Loads state; quota fields are always reset, never trusted from disk."""
         if not self.state_file.exists():
-            return {}, {}
+            return {}, {}, {}
 
         try:
             with open(self.state_file, 'r') as f:
