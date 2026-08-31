@@ -151,7 +151,7 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
         </div>
 
         <p className="text-center text-xs text-muted-foreground/60 mt-5">
-          URL and secret are stored in session cookies and cleared when you close the browser.
+          URL and secret are stored in your browser and persisted until you log out.
         </p>
       </div>
     </div>

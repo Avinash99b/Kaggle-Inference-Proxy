@@ -161,6 +161,23 @@ export function useWebSocket({ secret, orchestratorUrl, onAuthError }: UseWebSoc
         },
       );
     }
+
+    if (event['event'] === 'deployment_lock_changed' && event['deployment_id']) {
+      queryClient.setQueryData(
+        getListDeploymentsQueryKey(),
+        (old: DeploymentsResponse | undefined) => {
+          if (!old) return old;
+          return {
+            ...old,
+            deployments: old.deployments.map((dep) =>
+              dep.deployment_id === event['deployment_id']
+                ? { ...dep, kill_locked: event['kill_locked'] as boolean }
+                : dep,
+            ),
+          };
+        },
+      );
+    }
   };
 
   return { status };

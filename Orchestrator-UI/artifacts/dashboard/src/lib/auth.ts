@@ -9,15 +9,31 @@ function readCookie(name: string): string | null {
   const match = document.cookie.match(
     new RegExp(`(?:^|; )${name}=([^;]*)`),
   );
-  return match ? decodeURIComponent(match[1]) : null;
+  if (match) return decodeURIComponent(match[1]);
+  try {
+    return localStorage.getItem(name);
+  } catch (e) {
+    return null;
+  }
 }
 
 function writeCookie(name: string, value: string): void {
-  document.cookie = `${name}=${encodeURIComponent(value)}; path=/; SameSite=Strict`;
+  // Max-Age=315360000 (10 years) so login session persists across browser restarts until logout is clicked
+  document.cookie = `${name}=${encodeURIComponent(value)}; path=/; Max-Age=315360000; SameSite=Strict`;
+  try {
+    localStorage.setItem(name, value);
+  } catch (e) {
+    // ignore
+  }
 }
 
 function deleteCookie(name: string): void {
   document.cookie = `${name}=; path=/; SameSite=Strict; Max-Age=0`;
+  try {
+    localStorage.removeItem(name);
+  } catch (e) {
+    // ignore
+  }
 }
 
 // ---------------------------------------------------------------------------

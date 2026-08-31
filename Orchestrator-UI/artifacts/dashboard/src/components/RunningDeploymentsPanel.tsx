@@ -3,7 +3,7 @@ import { useListDeployments, getListDeploymentsQueryKey } from '@workspace/api-c
 import type { Deployment } from '@workspace/api-client-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Activity, ExternalLink, Clock } from 'lucide-react';
+import { Activity, ExternalLink, Clock, Lock } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useLiveClock } from '@/hooks/useLiveClock';
 import {
@@ -40,12 +40,19 @@ function DeploymentRow({ dep }: { dep: Deployment }) {
       {/* Row 1: model name + time remaining */}
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="min-w-0 flex-1">
-          <p
-            className="text-sm font-semibold text-foreground truncate leading-tight"
-            title={dep.model_name}
-          >
-            {dep.model_name}
-          </p>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <p
+              className="text-sm font-semibold text-foreground truncate leading-tight"
+              title={dep.model_name}
+            >
+              {dep.model_name}
+            </p>
+            {dep.kill_locked && (
+              <span title="Worker Kill Lock active">
+                <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              </span>
+            )}
+          </div>
           <p className="text-[11px] text-muted-foreground font-mono truncate mt-0.5" title={dep.account_id}>
             {dep.account_id}
           </p>

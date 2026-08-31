@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useListDeployments, useStopDeployment } from '@workspace/api-client-react';
+import { useListDeployments, useStopDeployment, customFetch } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
@@ -7,7 +7,7 @@ import { RedeployModal } from './RedeployModal';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -60,6 +60,23 @@ export function DeploymentsTab() {
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [showAll, setShowAll] = useState(false);
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
+  const [lockingId, setLockingId] = useState<string | null>(null);
+
+  const handleToggleLock = async (depId: string) => {
+    try {
+      setLockingId(depId);
+      await customFetch(`/api/deployments/${depId}/toggle-lock`, { method: 'POST' });
+      handleRefresh();
+    } catch (err: any) {
+      toast({
+        title: 'Lock update failed',
+        description: err?.message || 'Could not toggle worker kill lock',
+        variant: 'destructive',
+      });
+    } finally {
+      setLockingId(null);
+    }
+  };
 
   const handleRefresh = () => {
     queryClient.invalidateQueries({ queryKey: getListDeploymentsQueryKey() });
@@ -264,7 +281,35 @@ export function DeploymentsTab() {
               >
                 <CardHeader className="pb-3">
                   <div className="flex justify-between items-start mb-1">
-                    <StatusBadge status={notebookStatus} />
+                    <div className="flex items-center gap-2">
+                      <StatusBadge status={notebookStatus} />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={cn(
+                          'h-6 w-6 rounded-md transition-colors',
+                          dep.kill_locked
+                            ? 'text-amber-400 hover:text-amber-300 hover:bg-amber-400/10 border border-amber-500/30 bg-amber-500/10'
+                            : 'text-muted-foreground hover:text-foreground hover:bg-muted/50 border border-transparent',
+                        )}
+                        title={
+                          dep.kill_locked
+                            ? 'Worker Kill Lock active (will NOT be automatically killed at set time)'
+                            : 'Click to lock worker (prevent scheduled auto-kill)'
+                        }
+                        disabled={lockingId === dep.deployment_id}
+                        onClick={() => handleToggleLock(dep.deployment_id)}
+                        data-testid={`button-lock-${dep.deployment_id}`}
+                      >
+                        {lockingId === dep.deployment_id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : dep.kill_locked ? (
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                        ) : (
+                          <Unlock className="w-3.5 h-3.5" />
+                        )}
+                      </Button>
+                    </div>
                     <span
                       className="text-xs text-muted-foreground font-mono"
                       title={new Date(dep.created_at * 1000).toISOString()}

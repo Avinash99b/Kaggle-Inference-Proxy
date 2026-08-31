@@ -2302,13 +2302,9 @@ class ProxyClient:
                 raise
             except Exception as e:
                 self.ws_failures += 1
-                logger.warning("WebSocket connection failed/dropped (%s). Failure count=%d",
+                logger.warning("WebSocket connection failed/dropped (%s). Retrying in 3 seconds... (failure count=%d)",
                                 e, self.ws_failures)
-                if self.ws_failures >= t_cfg["ws_failure_threshold_before_poll_fallback"]:
-                    logger.info("Too many WS failures, switching to long-poll fallback.")
-                    return
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, max_backoff)
+                await asyncio.sleep(3)
 
     async def _ws_heartbeat_loop(self, ws):
         interval = self.config["transport"].get("heartbeat_interval_seconds", 5)
@@ -2319,63 +2315,6 @@ class ProxyClient:
                 await self._ws_send(ws, payload)
             except Exception:
                 return
-
-    async def run_long_poll_forever(self, stop_after_seconds: float):
-        """Runs long-poll for a while (including its own periodic heartbeat
-        posts), then returns so the caller can retry upgrading back to WS.
-
-        Long-poll has no push channel for the proxy to deliver an
-        out-of-band cancel while a job is running, so on this transport a
-        cancel is instead piggybacked onto the heartbeat response (see
-        _poll_heartbeat below) and checked between poll cycles. This means
-        cancellation latency on long-poll is bounded by the heartbeat
-        interval rather than being instant, which is an inherent limitation
-        of a pure request/response fallback transport -- WS remains the
-        transport to prefer whenever available for exactly this reason.
-        """
-        t_cfg = self.config["transport"]
-        try:
-            requests.post(f"{self.proxy_url}/worker/register", json={
-                "models": {self.target_model_id: self._worker_model_payload()},
-                **self._sign(),
-            }, timeout=15)
-        except Exception as e:
-            logger.warning("Long-poll registration failed: %s", e)
-
-        heartbeat_interval = t_cfg.get("heartbeat_interval_seconds", 5)
-        last_heartbeat = 0.0
-        end_time = time.time() + stop_after_seconds
-        while time.time() < end_time:
-            try:
-                if time.time() - last_heartbeat >= heartbeat_interval:
-                    await self._poll_heartbeat()
-                    last_heartbeat = time.time()
-
-                params = {**self._sign(), "worker_id": self.worker_id}
-                resp = await self.loop.run_in_executor(
-                    None,
-                    lambda: requests.get(f"{self.proxy_url}/worker/poll", params=params,
-                                          timeout=t_cfg["long_poll_wait_seconds"] + 15),
-                )
-                if resp.status_code != 200:
-                    logger.warning("Long-poll returned HTTP %s: %s", resp.status_code, resp.text[:200])
-                    await asyncio.sleep(t_cfg["poll_interval_seconds"])
-                    continue
-                data = resp.json()
-                if data.get("kill_all"):
-                    await self._handle_kill_all()
-                job = data.get("job")
-                if job is None:
-                    continue
-                result = await self.process_job(job["job_id"], job["payload"])
-                await self.loop.run_in_executor(
-                    None,
-                    lambda: requests.post(f"{self.proxy_url}/worker/result",
-                                           json={**self._sign(), **result}, timeout=30),
-                )
-            except Exception as e:
-                logger.warning("Long-poll cycle error: %s", e)
-                await asyncio.sleep(t_cfg["poll_interval_seconds"])
 
     async def _handle_kill_all(self) -> None:
         """Shared kill_all handler for both transports: cancels every
@@ -2413,30 +2352,6 @@ class ProxyClient:
         # Run in executor to avoid blocking the event loop while waiting for the job lock
         await self.loop.run_in_executor(None, self._safe_reload_model_sync, n_ctx)
 
-    async def _poll_heartbeat(self):
-        try:
-            payload = await self._heartbeat_payload()
-            resp = await self.loop.run_in_executor(
-                None,
-                lambda: requests.post(f"{self.proxy_url}/worker/heartbeat",
-                                       json=payload, timeout=15),
-            )
-            try:
-                data = resp.json()
-            except Exception:
-                return
-            cancel_job_id = data.get("cancel_job_id")
-            if cancel_job_id:
-                cancel_job(cancel_job_id)
-            if data.get("kill_all"):
-                await self._handle_kill_all()
-            if "reload_model" in data:
-                n_ctx = data["reload_model"].get("n_ctx")
-                if n_ctx is not None:
-                    asyncio.create_task(self._handle_reload_model(n_ctx))
-        except Exception:
-            pass
-
     async def deregister(self):
         """Tells the proxy we're going away so it stops waiting on us."""
         try:
@@ -2450,16 +2365,15 @@ class ProxyClient:
             logger.warning("Deregistration call failed (proxy may already consider us offline): %s", e)
 
     async def run_forever(self):
-        prefer_ws = self.config["transport"].get("prefer_websocket", True)
+        """Connects via WebSocket and keeps retrying every 3 seconds if disconnected."""
         while True:
-            if prefer_ws:
-                try:
-                    await self.run_websocket_forever()
-                except Exception as e:
-                    logger.error("WebSocket loop crashed: %s", e)
-                logger.info("Falling back to long-polling before retrying WebSocket...")
-            await self.run_long_poll_forever(stop_after_seconds=120)
-            logger.info("Attempting to upgrade back to WebSocket transport...")
+            try:
+                await self.run_websocket_forever()
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as e:
+                logger.error("WebSocket loop crashed: %s. Retrying in 3 seconds...", e)
+            await asyncio.sleep(3)
 
 
 def recover_from_oom(model_alias: str, e: Exception) -> None:

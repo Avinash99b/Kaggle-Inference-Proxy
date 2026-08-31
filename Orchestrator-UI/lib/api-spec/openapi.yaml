@@ -313,6 +313,8 @@ components:
           - completed
         quota_reserved_seconds:
           type: number
+        kill_locked:
+          type: boolean
         config:
           $ref: '#/components/schemas/DeploymentConfig'
       required:

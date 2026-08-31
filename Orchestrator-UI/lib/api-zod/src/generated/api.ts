@@ -74,6 +74,7 @@ export const ListDeploymentsResponse = zod.object({
   "error_message": zod.string().nullish(),
   "notebook_status": zod.enum(['created', 'running', 'stopped', 'error', 'queued', 'completed']).optional(),
   "quota_reserved_seconds": zod.number().optional(),
+  "kill_locked": zod.boolean().optional(),
   "config": zod.object({
   "gpu": zod.object({
   "attempt_dual_gpu_split": zod.boolean().optional().describe('Use both GPUs when available (2+ GPUs detected).'),

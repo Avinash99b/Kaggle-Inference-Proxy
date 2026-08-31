@@ -25,5 +25,6 @@ export interface Deployment {
   error_message?: string | null;
   notebook_status?: DeploymentNotebookStatus;
   quota_reserved_seconds?: number;
+  kill_locked?: boolean;
   config?: DeploymentConfig;
 }

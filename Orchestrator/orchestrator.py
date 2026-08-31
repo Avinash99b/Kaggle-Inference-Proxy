@@ -340,6 +340,8 @@ class DeploymentState:
     # so a partial override like {"gpu": {"split_mode": "tensor"}} works.
     config: Optional[dict] = None
     idle_since: Optional[float] = None
+    kill_locked: bool = False
+    failed_account_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1236,14 +1238,15 @@ class KaggleSessionManager:
         """
         def _do_login_all() -> Set[str]:
             succeeded: Set[str] = set()
-            for account in accounts:
+
+            def _login_single(account: AccountState) -> Optional[str]:
                 account_id = account.account_id
                 if not account.username or not account.password:
                     logger.warning(
                         f"KaggleSessionManager: skipping startup login for "
                         f"{account_id} -- no username/password configured."
                     )
-                    continue
+                    return None
 
                 logger.info(f"KaggleSessionManager: logging into {account_id} at startup...")
                 try:
@@ -1253,7 +1256,7 @@ class KaggleSessionManager:
                         f"KaggleSessionManager: startup login failed for {account_id} "
                         f"(will fall back to a stored session if one is available): {e}"
                     )
-                    continue
+                    return None
 
                 now_iso = self._format_iso(datetime.now(timezone.utc))
                 deadline = self._format_iso(self._random_reauth_deadline())
@@ -1268,8 +1271,19 @@ class KaggleSessionManager:
                     }
                     self._loaded = True
                 self._persist_session(account_id)
-                succeeded.add(account_id)
                 logger.info(f"KaggleSessionManager: startup login succeeded for {account_id}.")
+                return account_id
+
+            if not accounts:
+                return succeeded
+
+            import concurrent.futures
+            max_workers = min(len(accounts), 8)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                results = executor.map(_login_single, accounts)
+                for res in results:
+                    if res:
+                        succeeded.add(res)
 
             return succeeded
 
@@ -2249,20 +2263,22 @@ class StateManager:
                     dep_data["notebook_status"] = _normalize_status(dep_data["notebook_status"])
                 deployments[dep_id] = DeploymentState(**dep_data)
 
+            settings = data.get("settings", {})
             logger.info(f"Loaded state: {len(accounts)} accounts, {len(deployments)} deployments")
-            return accounts, deployments
+            return accounts, deployments, settings
 
         except Exception as e:
             logger.warning(f"Failed to load state: {e}. Starting fresh.")
-            return {}, {}
+            return {}, {}, {}
 
-    def save(self, accounts: Dict[str, AccountState], deployments: Dict[str, DeploymentState]):
+    def save(self, accounts: Dict[str, AccountState], deployments: Dict[str, DeploymentState], settings: Optional[dict] = None):
         """Save state to file."""
         try:
             data = {
                 "last_updated": time.time(),
                 "accounts": {},
-                "deployments": {}
+                "deployments": {},
+                "settings": settings or {},
             }
 
             for account_id, account in accounts.items():
@@ -2306,6 +2322,20 @@ class Orchestrator:
         self.hf = HuggingFaceService()
         self.generator: Optional[NotebookGenerator] = None
         self.background_tasks: List[asyncio.Task] = []
+        self.scheduled_auto_kill_enabled: bool = False
+        self.scheduled_auto_kill_time: str = "03:00"
+        self.last_scheduled_kill_date: Optional[str] = None
+
+    def save_state(self):
+        """Helper to save orchestrator state including accounts, deployments, and settings."""
+        self.state.save(
+            self.accounts,
+            self.deployments,
+            settings={
+                "scheduled_auto_kill_enabled": self.scheduled_auto_kill_enabled,
+                "scheduled_auto_kill_time": self.scheduled_auto_kill_time,
+            }
+        )
 
     async def startup(self):
         """Initialize orchestrator on startup."""
@@ -2325,9 +2355,11 @@ class Orchestrator:
             self.hf = HuggingFaceService(self.config.hf_token)
 
             logger.info("Loading saved state...")
-            accounts, deployments = self.state.load()
+            accounts, deployments, settings = self.state.load()
             self.accounts = accounts
             self.deployments = deployments
+            self.scheduled_auto_kill_enabled = bool(settings.get("scheduled_auto_kill_enabled", False))
+            self.scheduled_auto_kill_time = str(settings.get("scheduled_auto_kill_time", "03:00"))
 
             logger.info("Initializing accounts...")
             for account_config in self.config.accounts:
@@ -2664,11 +2696,15 @@ class Orchestrator:
         # NOT in this set afterwards gets dropped as stale.
         confirmed_deployment_ids: Set[str] = set()
 
-        for account in self.accounts.values():
-            deployment_id = await self._reconcile_account_deployment(account)
-            if deployment_id:
-                confirmed_deployment_ids.add(deployment_id)
-                restored_count += 1
+        if self.accounts:
+            results = await asyncio.gather(
+                *[self._reconcile_account_deployment(acc) for acc in self.accounts.values()],
+                return_exceptions=True
+            )
+            for res in results:
+                if isinstance(res, str) and res:
+                    confirmed_deployment_ids.add(res)
+                    restored_count += 1
 
         # Drop anything local that we didn't just confirm is still live.
         stale_ids = [
@@ -2837,14 +2873,10 @@ class Orchestrator:
 
     async def refresh_quotas(self, force_login: bool = False):
         """
-        Refresh GPU quotas for all accounts using stored Playwright
-        sessions (KaggleSessionManager) rather than logging into Kaggle.
-        Accounts whose session is missing/expired and not yet in their
-        reauth window are simply skipped for this cycle -- their last-
-        known quota fields are left untouched, and this is logged, but
-        it never blocks other accounts or raises out of this loop.
+        Refresh GPU quotas for all accounts concurrently using stored Playwright
+        sessions (KaggleSessionManager) rather than logging into Kaggle sequentially.
         """
-        for account in self.accounts.values():
+        async def _refresh_single(account: AccountState):
             try:
                 result = await self.kaggle.refresh_quota(account, force_login=force_login)
 
@@ -2862,7 +2894,7 @@ class Orchestrator:
                         f"Skipping quota update for {account.account_id} this cycle "
                         f"(session unavailable/expired; status={account.session_status})."
                     )
-                    continue
+                    return
 
                 total, used, remaining, refresh_time = result
                 account.gpu_quota_total_seconds = total
@@ -2893,6 +2925,9 @@ class Orchestrator:
 
             except Exception as e:
                 logger.warning(f"Failed to refresh quota for {account.account_id}: {e}")
+
+        if self.accounts:
+            await asyncio.gather(*[_refresh_single(acc) for acc in self.accounts.values()])
 
     async def quota_refresh_loop(self):
         """Background task: refresh quotas periodically."""
@@ -3075,11 +3110,55 @@ class Orchestrator:
                         deployment.idle_since = None
 
                 await self._cleanup_expired_deployments()
+                await self._check_scheduled_auto_kill()
 
-                self.state.save(self.accounts, self.deployments)
+                self.save_state()
 
             except Exception as e:
                 logger.error(f"Deployment status loop error: {e}")
+
+    async def _check_scheduled_auto_kill(self):
+        """
+        Checks if the configured auto-kill time (Kolkata time zone / IST, UTC+5:30)
+        has arrived. If so, automatically stops and deletes all active deployments
+        EXCEPT those with worker kill lock enabled (kill_locked == True).
+        """
+        if not self.scheduled_auto_kill_enabled or not self.scheduled_auto_kill_time:
+            return
+
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        now_ist = datetime.now(ist_tz)
+        current_hhmm = now_ist.strftime("%H:%M")
+        current_date_str = now_ist.strftime("%Y-%m-%d")
+
+        if current_hhmm == self.scheduled_auto_kill_time and self.last_scheduled_kill_date != current_date_str:
+            self.last_scheduled_kill_date = current_date_str
+            logger.warning(
+                f"Scheduled worker kill triggered at {current_hhmm} IST (Kolkata time zone). "
+                f"Terminating active deployments without kill lock..."
+            )
+
+            for deployment in list(self.deployments.values()):
+                if deployment.notebook_status in ["completed", "error", "stopped"]:
+                    continue
+
+                if deployment.kill_locked:
+                    logger.info(
+                        f"Scheduled auto-kill: skipping deployment {deployment.deployment_id} "
+                        f"(worker kill lock active)."
+                    )
+                    continue
+
+                logger.info(
+                    f"Scheduled auto-kill: terminating deployment {deployment.deployment_id} "
+                    f"on account {deployment.account_id}..."
+                )
+                try:
+                    await self.delete_deployment(deployment.deployment_id)
+                except Exception as e:
+                    logger.error(
+                        f"Scheduled auto-kill: error stopping deployment {deployment.deployment_id}: {e}"
+                    )
 
     async def _failover_idle_deployment(self, deployment: DeploymentState):
         """
@@ -3092,9 +3171,13 @@ class Orchestrator:
         quota_needed = deployment.quota_reserved_seconds or 3600
         estimated_hours = max(1, math.ceil(quota_needed / 3600)) if isinstance(quota_needed, (int, float)) else 1
 
+        # Track all previously failed/attempted account IDs for this deployment chain to prevent loops
+        previous_failed_accounts = set(deployment.failed_account_ids or [])
+        previous_failed_accounts.add(deployment.account_id)
+
         candidate_accounts = [
             acc for acc in self.accounts.values()
-            if acc.account_id != deployment.account_id
+            if acc.account_id not in previous_failed_accounts
             and acc.kaggle_api_token
             and acc.gpu_quota_remaining_seconds >= quota_needed
         ]
@@ -3118,6 +3201,7 @@ class Orchestrator:
                     model_name=deployment.model_name,
                     estimated_hours=estimated_hours,
                     config=deployment.config,
+                    failed_account_ids=list(previous_failed_accounts),
                 )
                 logger.info(
                     f"Successfully duplicated deployment {old_dep_id} -> {new_deployment.deployment_id} on account {candidate_acc.account_id}"
@@ -3164,6 +3248,7 @@ class Orchestrator:
         model_name: str,
         estimated_hours: int,
         config: Optional[dict] = None,
+        failed_account_ids: Optional[List[str]] = None,
     ) -> DeploymentState:
         """Create and deploy a new inference server."""
 
@@ -3223,6 +3308,7 @@ class Orchestrator:
                 created_at=time.time(),
                 quota_reserved_seconds=quota_needed,
                 config=config,
+                failed_account_ids=failed_account_ids or [],
             )
 
             logger.info(f"Generating notebook for {deployment_id}...")
@@ -3512,6 +3598,7 @@ async def list_deployments():
                 "last_status_check": d.last_status_check,
                 "error_message": d.error_message,
                 "quota_reserved_seconds": d.quota_reserved_seconds,
+                "kill_locked": d.kill_locked,
                 "config": d.config,
             }
             for d in orch.deployments.values()
@@ -3541,7 +3628,68 @@ async def get_deployment(deployment_id: str):
         "last_status_check": d.last_status_check,
         "error_message": d.error_message,
         "quota_reserved_seconds": d.quota_reserved_seconds,
+        "kill_locked": d.kill_locked,
         "config": d.config,
+    }
+
+
+@app.post("/api/deployments/{deployment_id}/toggle-lock", dependencies=[Depends(require_shared_secret)])
+async def toggle_deployment_lock(deployment_id: str):
+    """Toggle worker kill lock for a deployment."""
+    if deployment_id not in orch.deployments:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+
+    deployment = orch.deployments[deployment_id]
+    deployment.kill_locked = not deployment.kill_locked
+    orch.save_state()
+
+    await orch.websocket.broadcast({
+        "event": "deployment_lock_changed",
+        "deployment_id": deployment_id,
+        "kill_locked": deployment.kill_locked,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+    return {
+        "deployment_id": deployment_id,
+        "kill_locked": deployment.kill_locked,
+    }
+
+
+###############################################################################
+# Settings Endpoints
+###############################################################################
+
+
+@app.get("/api/settings", dependencies=[Depends(require_shared_secret)])
+async def get_settings():
+    """Get orchestrator settings."""
+    return {
+        "scheduled_auto_kill_enabled": orch.scheduled_auto_kill_enabled,
+        "scheduled_auto_kill_time": orch.scheduled_auto_kill_time,
+        "timezone": "Asia/Kolkata (IST)",
+    }
+
+
+@app.post("/api/settings", dependencies=[Depends(require_shared_secret)])
+async def update_settings(body: dict):
+    """Update orchestrator settings."""
+    if "scheduled_auto_kill_enabled" in body:
+        orch.scheduled_auto_kill_enabled = bool(body["scheduled_auto_kill_enabled"])
+    if "scheduled_auto_kill_time" in body:
+        time_str = str(body["scheduled_auto_kill_time"]).strip()
+        try:
+            parts = time_str.split(":")
+            if len(parts) == 2 and 0 <= int(parts[0]) <= 23 and 0 <= int(parts[1]) <= 59:
+                orch.scheduled_auto_kill_time = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid time format. Expected HH:MM")
+
+    orch.save_state()
+    return {
+        "scheduled_auto_kill_enabled": orch.scheduled_auto_kill_enabled,
+        "scheduled_auto_kill_time": orch.scheduled_auto_kill_time,
+        "timezone": "Asia/Kolkata (IST)",
     }
 
 

@@ -5,8 +5,10 @@ import { Slider } from '@/components/ui/slider';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
+import { customFetch } from '@workspace/api-client-react';
 import { cn } from '@/lib/utils';
-import { Clock, AlertTriangle, CheckCircle2, RotateCcw } from 'lucide-react';
+import { Clock, AlertTriangle, CheckCircle2, RotateCcw, ShieldAlert, Lock, Loader2 } from 'lucide-react';
 
 const DEFAULT_HOURS = 11;
 const MIN_HOURS = 0.5;
@@ -82,6 +84,51 @@ export function SettingsTab() {
   const [draft, setDraft] = useState(sessionLimitHours);
   const [inputValue, setInputValue] = useState(String(sessionLimitHours));
   const [saved, setSaved] = useState(false);
+
+  // Scheduled Auto-Kill (Kolkata time zone)
+  const [autoKillEnabled, setAutoKillEnabled] = useState(false);
+  const [autoKillTime, setAutoKillTime] = useState('03:00');
+  const [isLoadingSettings, setIsLoadingSettings] = useState(true);
+  const [isSavingKillSettings, setIsSavingKillSettings] = useState(false);
+  const [killSettingsSaved, setKillSettingsSaved] = useState(false);
+
+  useEffect(() => {
+    async function loadBackendSettings() {
+      try {
+        const res: any = await customFetch('/api/settings');
+        if (res) {
+          setAutoKillEnabled(Boolean(res.scheduled_auto_kill_enabled));
+          if (res.scheduled_auto_kill_time) {
+            setAutoKillTime(String(res.scheduled_auto_kill_time));
+          }
+        }
+      } catch (err) {
+        console.error('Failed to load settings from orchestrator:', err);
+      } finally {
+        setIsLoadingSettings(false);
+      }
+    }
+    loadBackendSettings();
+  }, []);
+
+  const handleSaveKillSettings = async () => {
+    try {
+      setIsSavingKillSettings(true);
+      await customFetch('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          scheduled_auto_kill_enabled: autoKillEnabled,
+          scheduled_auto_kill_time: autoKillTime,
+        }),
+      });
+      setKillSettingsSaved(true);
+      setTimeout(() => setKillSettingsSaved(false), 2000);
+    } catch (err: any) {
+      console.error('Failed to save kill settings:', err);
+    } finally {
+      setIsSavingKillSettings(false);
+    }
+  };
 
   // Keep draft in sync if the context value changes externally (unlikely but safe)
   useEffect(() => {
@@ -213,6 +260,75 @@ export function SettingsTab() {
                 {isDirty ? 'Save' : 'Saved'}
               </Button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Scheduled Worker Kill card */}
+      <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 overflow-hidden">
+        <div className="px-5 py-4 border-b border-border/50 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="bg-amber-500/10 p-1.5 rounded-md border border-amber-500/20">
+              <ShieldAlert className="w-4 h-4 text-amber-400" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-foreground">Scheduled Worker Auto-Kill</h3>
+              <p className="text-xs text-muted-foreground">
+                Kolkata Time Zone (Asia/Kolkata, IST UTC+5:30). Automatically terminates unlocked workers at set time.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Switch
+              checked={autoKillEnabled}
+              onCheckedChange={setAutoKillEnabled}
+              disabled={isLoadingSettings || isSavingKillSettings}
+              id="switch-autokill"
+            />
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div className="space-y-0.5">
+              <Label className="text-sm font-medium text-foreground">Auto-Kill Time (IST / Kolkata)</Label>
+              <p className="text-xs text-muted-foreground">
+                Daily execution time in 24-hour HH:MM format (Kolkata time zone).
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <Input
+                type="time"
+                value={autoKillTime}
+                onChange={(e) => setAutoKillTime(e.target.value)}
+                disabled={!autoKillEnabled || isLoadingSettings || isSavingKillSettings}
+                className="w-32 h-8 text-sm font-mono text-center bg-background border-border"
+              />
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 flex items-start gap-2.5 text-xs text-muted-foreground">
+            <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold text-foreground">Worker Kill Lock Protection:</span> Deployments with a padlock icon enabled in the <span className="font-semibold text-foreground">Deployments</span> tab will be explicitly skipped and will <span className="font-semibold text-foreground">NOT</span> be terminated during scheduled auto-kill.
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-2">
+            {killSettingsSaved && (
+              <span className="text-xs text-green-400 font-mono animate-in fade-in">
+                Saved ✓
+              </span>
+            )}
+            <Button
+              size="sm"
+              onClick={handleSaveKillSettings}
+              disabled={isLoadingSettings || isSavingKillSettings}
+              className="min-w-[80px]"
+            >
+              {isSavingKillSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : null}
+              Save Schedule
+            </Button>
           </div>
         </div>
       </div>
