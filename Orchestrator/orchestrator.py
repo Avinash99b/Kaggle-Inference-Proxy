@@ -559,7 +559,7 @@ class RedisStore:
 
     # -- low-level JSON get/set -------------------------------------------
 
-    def get_json(self, key: str) -> Optional[dict]:
+    def get_json(self, key: str) -> Optional[Any]:
         client = self._connect()
         if client is None:
             return None
@@ -567,18 +567,20 @@ class RedisStore:
             raw = client.get(key)
             if not raw:
                 return None
-            value = json.loads(raw)
-            return value if isinstance(value, dict) else None
+            return json.loads(raw)
         except Exception as e:
             logger.warning(f"RedisStore: get {key} failed: {e}")
             return None
 
-    def set_json(self, key: str, value: dict, ttl: int = SESSION_REDIS_TTL_SECONDS) -> bool:
+    def set_json(self, key: str, value: Any, ttl: Optional[int] = SESSION_REDIS_TTL_SECONDS) -> bool:
         client = self._connect()
         if client is None:
             return False
         try:
-            client.set(key, json.dumps(value, default=_json_safe_default), ex=ttl)
+            kwargs = {}
+            if ttl is not None:
+                kwargs["ex"] = ttl
+            client.set(key, json.dumps(value, default=_json_safe_default), **kwargs)
             return True
         except Exception as e:
             logger.warning(f"RedisStore: set {key} failed: {e}")
@@ -594,6 +596,16 @@ class RedisStore:
         except Exception as e:
             logger.warning(f"RedisStore: delete {key} failed: {e}")
             return False
+
+    # -- account creds ------------------------------------------------------
+
+    def save_account_creds(self, creds: Any) -> bool:
+        """Seeds account credentials list into Redis key 'account_creds' (no TTL)."""
+        return self.set_json("account_creds", creds, ttl=None)
+
+    def load_account_creds(self) -> Optional[Any]:
+        """Loads account credentials from Redis key 'account_creds'."""
+        return self.get_json("account_creds")
 
     # -- sessions ----------------------------------------------------------
 
@@ -1124,6 +1136,20 @@ class KaggleSessionManager:
         Passwords are only ever touched inside the reauthentication
         branch below -- never during the normal storage_state path.
         """
+        # Always attempt to load the latest session state directly from Redis if available
+        if self.redis and self.redis.available:
+            redis_entry = self.redis.load_session(account.account_id)
+            if isinstance(redis_entry, dict) and "storage_state" in redis_entry:
+                with self._lock:
+                    curr = self._sessions.get(account.account_id)
+                    if (
+                        not curr
+                        or redis_entry.get("status") == "ok"
+                        or redis_entry.get("generated_at") != curr.get("generated_at")
+                    ):
+                        self._sessions[account.account_id] = redis_entry
+                        self._loaded = True
+
         with self._lock:
             entry = self._sessions.get(account.account_id)
 
@@ -2414,6 +2440,21 @@ class Orchestrator:
             self.sessions.redis = RedisStore(self.config.redis_url)
             if self.sessions.redis.available:
                 logger.info("Redis persistence enabled for Kaggle sessions and quota snapshots.")
+                # Seed account credentials into Redis key 'account_creds'
+                account_creds_payload = [
+                    {
+                        "account_id": acc.account_id,
+                        "username": acc.username,
+                        "password": acc.password,
+                        "kaggle_username": acc.kaggle_username,
+                        "kaggle_api_token": acc.kaggle_api_token,
+                    }
+                    for acc in self.accounts.values()
+                ]
+                self.sessions.redis.save_account_creds(account_creds_payload)
+                logger.info(
+                    f"Seeded 'account_creds' key into Redis ({len(account_creds_payload)} account(s))."
+                )
             else:
                 logger.info(
                     "No usable redis_url configured; running with in-memory sessions only "
