@@ -3,13 +3,14 @@ import { QueryClient, QueryClientProvider, QueryCache, MutationCache } from '@ta
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
-import { Terminal, Wifi, WifiOff, Loader2, LogOut, Settings } from 'lucide-react';
+import { Terminal, Wifi, WifiOff, Loader2, LogOut, Settings, Activity } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
 
 import { AccountsTab } from './components/AccountsTab';
 import { DeploymentsTab } from './components/DeploymentsTab';
 import { SettingsTab } from './components/SettingsTab';
+import { ProxyDashboardTab } from './components/ProxyDashboardTab';
 import { RunningDeploymentsPanel } from './components/RunningDeploymentsPanel';
 import { useWebSocket } from './hooks/useWebSocket';
 import { LoginPage } from './pages/LoginPage';
@@ -103,7 +104,7 @@ function Dashboard() {
       <main className="flex-1 container mx-auto px-4 py-8 max-w-6xl">
         <Tabs defaultValue="accounts" className="w-full">
           <div className="flex justify-center mb-8">
-            <TabsList className="grid w-full max-w-lg grid-cols-3 bg-card border border-border/60 shadow-sm p-1">
+            <TabsList className="grid w-full max-w-xl grid-cols-4 bg-card border border-border/60 shadow-sm p-1">
               <TabsTrigger
                 value="accounts"
                 className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm"
@@ -117,6 +118,14 @@ function Dashboard() {
                 data-testid="tab-deployments"
               >
                 Deployments
+              </TabsTrigger>
+              <TabsTrigger
+                value="proxy-dashboard"
+                className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-1.5"
+                data-testid="tab-proxy-dashboard"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                Dashboard
               </TabsTrigger>
               <TabsTrigger
                 value="settings"
@@ -134,6 +143,9 @@ function Dashboard() {
           </TabsContent>
           <TabsContent value="deployments" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
             <DeploymentsTab />
+          </TabsContent>
+          <TabsContent value="proxy-dashboard" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
+            <ProxyDashboardTab />
           </TabsContent>
           <TabsContent value="settings" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
             <SettingsTab />
