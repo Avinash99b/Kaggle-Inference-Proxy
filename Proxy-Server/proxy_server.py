@@ -366,7 +366,7 @@ def require_proxy_shared_secret(
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Missing or invalid authentication credentials.",
-        headers={"WWW-Authenticate": "Bearer, Basic"},
+        headers={"WWW-Authenticate": "Bearer"},
     )
 
 

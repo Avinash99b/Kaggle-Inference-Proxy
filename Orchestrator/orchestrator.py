@@ -485,7 +485,7 @@ def require_shared_secret(
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Missing or invalid authentication credentials.",
-        headers={"WWW-Authenticate": "Bearer, Basic"},
+        headers={"WWW-Authenticate": "Bearer"},
     )
 
 
@@ -3936,37 +3936,12 @@ async def health():
 
 
 ###############################################################################
-# Basic Auth for Dashboard & Context Change Endpoints
+# Dashboard Endpoint - Returns JSON status
 ###############################################################################
 
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi import Depends, Request
-
-security = HTTPBasic()
-
-def verify_basic_auth(credentials: HTTPBasicCredentials = Depends(security)):
-    """Verify Basic Auth using orchestrator_api_shared_secret as password.
-    Username can be anything (e.g., 'admin'), but password must match the shared secret.
-    """
-    configured_secret = orch.config.orchestrator_api_shared_secret if orch.config else ""
-    if not configured_secret:
-        raise HTTPException(status_code=401, detail="Auth not configured")
-    if not _constant_time_eq(credentials.password, configured_secret):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    return credentials.username
-
-
-###############################################################################
-# Dashboard Endpoint (Basic Auth) - Returns JSON status
-###############################################################################
-
-@app.get("/dashboard", dependencies=[Depends(verify_basic_auth)])
+@app.get("/dashboard", dependencies=[Depends(require_shared_secret)])
 async def dashboard_json():
-    """Dashboard endpoint with Basic Auth - returns deployment status JSON."""
+    """Dashboard endpoint - returns deployment status JSON."""
     # Return comprehensive status for dashboard
     accounts_data = []
     for a in orch.accounts.values():
@@ -4026,7 +4001,7 @@ async def dashboard_json():
 # Proxy Request Logs Endpoint (Basic Auth)
 ###############################################################################
 
-@app.get("/api/proxy-logs", dependencies=[Depends(verify_basic_auth)])
+@app.get("/api/proxy-logs", dependencies=[Depends(require_shared_secret)])
 async def get_proxy_logs():
     """Get proxy request logs - last 3 requests with token counts."""
     # This would need to fetch from the proxy server
