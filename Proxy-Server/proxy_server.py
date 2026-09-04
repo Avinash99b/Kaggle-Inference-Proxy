@@ -263,17 +263,41 @@ logging.basicConfig(
 logger = logging.getLogger("proxy_server_multi")
 
 # --------------------------------------------------------------------------- #
-# Request/Response Logging (last 3 requests with token counts)
+# Request/Response Logging (last 3 requests per model, persisted to file)
 # --------------------------------------------------------------------------- #
 
-# Global store for last 3 request/response logs
-PROXY_REQUEST_LOGS: deque = deque(maxlen=3)
+import os
+from pathlib import Path
+
+PROXY_LOGS_FILE = Path(os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json"))
+
+def _load_proxy_logs() -> Dict[str, List[dict]]:
+    """Load per-model logs from JSON file."""
+    if not PROXY_LOGS_FILE.exists():
+        return {}
+    try:
+        with open(PROXY_LOGS_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def _save_proxy_logs(logs: Dict[str, List[dict]]) -> None:
+    """Save per-model logs to JSON file."""
+    try:
+        with open(PROXY_LOGS_FILE, "w") as f:
+            json.dump(logs, f)
+    except Exception as e:
+        logger.warning(f"Failed to save proxy logs: {e}")
 
 def log_proxy_request(endpoint: str, method: str, request_body: dict, response_body: dict, status_code: int, worker_id: Optional[str] = None):
-    """Log request/response with token counts to the global deque."""
+    """Log request/response with token counts, grouped by model, last 3 per model."""
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
+
+    model = request_body.get("model") if isinstance(request_body, dict) else None
+    if not model:
+        model = "unknown"
 
     if response_body and isinstance(response_body, dict):
         usage = response_body.get("usage", {})
@@ -288,26 +312,29 @@ def log_proxy_request(endpoint: str, method: str, request_body: dict, response_b
         "method": method,
         "worker_id": worker_id,
         "status_code": status_code,
-        "request": {
-            "model": request_body.get("model") if isinstance(request_body, dict) else None,
-            "messages": request_body.get("messages") if isinstance(request_body, dict) else None,
-            "max_tokens": request_body.get("max_tokens") if isinstance(request_body, dict) else None,
-            "stream": request_body.get("stream") if isinstance(request_body, dict) else None,
-        },
-        "response": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": total_tokens,
-            "finish_reason": response_body.get("choices", [{}])[0].get("finish_reason") if isinstance(response_body, dict) and response_body.get("choices") else None,
-        }
+        "request": request_body if isinstance(request_body, dict) else {},
+        "response": response_body if isinstance(response_body, dict) else {},
     }
-    PROXY_REQUEST_LOGS.append(log_entry)
-    logger.info(f"Request logged: {method} {endpoint} | Tokens: {prompt_tokens}+{completion_tokens}={total_tokens} | Worker: {worker_id}")
+
+    logs = _load_proxy_logs()
+    if model not in logs:
+        logs[model] = []
+    logs[model].insert(0, log_entry)
+    logs[model] = logs[model][:3]  # keep only last 3 per model
+    _save_proxy_logs(logs)
+
+    logger.info(f"Request logged: {method} {endpoint} | Tokens: {prompt_tokens}+{completion_tokens}={total_tokens} | Worker: {worker_id} | Model: {model}")
 
 
 def get_proxy_logs() -> List[dict]:
-    """Get the last 3 request/response logs (newest first)."""
-    return list(reversed(PROXY_REQUEST_LOGS))
+    """Get all request logs across all models (newest first, max 3 per model)."""
+    logs = _load_proxy_logs()
+    all_entries = []
+    for model_entries in logs.values():
+        all_entries.extend(model_entries)
+    # Sort by timestamp descending, keep reasonable limit
+    all_entries.sort(key=lambda x: x["timestamp"], reverse=True)
+    return all_entries[:30]  # return up to 30 most recent across all models
 
 
 # --------------------------------------------------------------------------- #

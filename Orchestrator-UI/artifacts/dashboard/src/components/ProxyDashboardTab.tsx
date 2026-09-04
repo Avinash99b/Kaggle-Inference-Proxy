@@ -32,9 +32,18 @@ import {
   ChevronDown,
   ChevronUp,
   Hash,
+  ExternalLink,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from '@/components/ui/dialog';
+import { ScrollArea } from '@/components/ui/scroll-area';
 
 interface WorkerSnapshot {
   worker_id: str;
@@ -67,18 +76,8 @@ interface RequestLogEntry {
   method: string;
   worker_id: string | null;
   status_code: number;
-  request: {
-    model: string | null;
-    messages?: any[];
-    max_tokens?: number | null;
-    stream?: boolean | null;
-  };
-  response: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-    finish_reason: string | null;
-  };
+  request: Record<string, any>;
+  response: Record<string, any>;
 }
 
 export function ProxyDashboardTab() {
@@ -86,7 +85,7 @@ export function ProxyDashboardTab() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [ctxInputs, setCtxInputs] = useState<Record<string, string>>({});
-  const [expandedLogs, setExpandedLogs] = useState<Record<number, boolean>>({});
+  const [selectedLog, setSelectedLog] = useState<RequestLogEntry | null>(null);
 
   // Helper for authenticated fetch
   const authFetch = async (path: string, options: RequestInit = {}) => {
@@ -453,75 +452,126 @@ export function ProxyDashboardTab() {
               No recent inference requests logged yet.
             </div>
           ) : (
-            logsData.logs.map((log, idx) => (
-              <div key={idx} className="border border-border/60 rounded-md bg-card p-3 space-y-2 font-mono text-xs">
-                <div className="flex justify-between items-center cursor-pointer" onClick={() => toggleLogExpand(idx)}>
-                  <div className="flex items-center gap-2">
-                    <Badge variant="outline" className="text-xs bg-primary/10 border-primary/20 text-primary">
-                      {log.method}
-                    </Badge>
-                    <span className="font-semibold text-foreground">{log.endpoint}</span>
-                    <Badge
-                      variant="outline"
-                      className={cn(log.status_code === 200 ? 'text-green-500 border-green-500/20' : 'text-red-500 border-red-500/20')}
-                    >
-                      {log.status_code}
-                    </Badge>
-                    {log.worker_id && <span className="text-muted-foreground text-[11px]">Worker: {log.worker_id}</span>}
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <div className="flex items-center gap-2 text-muted-foreground">
+            logsData.logs.map((log, idx) => {
+              const promptTokens = log.response?.usage?.prompt_tokens ?? log.response?.prompt_tokens ?? 0;
+              const completionTokens = log.response?.usage?.completion_tokens ?? log.response?.completion_tokens ?? 0;
+              const totalTokens = log.response?.usage?.total_tokens ?? log.response?.total_tokens ?? (promptTokens + completionTokens);
+              const modelName = log.request?.model || 'unknown';
+
+              return (
+                <div
+                  key={idx}
+                  onClick={() => setSelectedLog(log)}
+                  className="border border-border/60 rounded-md bg-card p-3 space-y-2 font-mono text-xs cursor-pointer hover:border-primary/50 transition-colors shadow-sm"
+                >
+                  <div className="flex justify-between items-center">
+                    <div className="flex items-center gap-2">
+                      <Badge variant="outline" className="text-xs bg-primary/10 border-primary/20 text-primary font-semibold">
+                        {log.method}
+                      </Badge>
+                      <span className="font-semibold text-foreground">{log.endpoint}</span>
+                      <Badge
+                        variant="outline"
+                        className={cn(log.status_code === 200 ? 'text-green-500 border-green-500/20' : 'text-red-500 border-red-500/20')}
+                      >
+                        {log.status_code}
+                      </Badge>
+                      <span className="text-muted-foreground text-[11px] font-sans">Model: <strong className="text-foreground font-mono">{modelName}</strong></span>
+                      {log.worker_id && <span className="text-muted-foreground text-[11px] font-sans">Worker: <strong className="text-foreground font-mono">{log.worker_id}</strong></span>}
+                    </div>
+                    <div className="flex items-center gap-2 text-muted-foreground text-[11px]">
                       <Clock className="w-3.5 h-3.5" />
                       <span>{new Date(log.timestamp).toLocaleTimeString()}</span>
+                      <ExternalLink className="w-3.5 h-3.5 ml-1 text-primary" />
                     </div>
-                    {expandedLogs[idx] ? <ChevronUp className="w-4 h-4 text-muted-foreground" /> : <ChevronDown className="w-4 h-4 text-muted-foreground" />}
                   </div>
-                </div>
 
-                {/* Token Count Stats */}
-                <div className="grid grid-cols-3 gap-2 bg-muted/40 p-2.5 rounded border border-border/40 text-center">
-                  <div>
-                    <span className="text-[10px] uppercase text-muted-foreground block font-sans">Prompt Tokens</span>
-                    <span className="font-bold text-sm text-foreground">{log.response.prompt_tokens}</span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] uppercase text-muted-foreground block font-sans">Completion Tokens</span>
-                    <span className="font-bold text-sm text-foreground">{log.response.completion_tokens}</span>
-                  </div>
-                  <div>
-                    <span className="text-[10px] uppercase text-muted-foreground block font-sans">Total Tokens</span>
-                    <span className="font-bold text-sm text-primary">{log.response.total_tokens}</span>
-                  </div>
-                </div>
-
-                {/* Expanded Details */}
-                {expandedLogs[idx] && (
-                  <div className="space-y-2 pt-2 border-t border-border/40 text-[11px]">
+                  {/* Token Count Stats */}
+                  <div className="grid grid-cols-3 gap-2 bg-muted/40 p-2 rounded border border-border/40 text-center">
                     <div>
-                      <span className="text-muted-foreground">Model: </span>
-                      <span className="text-foreground font-semibold">{log.request.model || 'N/A'}</span>
+                      <span className="text-[10px] uppercase text-muted-foreground block font-sans">Input (Prompt Tokens)</span>
+                      <span className="font-bold text-sm text-foreground">{promptTokens}</span>
                     </div>
-                    {log.response.finish_reason && (
-                      <div>
-                        <span className="text-muted-foreground">Finish Reason: </span>
-                        <span>{log.response.finish_reason}</span>
-                      </div>
-                    )}
-                    {log.request.messages && (
-                      <div className="space-y-1">
-                        <span className="text-muted-foreground block">Request Prompt / Messages:</span>
-                        <pre className="p-2 bg-background rounded border border-border/40 overflow-x-auto text-[11px] max-h-32">
-                          {JSON.stringify(log.request.messages, null, 2)}
-                        </pre>
-                      </div>
-                    )}
+                    <div>
+                      <span className="text-[10px] uppercase text-muted-foreground block font-sans">Output (Completion Tokens)</span>
+                      <span className="font-bold text-sm text-foreground">{completionTokens}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase text-muted-foreground block font-sans">Total Tokens</span>
+                      <span className="font-bold text-sm text-primary">{totalTokens}</span>
+                    </div>
                   </div>
-                )}
-              </div>
-            ))
+                </div>
+              );
+            })
           )}
         </CardContent>
       </Card>
+
+      {/* Log Details Modal Dialog */}
+      <Dialog open={!!selectedLog} onOpenChange={() => setSelectedLog(null)}>
+        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col font-mono">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base font-bold">
+              <Hash className="w-4 h-4 text-primary" />
+              Inference Request & Response Details
+            </DialogTitle>
+            <DialogDescription className="text-xs font-mono text-muted-foreground">
+              {selectedLog?.method} {selectedLog?.endpoint} &middot; Status {selectedLog?.status_code} &middot; {selectedLog?.timestamp ? new Date(selectedLog.timestamp).toLocaleString() : ''}
+            </DialogDescription>
+          </DialogHeader>
+
+          {selectedLog && (
+            <ScrollArea className="flex-1 pr-4 my-2 space-y-4 max-h-[65vh]">
+              {/* Token Summary */}
+              <div className="grid grid-cols-3 gap-3 bg-muted/40 p-3 rounded-md border border-border/60 text-center mb-4">
+                <div>
+                  <span className="text-[10px] uppercase text-muted-foreground block font-sans">Input Tokens</span>
+                  <span className="font-bold text-base text-foreground">
+                    {selectedLog.response?.usage?.prompt_tokens ?? selectedLog.response?.prompt_tokens ?? 0}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-muted-foreground block font-sans">Output Tokens</span>
+                  <span className="font-bold text-base text-foreground">
+                    {selectedLog.response?.usage?.completion_tokens ?? selectedLog.response?.completion_tokens ?? 0}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-muted-foreground block font-sans">Total Tokens</span>
+                  <span className="font-bold text-base text-primary">
+                    {selectedLog.response?.usage?.total_tokens ?? selectedLog.response?.total_tokens ?? 0}
+                  </span>
+                </div>
+              </div>
+
+              {/* Metadata */}
+              <div className="grid grid-cols-2 gap-2 text-xs mb-4 p-3 bg-card border border-border/60 rounded-md">
+                <div><span className="text-muted-foreground font-sans">Model:</span> {selectedLog.request?.model || 'N/A'}</div>
+                <div><span className="text-muted-foreground font-sans">Worker ID:</span> {selectedLog.worker_id || 'N/A'}</div>
+                <div><span className="text-muted-foreground font-sans">Method:</span> {selectedLog.method}</div>
+                <div><span className="text-muted-foreground font-sans">Endpoint:</span> {selectedLog.endpoint}</div>
+              </div>
+
+              {/* Full Request Body */}
+              <div className="space-y-1.5 mb-4">
+                <h4 className="text-xs font-semibold text-foreground uppercase font-sans">Request Body</h4>
+                <pre className="p-3 bg-muted/30 rounded-md border border-border/60 overflow-x-auto text-[11px] leading-relaxed text-foreground select-all">
+                  {JSON.stringify(selectedLog.request, null, 2)}
+                </pre>
+              </div>
+
+              {/* Full Response Body */}
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-semibold text-foreground uppercase font-sans">Response Body</h4>
+                <pre className="p-3 bg-muted/30 rounded-md border border-border/60 overflow-x-auto text-[11px] leading-relaxed text-foreground select-all">
+                  {JSON.stringify(selectedLog.response, null, 2)}
+                </pre>
+              </div>
+            </ScrollArea>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
