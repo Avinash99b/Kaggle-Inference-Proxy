@@ -440,36 +440,53 @@ def _constant_time_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def require_shared_secret(authorization: Optional[str] = Header(default=None)) -> None:
+def require_shared_secret(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> None:
     """
-    FastAPI dependency enforcing `Authorization: Bearer <orchestrator_api_shared_secret>`
-    on every /api/* endpoint. Raises 401 on any mismatch, missing header,
-    wrong scheme, or (defensively) if the orchestrator's own secret isn't
-    configured -- an unconfigured secret must never be treated as "auth
-    disabled".
+    FastAPI dependency enforcing shared secret authentication across /api/*
+    and /dashboard endpoints. Supports Bearer token, Basic Auth, '?secret=' query param,
+    and 'orch_secret' cookie.
     """
     configured_secret = orch.config.orchestrator_api_shared_secret if orch.config else ""
 
     if not configured_secret:
-        # Defense in depth: startup() already refuses to boot without a
-        # configured secret, but if this is ever reached anyway, fail
-        # closed rather than silently allowing every request through.
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
 
-    scheme, credentials = get_authorization_scheme_param(authorization or "")
-    if not authorization or scheme.lower() != "bearer" or not credentials:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or malformed Authorization header; expected 'Bearer <token>'.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    # 1. Check Authorization header (Bearer or Basic)
+    if authorization:
+        scheme, credentials = get_authorization_scheme_param(authorization)
+        if scheme.lower() == "bearer" and credentials:
+            if _constant_time_eq(credentials, configured_secret):
+                return
+        elif scheme.lower() == "basic" and credentials:
+            try:
+                decoded = base64.b64decode(credentials).decode("utf-8")
+                pass_part = decoded.split(":", 1)[-1] if ":" in decoded else decoded
+                if _constant_time_eq(pass_part, configured_secret):
+                    return
+            except Exception:
+                pass
 
-    if not _constant_time_eq(credentials, configured_secret):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    # 2. Check query parameter '?secret=' or '?token='
+    query_secret = request.query_params.get("secret") or request.query_params.get("token")
+    if query_secret and _constant_time_eq(query_secret, configured_secret):
+        return
+
+    # 3. Check cookie 'orch_secret' or 'proxy_secret'
+    cookie_secret = request.cookies.get("orch_secret") or request.cookies.get("proxy_secret")
+    if cookie_secret:
+        import urllib.parse
+        unquoted = urllib.parse.unquote(cookie_secret)
+        if _constant_time_eq(unquoted, configured_secret):
+            return
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing or invalid authentication credentials.",
+        headers={"WWW-Authenticate": "Bearer, Basic"},
+    )
 
 
 def _websocket_secret_is_valid(websocket: WebSocket) -> bool:
