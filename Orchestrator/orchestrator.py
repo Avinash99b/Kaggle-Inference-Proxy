@@ -228,6 +228,8 @@ QUOTA_REDIS_KEY_PREFIX = f"kaggle-quota-{REDIS_KEY_SUFFIX}"
 # letting stale keys accumulate forever; quotas refresh weekly on Kaggle.
 SESSION_REDIS_TTL_SECONDS = 7 * 24 * 3600
 QUOTA_REDIS_TTL_SECONDS = 7 * 24 * 3600
+DEPLOYMENT_REDIS_TTL_SECONDS = 7 * 24 * 3600
+DEPLOYMENT_REDIS_KEY_PREFIX = f"orchestrator-deployment-{REDIS_KEY_SUFFIX}"
 
 # Kaggle homepage used purely as an "are we actually logged in" probe
 # after loading a storage_state into a fresh browser context, and to
@@ -628,6 +630,45 @@ class RedisStore:
 
     def delete_quota(self, account_id: str) -> bool:
         return self.delete(self.quota_key(account_id))
+
+    # -- deployments ----------------------------------------------------------
+
+    @staticmethod
+    def deployment_key(deployment_id: str) -> str:
+        return f"{DEPLOYMENT_REDIS_KEY_PREFIX}:{deployment_id}"
+
+    def save_deployment(self, deployment_id: str, deployment: dict) -> bool:
+        return self.set_json(self.deployment_key(deployment_id), deployment, ttl=DEPLOYMENT_REDIS_TTL_SECONDS)
+
+    def load_deployment(self, deployment_id: str) -> Optional[dict]:
+        return self.get_json(self.deployment_key(deployment_id))
+
+    def delete_deployment(self, deployment_id: str) -> bool:
+        return self.delete(self.deployment_key(deployment_id))
+
+    def load_all_deployments(self) -> Dict[str, dict]:
+        """Load all deployments from Redis by scanning the prefix."""
+        if self._client is None:
+            return {}
+        try:
+            prefix = f"{DEPLOYMENT_REDIS_KEY_PREFIX}:*"
+            keys = self._client.keys(prefix)
+            if not keys:
+                return {}
+            deployments = {}
+            for key in keys:
+                raw = self._client.get(key)
+                if raw:
+                    try:
+                        dep_data = json.loads(raw)
+                        dep_id = dep_data.get("deployment_id") or key.split(":")[-1]
+                        deployments[dep_id] = dep_data
+                    except Exception:
+                        pass
+            return deployments
+        except Exception as e:
+            logger.warning(f"RedisStore: load_all_deployments failed: {e}")
+            return {}
 
     def close(self) -> None:
         if self._client is not None:
@@ -2362,6 +2403,13 @@ class Orchestrator:
                 "scheduled_auto_kill_time": self.scheduled_auto_kill_time,
             }
         )
+        # Also persist deployments to Redis if available
+        if self.sessions.redis and self.sessions.redis.available:
+            for dep_id, deployment in self.deployments.items():
+                try:
+                    self.sessions.redis.save_deployment(dep_id, asdict(deployment))
+                except Exception as e:
+                    logger.warning(f"Failed to save deployment {dep_id} to Redis: {e}")
 
     async def startup(self):
         """Initialize orchestrator on startup."""
@@ -2502,22 +2550,37 @@ class Orchestrator:
 
             self._load_quotas_from_redis()
 
-            logger.info("Refreshing quotas (using freshly logged-in / stored Playwright sessions)...")
-            await self.refresh_quotas()
+            # LAZY STARTUP: Load deployments from Redis first, then start background
+            # tasks to lazily reconcile against live Kaggle state. This allows the
+            # server to start quickly without waiting for slow Kaggle API calls.
+            if self.sessions.redis and self.sessions.redis.available:
+                redis_deployments = self.sessions.redis.load_all_deployments()
+                if redis_deployments:
+                    for dep_id, dep_data in redis_deployments.items():
+                        try:
+                            # Normalize notebook_status if needed
+                            if "notebook_status" in dep_data:
+                                dep_data["notebook_status"] = _normalize_status(dep_data["notebook_status"])
+                            deployment = DeploymentState(**dep_data)
+                            self.deployments[dep_id] = deployment
+                            # Also link to account
+                            acc_id = deployment.account_id
+                            if acc_id in self.accounts:
+                                self.accounts[acc_id].deployment = deployment
+                        except Exception as e:
+                            logger.warning(f"Failed to load deployment {dep_id} from Redis: {e}")
+                    logger.info(f"Loaded {len(self.deployments)} deployment(s) from Redis.")
 
-            logger.info("Reconciling deployments against live Kaggle state...")
-            await self.discover_existing_deployments()
-
-            self.state.save(self.accounts, self.deployments)
-
-            logger.info("Starting background tasks...")
+            logger.info("Starting background tasks (lazy quota refresh & deployment reconciliation)...")
             task1 = asyncio.create_task(self.quota_refresh_loop())
             task2 = asyncio.create_task(self.deployment_status_loop())
             task3 = asyncio.create_task(self.deployment_reconcile_loop())
+            # Start lazy quota refresh in background (non-blocking)
+            asyncio.create_task(self._lazy_refresh_quotas())
             self.background_tasks = [task1, task2, task3]
 
-            logger.info(f"Orchestrator started: {len(self.accounts)} accounts, "
-                       f"{len(self.deployments)} deployments")
+            logger.info(f"Orchestrator started (lazy): {len(self.accounts)} accounts, "
+                       f"{len(self.deployments)} deployments loaded from Redis")
 
         except Exception as e:
             logger.error(f"Startup failed: {e}")
@@ -2969,6 +3032,17 @@ class Orchestrator:
 
         if self.accounts:
             await asyncio.gather(*[_refresh_single(acc) for acc in self.accounts.values()])
+
+    async def _lazy_refresh_quotas(self):
+        """Background task: refresh quotas lazily after startup without blocking server start."""
+        try:
+            # Small delay to let server fully start
+            await asyncio.sleep(5)
+            logger.info("Starting lazy quota refresh...")
+            await self.refresh_quotas()
+            self.state.save(self.accounts, self.deployments)
+        except Exception as e:
+            logger.error(f"Lazy quota refresh error: {e}")
 
     async def quota_refresh_loop(self):
         """Background task: refresh quotas periodically."""
@@ -3841,6 +3915,108 @@ async def health():
         "deployments_idle": deployments_idle,
         "total_deployments": len(orch.deployments),
         "sessions_expired": sessions_expired,
+    }
+
+
+###############################################################################
+# Basic Auth for Dashboard & Context Change Endpoints
+###############################################################################
+
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi import Depends, Request
+
+security = HTTPBasic()
+
+def verify_basic_auth(credentials: HTTPBasicCredentials = Depends(security)):
+    """Verify Basic Auth using orchestrator_api_shared_secret as password.
+    Username can be anything (e.g., 'admin'), but password must match the shared secret.
+    """
+    configured_secret = orch.config.orchestrator_api_shared_secret if orch.config else ""
+    if not configured_secret:
+        raise HTTPException(status_code=401, detail="Auth not configured")
+    if not _constant_time_eq(credentials.password, configured_secret):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return credentials.username
+
+
+###############################################################################
+# Dashboard Endpoint (Basic Auth) - Returns JSON status
+###############################################################################
+
+@app.get("/dashboard", dependencies=[Depends(verify_basic_auth)])
+async def dashboard_json():
+    """Dashboard endpoint with Basic Auth - returns deployment status JSON."""
+    # Return comprehensive status for dashboard
+    accounts_data = []
+    for a in orch.accounts.values():
+        accounts_data.append({
+            "account_id": a.account_id,
+            "username": a.username,
+            "kaggle_username": a.kaggle_username,
+            "has_api_token": bool(a.kaggle_api_token),
+            "gpu_quota_total_seconds": a.gpu_quota_total_seconds,
+            "gpu_quota_used_seconds": a.gpu_quota_used_seconds,
+            "gpu_quota_remaining_seconds": a.gpu_quota_remaining_seconds,
+            "gpu_quota_refresh_time": a.gpu_quota_refresh_time,
+            "last_quota_update": a.last_quota_update,
+            "has_deployment": a.deployment is not None,
+            "deployment_id": a.deployment.deployment_id if a.deployment else None,
+            "session_status": a.session_status,
+            "session_last_verified": a.session_last_verified,
+            "session_next_reauth_after": a.session_next_reauth_after,
+            "session_last_auth_failure": a.session_last_auth_failure,
+        })
+
+    deployments_data = []
+    for d in orch.deployments.values():
+        deployments_data.append({
+            "deployment_id": d.deployment_id,
+            "account_id": d.account_id,
+            "model_name": d.model_name,
+            "model_repo": d.model_repo,
+            "model_file": d.model_file,
+            "notebook_id": d.notebook_id,
+            "notebook_url": d.notebook_url,
+            "notebook_status": d.notebook_status,
+            "worker_id": d.worker_id,
+            "created_at": d.created_at,
+            "started_at": d.started_at,
+            "last_status_check": d.last_status_check,
+            "error_message": d.error_message,
+            "quota_reserved_seconds": d.quota_reserved_seconds,
+            "kill_locked": d.kill_locked,
+            "config": d.config,
+        })
+
+    return {
+        "accounts": accounts_data,
+        "deployments": deployments_data,
+        "summary": {
+            "total_accounts": len(orch.accounts),
+            "total_deployments": len(orch.deployments),
+            "running_deployments": sum(1 for d in orch.deployments.values() if d.notebook_status == "running"),
+            "idle_deployments": sum(1 for d in orch.deployments.values() if d.notebook_status == "idle"),
+            "sessions_expired": sum(1 for a in orch.accounts.values() if a.session_status == "SESSION_EXPIRED"),
+        }
+    }
+
+
+###############################################################################
+# Proxy Request Logs Endpoint (Basic Auth)
+###############################################################################
+
+@app.get("/api/proxy-logs", dependencies=[Depends(verify_basic_auth)])
+async def get_proxy_logs():
+    """Get proxy request logs - last 3 requests with token counts."""
+    # This would need to fetch from the proxy server
+    # For now, return placeholder - will need inter-service communication
+    return {
+        "logs": [],
+        "message": "Proxy logs not yet implemented - requires inter-service communication"
     }
 
 

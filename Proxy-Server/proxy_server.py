@@ -114,6 +114,7 @@ import logging
 import os
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -260,6 +261,88 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("proxy_server_multi")
+
+# --------------------------------------------------------------------------- #
+# Request/Response Logging (last 3 requests with token counts)
+# --------------------------------------------------------------------------- #
+
+# Global store for last 3 request/response logs
+PROXY_REQUEST_LOGS: deque = deque(maxlen=3)
+
+def log_proxy_request(endpoint: str, method: str, request_body: dict, response_body: dict, status_code: int, worker_id: Optional[str] = None):
+    """Log request/response with token counts to the global deque."""
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+
+    if response_body and isinstance(response_body, dict):
+        usage = response_body.get("usage", {})
+        if isinstance(usage, dict):
+            prompt_tokens = usage.get("prompt_tokens", 0) or 0
+            completion_tokens = usage.get("completion_tokens", 0) or 0
+            total_tokens = usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
+
+    log_entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "endpoint": endpoint,
+        "method": method,
+        "worker_id": worker_id,
+        "status_code": status_code,
+        "request": {
+            "model": request_body.get("model") if isinstance(request_body, dict) else None,
+            "messages": request_body.get("messages") if isinstance(request_body, dict) else None,
+            "max_tokens": request_body.get("max_tokens") if isinstance(request_body, dict) else None,
+            "stream": request_body.get("stream") if isinstance(request_body, dict) else None,
+        },
+        "response": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "finish_reason": response_body.get("choices", [{}])[0].get("finish_reason") if isinstance(response_body, dict) and response_body.get("choices") else None,
+        }
+    }
+    PROXY_REQUEST_LOGS.append(log_entry)
+    logger.info(f"Request logged: {method} {endpoint} | Tokens: {prompt_tokens}+{completion_tokens}={total_tokens} | Worker: {worker_id}")
+
+
+def get_proxy_logs() -> List[dict]:
+    """Get the last 3 request/response logs (newest first)."""
+    return list(reversed(PROXY_REQUEST_LOGS))
+
+
+# --------------------------------------------------------------------------- #
+# Bearer Token Auth (like orchestrator) - uses worker_shared_secret
+# --------------------------------------------------------------------------- #
+
+from fastapi.security.utils import get_authorization_scheme_param
+from starlette import status
+
+def require_proxy_shared_secret(authorization: Optional[str] = Header(default=None)) -> None:
+    """
+    FastAPI dependency enforcing `Authorization: Bearer <worker_shared_secret>`
+    on dashboard and admin endpoints. Raises 401 on any mismatch, missing header,
+    wrong scheme, or if the secret isn't configured.
+    """
+    configured_secret = CONFIG.get("worker_shared_secret", "")
+
+    if not configured_secret:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    scheme, credentials = get_authorization_scheme_param(authorization or "")
+    if not authorization or scheme.lower() != "bearer" or not credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or malformed Authorization header; expected 'Bearer <token>'.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if not _constant_time_eq(credentials, configured_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
 
 # --------------------------------------------------------------------------- #
 # Auth helpers
@@ -1807,12 +1890,14 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         **extract_tool_call_fields(body),
     }
     job, result = await run_job_and_wait(worker, "chat", payload, request)
+    response_data = format_chat_completion(job.id, model, result)
+    log_proxy_request("/v1/chat/completions", "POST", body, response_data, 200, worker.worker_id if worker else None)
     if stream:
         return StreamingResponse(
             fake_sse_stream(lambda: to_stream_chat_chunk(job.id, model, result)),
             media_type="text/event-stream",
         )
-    return JSONResponse(format_chat_completion(job.id, model, result))
+    return JSONResponse(response_data)
 
 
 @app.post("/v1/completions")
@@ -1845,12 +1930,14 @@ async def completions(request: Request, authorization: Optional[str] = Header(No
         "params": normalize_generation_params(body),
     }
     job, result = await run_job_and_wait(worker, "completions", payload, request)
+    response_data = format_text_completion(job.id, model, result)
+    log_proxy_request("/v1/completions", "POST", body, response_data, 200, worker.worker_id if worker else None)
     if stream:
         return StreamingResponse(
             fake_sse_stream(lambda: to_stream_text_chunk(job.id, model, result)),
             media_type="text/event-stream",
         )
-    return JSONResponse(format_text_completion(job.id, model, result))
+    return JSONResponse(response_data)
 
 
 @app.post("/v1/embeddings")
@@ -1892,7 +1979,9 @@ async def embeddings(request: Request, authorization: Optional[str] = Header(Non
         "dimensions": body.get("dimensions"),
     }
     job, result = await run_job_and_wait(worker, "embeddings", payload, request)
-    return JSONResponse(format_embeddings_response(model, result))
+    response_data = format_embeddings_response(model, result)
+    log_proxy_request("/v1/embeddings", "POST", body, response_data, 200, worker.worker_id if worker else None)
+    return JSONResponse(response_data)
 
 
 @app.get("/v1/models")
@@ -1948,7 +2037,7 @@ async def health():
     }
 
 
-@app.get("/kill-all")
+@app.get("/kill-all", dependencies=[Depends(require_proxy_shared_secret)])
 async def kill_all():
     """Emergency stop button: empties every worker's queue, fails every
     in-flight job across the whole fleet, and tells every worker
@@ -1961,14 +2050,7 @@ async def kill_all():
     whatever the worker thinks is "current") and the worker just sits
     reporting busy forever.
 
-    Deliberately unauthenticated (no client API key, no worker HMAC
-    signature) -- it's an operator-only reset switch on the same trust
-    boundary as the machine hosting this proxy, not a client-facing API
-    surface, and requiring auth here would defeat the point of a
-    break-glass endpoint if that auth is ever what's stuck/misconfigured.
-    If this proxy is ever exposed somewhere untrusted, consider putting
-    it behind a network-level restriction (e.g. firewall/reverse-proxy
-    rule) rather than relying on this route to check credentials."""
+    Bearer token auth required: Authorization: Bearer <worker_shared_secret>."""
     result = await REGISTRY.kill_all()
     logger.warning("kill-all invoked: %s", result)
     return result
@@ -1998,7 +2080,7 @@ async def worker_detail(worker_id: str):
     }
 
 
-@app.post("/worker/{worker_id}/kill")
+@app.post("/worker/{worker_id}/kill", dependencies=[Depends(require_proxy_shared_secret)])
 async def kill_worker(worker_id: str):
     """Per-worker emergency stop: empties THIS worker's queue, fails every
     job it currently owns (queued or in-flight), and tells it to
@@ -2008,10 +2090,7 @@ async def kill_worker(worker_id: str):
     and the rest should keep serving traffic undisturbed. This is what the
     dashboard's per-worker "Kill" button calls.
 
-    Same trust boundary as /kill-all: deliberately unauthenticated
-    (operator-only reset switch on the machine hosting this proxy, not a
-    client-facing API surface). Put it behind a network-level restriction
-    if this proxy is ever exposed somewhere untrusted."""
+    Bearer token auth required: Authorization: Bearer <worker_shared_secret>."""
     worker = REGISTRY.get(worker_id)
     if worker is None:
         raise HTTPException(status_code=404, detail=f"unknown worker_id '{worker_id}'")
@@ -2020,7 +2099,7 @@ async def kill_worker(worker_id: str):
     return result
 
 
-@app.post("/worker/{worker_id}/set-context")
+@app.post("/worker/{worker_id}/set-context", dependencies=[Depends(require_proxy_shared_secret)])
 async def set_worker_context(worker_id: str, request: Request):
     """Change the context size (n_ctx) a worker's model is loaded with.
     There's no way to resize a live llama_context in place, so this tells
@@ -2031,11 +2110,7 @@ async def set_worker_context(worker_id: str, request: Request):
 
     Body: {"n_ctx": <int>}
 
-    Same trust boundary as /kill-all and /worker/{id}/kill: deliberately
-    unauthenticated (operator-only control on the machine hosting this
-    proxy, not a client-facing API surface). Put it behind a
-    network-level restriction if this proxy is ever exposed somewhere
-    untrusted."""
+    Bearer token auth required: Authorization: Bearer <worker_shared_secret>."""
     worker = REGISTRY.get(worker_id)
     if worker is None:
         raise HTTPException(status_code=404, detail=f"unknown worker_id '{worker_id}'")
@@ -2388,6 +2463,362 @@ async def dashboard():
                     document.getElementById('detail-body').textContent = 'Worker no longer found.';
                     return;
                 }}
+                const data = await resp.json();
+                const body = document.getElementById('detail-body');
+                if (!data.jobs.length) {{
+                    body.innerHTML = '<p>No jobs (queued or in-flight) currently tracked for this worker.</p>';
+                    return;
+                }}
+                body.innerHTML = data.jobs.map(renderJob).join('');
+            }} catch (e) {{
+                document.getElementById('detail-body').textContent = 'Fetch failed: ' + e;
+            }}
+        }}
+
+        function showDetail(workerId) {{
+            detailOpen = true;
+            detailWorkerId = workerId;
+            document.getElementById('detail-title').textContent = 'Worker: ' + workerId;
+            document.getElementById('detail-overlay').style.display = 'block';
+            document.getElementById('detail-dialog').style.display = 'block';
+            refreshDetail();
+            detailPollTimer = setInterval(refreshDetail, 1000);
+        }}
+
+        function closeDetail() {{
+            detailOpen = false;
+            detailWorkerId = null;
+            document.getElementById('detail-overlay').style.display = 'none';
+            document.getElementById('detail-dialog').style.display = 'none';
+            if (detailPollTimer) {{
+                clearInterval(detailPollTimer);
+                detailPollTimer = null;
+            }}
+        }}
+
+        // Poll for updates without reloading the page so user input isn't lost
+        setInterval(() => {{
+            if (!detailOpen) {{
+                updateDashboard();
+            }}
+        }}, refreshSeconds * 1000);
+    </script>
+    </body></html>
+    """
+    return HTMLResponse(html)
+
+
+###############################################################################
+# Proxy Request Logs Endpoint (Bearer Token Auth)
+###############################################################################
+
+@app.get("/api/proxy-logs", dependencies=[Depends(require_proxy_shared_secret)])
+async def get_proxy_logs():
+    """Get the last 3 request/response logs with token counts."""
+    return {"logs": get_proxy_logs()}
+
+
+###############################################################################
+# Dashboard Endpoint with Bearer Token Auth (HTML)
+###############################################################################
+
+@app.get("/dashboard", response_class=HTMLResponse, dependencies=[Depends(require_proxy_shared_secret)])
+async def dashboard_with_auth():
+    if not CONFIG["dashboard"].get("enabled", True):
+        raise HTTPException(status_code=404)
+    refresh = CONFIG["dashboard"].get("refresh_seconds", 5)
+    workers = REGISTRY.all_workers()
+    workers_sorted = sorted(workers, key=lambda w: w.worker_id)
+    total_queue = REGISTRY.total_queue_depth()
+    total_in_flight = REGISTRY.total_in_flight()
+    online_count = sum(1 for w in workers if w.is_online())
+
+    html = f"""
+    <html><head>
+    <title>Multi-Worker Proxy Dashboard</title>
+    <style>
+        body {{ font-family: monospace; background:#0d1117; color:#c9d1d9; padding:2rem; }}
+        .ok {{ color:#3fb950; }} .bad {{ color:#f85149; }}
+        table {{ border-collapse: collapse; width: 100%; }}
+        td, th {{ padding: 6px 12px; text-align:left; border-bottom: 1px solid #21262d; }}
+        th {{ color: #8b949e; text-transform: uppercase; font-size: 0.8em; }}
+        .summary td {{ padding: 4px 12px; }}
+        h2 {{ margin-bottom: 0.2em; }}
+        .sub {{ color: #8b949e; margin-top:0; }}
+        .kill-btn {{
+            background:#f85149; color:#fff; border:none; border-radius:4px;
+            padding:4px 10px; cursor:pointer; font-family: monospace; font-size:0.85em;
+        }}
+        .kill-btn:hover {{ background:#da3633; }}
+        .kill-btn:disabled {{ background:#6e2c2a; cursor:default; }}
+        .ctx-input {{
+            width: 90px; background:#0d1117; color:#c9d1d9; border:1px solid #30363d;
+            border-radius:4px; padding:3px 6px; font-family: monospace; font-size:0.85em;
+        }}
+        .ctx-btn {{
+            background:#238636; color:#fff; border:none; border-radius:4px;
+            padding:4px 10px; cursor:pointer; font-family: monospace; font-size:0.85em;
+            margin-left: 4px;
+        }}
+        .ctx-btn:hover {{ background:#2ea043; }}
+        .kill-all-btn {{
+            background:#f85149; color:#fff; border:none; border-radius:4px;
+            padding:8px 16px; cursor:pointer; font-family: monospace; font-size:0.95em;
+            margin-top: 0.5em;
+        }}
+        .kill-all-btn:hover {{ background:#da3633; }}
+        #status-msg {{ color:#8b949e; margin-left: 1em; }}
+        .worker-row {{ cursor: pointer; }}
+        .worker-row:hover {{ background: #161b22; }}
+        #detail-overlay {{
+            display:none; position:fixed; inset:0; background:rgba(0,0,0,0.6);
+            z-index: 10;
+        }}
+        #detail-dialog {{
+            display:none; position:fixed; top:8%; left:50%; transform:translateX(-50%);
+            width:min(760px, 90vw); max-height:80vh; overflow-y:auto;
+            background:#0d1117; border:1px solid #30363d; border-radius:8px;
+            padding:1.5rem; z-index:11;
+        }}
+        #detail-dialog h3 {{ margin-top:0; }}
+        #detail-dialog .close-btn {{
+            float:right; background:none; border:none; color:#8b949e;
+            font-size:1.2em; cursor:pointer;
+        }}
+        #detail-dialog table {{ margin-top: 0.5em; }}
+        #detail-dialog td:first-child {{ color:#8b949e; white-space:nowrap; }}
+        .sig-ok {{ color:#3fb950; }} .sig-bad {{ color:#f85149; }} .sig-warn {{ color:#d29922; }}
+        .job-block {{ border-top: 1px solid #21262d; margin-top: 1em; padding-top: 0.8em; }}
+    </style></head><body>
+    <h2>GGUF Kaggle Multi-Worker Proxy Dashboard</h2>
+    <p class="sub">{online_count}/{len(workers)} workers online &middot;
+       total queue depth {total_queue} &middot; total in-flight {total_in_flight}</p>
+    <table>
+      <tr>
+        <th>Worker ID</th><th>Online</th><th>Transport</th><th>Status</th>
+        <th>Current Model</th><th>Context Size (n_ctx)</th><th>Known Models</th><th>In-Flight</th>
+        <th>Queue</th><th>GPU</th><th>Last HB (s)</th><th>Action</th>
+      </tr>
+      <tr><td colspan="12">Loading...</td></tr>
+    </table>
+    <button class="kill-all-btn" onclick="killAll()">Kill ALL Workers</button>
+    <span id="status-msg"></span>
+
+    <div id="detail-overlay" onclick="closeDetail()"></div>
+    <div id="detail-dialog">
+        <button class="close-btn" onclick="closeDetail()">&times;</button>
+        <h3 id="detail-title">Worker detail</h3>
+        <div id="detail-body">Loading…</div>
+    </div>
+
+    <script>
+        const refreshSeconds = {refresh};
+
+        document.addEventListener("DOMContentLoaded", () => {{
+            updateDashboard();
+        }});
+
+        async function updateDashboard() {{
+            try {{
+                const resp = await fetch('/health');
+                if (!resp.ok) return;
+                const data = await resp.json();
+
+                const tbody = document.querySelector('table tbody') || document.querySelector('table');
+                let headerHtml = '';
+                let rowsHtml = '';
+
+                if (data.workers) {{
+                    data.workers.forEach(snap => {{
+                        const statusClass = snap.online ? 'ok' : 'bad';
+                        const gpuStr = snap.gpu_name ? `${{snap.gpu_name}} (${{snap.gpu_util}}%, ${{snap.gpu_mem_used}}MB/${{snap.gpu_mem_total}}MB)` : '—';
+                        const nCtxStr = snap.n_ctx ? snap.n_ctx.toLocaleString() : '—';
+                        const wid = snap.worker_id;
+                        const knownModels = snap.known_models.join(', ') || '(none reported yet)';
+
+                        let currentInputValue = '';
+                        const existingInput = document.getElementById(`ctx-input-${{wid}}`);
+                        if (existingInput) {{
+                            currentInputValue = existingInput.value;
+                        }}
+
+                        rowsHtml += `
+                          <tr class="worker-row" onclick="showDetail('${{wid}}')">
+                            <td>${{wid}}</td>
+                            <td class="${{statusClass}}">${{snap.online}}</td>
+                            <td>${{snap.transport}}</td>
+                            <td>${{snap.status}}</td>
+                            <td>${{snap.current_model || '—'}}</td>
+                            <td onclick="event.stopPropagation()">
+                              <input type="number" class="ctx-input" id="ctx-input-${{wid}}"
+                                     placeholder="${{nCtxStr}}" min="1" step="1" value="${{currentInputValue}}" />
+                              <button class="ctx-btn" onclick="setContext('${{wid}}')">Set</button>
+                            </td>
+                            <td>${{knownModels}}</td>
+                            <td>${{snap.in_flight_jobs}}</td>
+                            <td>${{snap.queue_depth}}</td>
+                            <td>${{gpuStr}}</td>
+                            <td>${{snap.last_heartbeat_age_seconds !== null ? snap.last_heartbeat_age_seconds : 'null'}}</td>
+                            <td><button class="kill-btn" onclick="event.stopPropagation(); killWorker('${{wid}}')">Kill</button></td>
+                          </tr>
+                        `;
+                    }});
+                }}
+
+                const activeElement = document.activeElement;
+                let activeId = null;
+                let selectionStart = null;
+                let selectionEnd = null;
+                if (activeElement && activeElement.tagName === 'INPUT') {{
+                    activeId = activeElement.id;
+                    try {{
+                        selectionStart = activeElement.selectionStart;
+                        selectionEnd = activeElement.selectionEnd;
+                    }} catch (e) {{}}
+                }}
+
+                tbody.innerHTML = headerHtml + rowsHtml;
+
+                if (activeId) {{
+                    const restoredInput = document.getElementById(activeId);
+                    if (restoredInput) {{
+                        restoredInput.focus();
+                        try {{
+                            if (selectionStart !== null && selectionEnd !== null) {{
+                                restoredInput.setSelectionRange(selectionStart, selectionEnd);
+                            }}
+                        }} catch (e) {{}}
+                    }}
+                }}
+            }} catch (e) {{
+                console.error("Dashboard update failed:", e);
+            }}
+        }}
+
+        async function killWorker(workerId) {{
+            if (!confirm('Kill worker "' + workerId + '"? This empties its entire ' +
+                         'queue, fails every job it currently owns, and hard-resets ' +
+                         'its runner subprocess. This cannot be undone.')) {{
+                return;
+            }}
+            const msg = document.getElementById('status-msg');
+            msg.textContent = 'Killing ' + workerId + '...';
+            try {{
+                const resp = await fetch('/worker/' + encodeURIComponent(workerId) + '/kill', {{
+                    method: 'POST',
+                    headers: {{ 'Authorization': 'Bearer ' + getSecret() }}
+                }});
+                const data = await resp.json();
+                if (!resp.ok) {{
+                    msg.textContent = 'Error: ' + (data.detail || resp.statusText);
+                    return;
+                }}
+                msg.textContent = 'Killed ' + workerId + ' (' + data.jobs_cancelled + ' jobs cancelled).';
+                await updateDashboard();
+            }} catch (e) {{
+                msg.textContent = 'Request failed: ' + e;
+            }}
+        }}
+
+        async function setContext(workerId) {{
+            const input = document.getElementById('ctx-input-' + workerId);
+            const nCtx = parseInt(input.value, 10);
+            if (!nCtx || nCtx <= 0) {{
+                alert('Enter a positive context size (number of tokens) first.');
+                return;
+            }}
+            if (!confirm('Reload worker "' + workerId + '" with n_ctx=' + nCtx + '? ' +
+                         'This will safely finish any job it is currently running, ' +
+                         'then reload the model with the new context size.')) {{
+                return;
+            }}
+            const msg = document.getElementById('status-msg');
+            msg.textContent = 'Setting context size for ' + workerId + '...';
+            try {{
+                const resp = await fetch('/worker/' + encodeURIComponent(workerId) + '/set-context', {{
+                    method: 'POST',
+                    headers: {{
+                        'Content-Type': 'application/json',
+                        'Authorization': 'Bearer ' + getSecret()
+                    }},
+                    body: JSON.stringify({{ n_ctx: nCtx }})
+                }});
+                const data = await resp.json();
+                if (!resp.ok) {{
+                    msg.textContent = 'Error: ' + (data.detail || resp.statusText);
+                    return;
+                }}
+                msg.textContent = 'Context size for ' + workerId + ' set to ' + nCtx + '.';
+                input.value = ''; // clear input on success
+                await updateDashboard();
+            }} catch (e) {{
+                msg.textContent = 'Request failed: ' + e;
+            }}
+        }}
+
+        async function killAll() {{
+            if (!confirm('Kill ALL workers? This empties every queue, fails every ' +
+                         'in-flight job across the whole fleet, and hard-resets every ' +
+                         'runner subprocess. This cannot be undone.')) {{
+                return;
+            }}
+            const msg = document.getElementById('status-msg');
+            msg.textContent = 'Killing all workers...';
+            try {{
+                const resp = await fetch('/kill-all', {{
+                    headers: {{ 'Authorization': 'Bearer ' + getSecret() }}
+                }});
+                const data = await resp.json();
+                msg.textContent = 'Killed all workers (' + data.jobs_cancelled + ' jobs cancelled).';
+                await updateDashboard();
+            }} catch (e) {{
+                msg.textContent = 'Request failed: ' + e;
+            }}
+        }}
+
+        function getSecret() {{
+            // Try to get from localStorage, or prompt
+            let secret = localStorage.getItem('proxy_secret');
+            if (!secret) {{
+                secret = prompt('Enter proxy shared secret (worker_shared_secret):');
+                if (secret) localStorage.setItem('proxy_secret', secret);
+            }}
+            return secret;
+        }}
+
+        let detailOpen = false;
+        let detailWorkerId = null;
+        let detailPollTimer = null;
+
+        function fmtAge(seconds) {{
+            if (seconds === null || seconds === undefined) return 'never';
+            return seconds.toFixed(1) + 's ago';
+        }}
+
+        function renderJob(job) {{
+            let statusClass = 'ok';
+            if (job.status === 'failed') statusClass = 'bad';
+            else if (job.status === 'queued' || job.status === 'running') statusClass = 'sig-warn';
+
+            return `
+              <div class="job-block">
+                <strong>Job ID:</strong> ${{job.id}}<br/>
+                <strong>Type:</strong> ${{job.kind}}<br/>
+                <strong>Status:</strong> <span class="${{statusClass}}">${{job.status}}</span><br/>
+                <strong>Created:</strong> ${{new Date(job.created_at * 1000).toLocaleTimeString()}}<br/>
+                <strong>Started:</strong> ${{job.started_at ? new Date(job.started_at * 1000).toLocaleTimeString() : '—'}}<br/>
+                <strong>Finished:</strong> ${{job.finished_at ? new Date(job.finished_at * 1000).toLocaleTimeString() : '—'}}<br/>
+                <strong>Model:</strong> ${{job.model}}<br/>
+                <strong>Error:</strong> ${{job.error || '—'}}<br/>
+                <strong>Usage:</strong> ${{job.usage ? JSON.stringify(job.usage) : '—'}}
+              </div>
+            `;
+        }}
+
+        async function refreshDetail() {{
+            if (!detailWorkerId) return;
+            try {{
+                const resp = await fetch('/worker/' + encodeURIComponent(detailWorkerId) + '/detail');
                 const data = await resp.json();
                 const body = document.getElementById('detail-body');
                 if (!data.jobs.length) {{
