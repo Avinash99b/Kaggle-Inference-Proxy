@@ -4003,13 +4003,36 @@ async def dashboard_json():
 
 @app.get("/api/proxy-logs", dependencies=[Depends(require_shared_secret)])
 async def get_proxy_logs():
-    """Get proxy request logs - last 3 requests with token counts."""
-    # This would need to fetch from the proxy server
-    # For now, return placeholder - will need inter-service communication
-    return {
-        "logs": [],
-        "message": "Proxy logs not yet implemented - requires inter-service communication"
-    }
+    """Get proxy request logs (last 3 per model) from the shared proxy log file or proxy server."""
+    log_file = os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json")
+    if not os.path.exists(log_file) and os.path.exists("proxy_request_logs.json"):
+        log_file = "proxy_request_logs.json"
+
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    all_entries = []
+                    for model_entries in data.values():
+                        if isinstance(model_entries, list):
+                            all_entries.extend(model_entries)
+                    all_entries.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+                    return {"logs": all_entries[:30]}
+        except Exception as e:
+            logger.warning(f"Failed to read proxy log file '{log_file}': {e}")
+
+    try:
+        secret = orch.config.proxy_shared_secret if orch.config else ""
+        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            res = await client.get("http://127.0.0.1:8000/api/proxy-logs", headers=headers)
+            if res.status_code == 200:
+                return res.json()
+    except Exception as e:
+        logger.warning(f"Failed to fetch logs from proxy server: {e}")
+
+    return {"logs": []}
 
 
 ###############################################################################
