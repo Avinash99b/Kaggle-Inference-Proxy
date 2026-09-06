@@ -1621,6 +1621,8 @@ class NotebookGenerator:
                 "cannot generate a notebook without it."
             )
 
+        enable_emb = "1" if (deployment.config and deployment.config.get("enable_embeddings")) else "0"
+
         config_cell_text = (
             "import os\n"
             f"TARGET_MODEL_REPO = \"{deployment.model_repo}\"\n"
@@ -1629,6 +1631,7 @@ class NotebookGenerator:
             f"WORKER_ID = \"{deployment.worker_id}\"\n"
             f"WORKER_SECRET = \"{config.proxy_shared_secret}\"\n"
             f"HF_TOKEN = \"{config.hf_token or ''}\"\n"
+            f"ENABLE_EMBEDDINGS = \"{enable_emb}\"\n"
             "os.environ.update({\n"
             "    \"TARGET_MODEL_REPO\": TARGET_MODEL_REPO,\n"
             "    \"PROXY_URL\": PROXY_URL,\n"
@@ -1636,6 +1639,7 @@ class NotebookGenerator:
             "    \"WORKER_ID\": WORKER_ID,\n"
             "    \"WORKER_SECRET\": WORKER_SECRET,\n"
             "    \"HUGGINGFACE_TOKEN\": HF_TOKEN,\n"
+            "    \"ENABLE_EMBEDDINGS\": ENABLE_EMBEDDINGS,\n"
             "})"
         )
 

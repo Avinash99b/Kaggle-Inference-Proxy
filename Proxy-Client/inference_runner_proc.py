@@ -919,34 +919,47 @@ def _structured_tool_calls_from_choice(choice: dict) -> list | None:
 
 
 def run_embeddings_job(llm, job: dict, job_id: str) -> None:
-    """Non-streaming only -- embeddings are a single blocking call, there's
-    no token-by-token output to push. Requires the model to have been
-    loaded with embedding=True (see main()); llama-cpp-python raises if
-    you call create_embedding() on a model that wasn't."""
-    inputs = job.get("input") or []
-    if isinstance(inputs, str):
-        inputs = [inputs]
-    try:
-        out = llm.create_embedding(input=inputs)
-    except Exception as e:
-        raise RuntimeError(
-            "embeddings_not_supported: this worker's loaded model was not "
-            f"initialized with embedding=True, or does not support "
-            f"embeddings: {e}"
-        ) from e
-    # llama-cpp-python's create_embedding() returns OpenAI-shaped
-    # {"data": [{"embedding": [...], "index": 0}, ...], "usage": {...}}.
-    # Sort by index defensively (should already be in order) and hand
-    # back just the vectors, in request order, for format_embeddings_
-    # response() on the proxy side to wrap into the final OpenAI shape.
-    data = sorted(out.get("data", []), key=lambda d: d.get("index", 0))
-    vectors = [d["embedding"] for d in data]
-    usage = out.get("usage", {})
+    """Non-streaming only -- embeddings are a blocking call.
+    Requires the model to have been loaded with embedding=True.
+    To avoid llama.cpp batching assertion errors (GGML_ASSERT(offset == 0))
+    on multi-string input arrays, we evaluate single inputs sequentially when
+    len(inputs) > 1 and aggregate prompt tokens and vectors."""
+    raw_inputs = job.get("input") or []
+    inputs = [raw_inputs] if isinstance(raw_inputs, str) else list(raw_inputs)
+
+    if not inputs:
+        _emit({"type": "done", "job_id": job_id, "result": {"embeddings": [], "usage": {"prompt_tokens": 0, "total_tokens": 0}}})
+        return
+
+    vectors = []
+    total_prompt_tokens = 0
+
+    for inp in inputs:
+        try:
+            out = llm.create_embedding(input=inp)
+        except Exception as e:
+            raise RuntimeError(
+                "embeddings_not_supported: this worker's loaded model was not "
+                f"initialized with embedding=True, or does not support embeddings: {e}"
+            ) from e
+
+        data = sorted(out.get("data", []), key=lambda d: d.get("index", 0))
+        for d in data:
+            vectors.append(d["embedding"])
+
+        usage = out.get("usage", {})
+        total_prompt_tokens += usage.get("prompt_tokens", usage.get("total_tokens", 0))
+
+    usage_summary = {
+        "prompt_tokens": total_prompt_tokens,
+        "total_tokens": total_prompt_tokens,
+    }
+
     _emit(
         {
             "type": "done",
             "job_id": job_id,
-            "result": {"embeddings": vectors, "usage": usage},
+            "result": {"embeddings": vectors, "usage": usage_summary},
         }
     )
 

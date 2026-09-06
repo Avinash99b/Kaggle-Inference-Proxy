@@ -22,6 +22,7 @@ import { cn } from '@/lib/utils';
 // ---------------------------------------------------------------------------
 
 export interface LlamaConfigState {
+  enable_embeddings: boolean;
   gpu: {
     attempt_dual_gpu_split: boolean;
     split_mode: 'tensor' | 'layer' | 'auto';
@@ -35,6 +36,7 @@ export interface LlamaConfigState {
 }
 
 export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
+  enable_embeddings: false,
   gpu: {
     attempt_dual_gpu_split: true,
     split_mode: 'tensor',
@@ -50,6 +52,7 @@ export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
 function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
   const gpu = config?.gpu ?? {};
   return {
+    enable_embeddings: Boolean(config?.enable_embeddings),
     gpu: {
       attempt_dual_gpu_split: gpu.attempt_dual_gpu_split ?? true,
       split_mode: gpu.split_mode ?? 'tensor',
@@ -65,6 +68,10 @@ function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
 
 /** Build the partial DeploymentConfig from the form state (undefined = unset). */
 export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig | undefined {
+  const resConfig: DeploymentConfig = {};
+  if (state.enable_embeddings) {
+    resConfig.enable_embeddings = true;
+  }
   const gpu: NonNullable<DeploymentConfig['gpu']> = {};
   if (state.gpu.attempt_dual_gpu_split !== true) gpu.attempt_dual_gpu_split = state.gpu.attempt_dual_gpu_split;
   if (state.gpu.split_mode !== 'tensor') gpu.split_mode = state.gpu.split_mode;
@@ -91,7 +98,9 @@ export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig 
     .filter((n) => !Number.isNaN(n));
   if (split.length > 0) gpu.tensor_split = split;
 
-  return Object.keys(gpu).length > 0 ? { gpu } : undefined;
+  if (Object.keys(gpu).length > 0) resConfig.gpu = gpu;
+
+  return Object.keys(resConfig).length > 0 ? resConfig : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +168,24 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
 
       {open && (
         <div className="space-y-3.5 border-t border-border/60 px-3 py-3.5">
+          {/* Enable Embeddings Toggle */}
+          <div className="flex items-center justify-between gap-3 p-2.5 rounded-md border border-amber-500/20 bg-amber-500/5">
+            <div>
+              <Label className="text-foreground text-sm font-semibold flex items-center gap-1.5 cursor-pointer" htmlFor="switch-enable-embeddings">
+                Enable Vector Embeddings
+              </Label>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Loads model with <code className="font-mono text-[11px] text-amber-400">ENABLE_EMBEDDINGS="1"</code> to serve <code className="font-mono text-[11px] text-amber-400">POST /v1/embeddings</code> API calls.
+              </p>
+            </div>
+            <Switch
+              id="switch-enable-embeddings"
+              checked={value.enable_embeddings}
+              onCheckedChange={(v) => onChange({ ...value, enable_embeddings: v })}
+              data-testid="switch-enable-embeddings"
+            />
+          </div>
+
           {/* Dual GPU / tensor parallelism */}
           <div className="flex items-center justify-between gap-3">
             <div>

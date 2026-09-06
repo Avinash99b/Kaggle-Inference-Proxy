@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Terminal, Lock, Eye, EyeOff, AlertCircle, Globe } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
+import { getOrchestratorUrl } from '@/lib/auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -13,7 +14,7 @@ interface LoginPageProps {
 
 export function LoginPage({ authError, onSuccess }: LoginPageProps) {
   const { login } = useAuth();
-  const [url, setUrl] = useState(window.location.origin);
+  const [url, setUrl] = useState(() => getOrchestratorUrl() || window.location.origin);
   const [secret, setSecretValue] = useState('');
   const [showSecret, setShowSecret] = useState(false);
   const [error, setError] = useState(authError ? 'Invalid shared secret — please try again.' : '');

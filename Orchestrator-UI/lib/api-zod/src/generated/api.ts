@@ -76,6 +76,7 @@ export const ListDeploymentsResponse = zod.object({
   "quota_reserved_seconds": zod.number().optional(),
   "kill_locked": zod.boolean().optional(),
   "config": zod.object({
+  "enable_embeddings": zod.boolean().optional().describe('Enable vector embedding output mode on the worker model.'),
   "gpu": zod.object({
   "attempt_dual_gpu_split": zod.boolean().optional().describe('Use both GPUs when available (2+ GPUs detected).'),
   "split_mode": zod.enum(['tensor', 'layer', 'auto']).optional().describe('tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.\n'),
@@ -113,6 +114,7 @@ export const CreateDeploymentBody = zod.object({
   "model_name": zod.string(),
   "estimated_quota_hours": zod.number(),
   "config": zod.object({
+  "enable_embeddings": zod.boolean().optional().describe('Enable vector embedding output mode on the worker model.'),
   "gpu": zod.object({
   "attempt_dual_gpu_split": zod.boolean().optional().describe('Use both GPUs when available (2+ GPUs detected).'),
   "split_mode": zod.enum(['tensor', 'layer', 'auto']).optional().describe('tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.\n'),

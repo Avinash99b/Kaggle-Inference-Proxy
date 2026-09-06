@@ -320,7 +320,7 @@ def query_gpu_memory() -> List[dict]:
     try:
         out = subprocess.run(
             ["nvidia-smi",
-             "--query-gpu=index,memory.total,memory.used,memory.free,utilization.gpu",
+             "--query-gpu=index,memory.total,memory.used,memory.free,utilization.gpu,gpu_name",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10)
         if out.returncode != 0:
@@ -328,15 +328,17 @@ def query_gpu_memory() -> List[dict]:
         stats = []
         for line in out.stdout.strip().splitlines():
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) != 5:
+            if len(parts) < 5:
                 continue
-            idx, total, used, free, util = parts
+            idx, total, used, free, util = parts[:5]
+            gpu_name = parts[5] if len(parts) >= 6 else "GPU"
             stats.append({
                 "index": int(idx),
                 "total_mb": int(total),
                 "used_mb": int(used),
                 "free_mb": int(free),
                 "utilization_percent": int(util),
+                "gpu_name": gpu_name,
             })
         return stats
     except Exception as e:
@@ -349,12 +351,37 @@ def aggregate_gpu_stats() -> dict:
     reporting. Returns zeros if no GPU is present or nvidia-smi is unavailable."""
     stats = query_gpu_memory()
     if not stats:
-        return {"total_mb": 0, "used_mb": 0, "free_mb": 0, "utilization_percent": 0}
+        return {
+            "total_mb": 0,
+            "used_mb": 0,
+            "free_mb": 0,
+            "utilization_percent": 0,
+            "gpu_name": None,
+            "gpu_util": 0,
+            "gpu_mem_used": 0,
+            "gpu_mem_total": 0,
+        }
     total = sum(s["total_mb"] for s in stats)
     used = sum(s["used_mb"] for s in stats)
     free = sum(s["free_mb"] for s in stats)
     avg_util = int(sum(s["utilization_percent"] for s in stats) / len(stats))
-    return {"total_mb": total, "used_mb": used, "free_mb": free, "utilization_percent": avg_util}
+    names = [s["gpu_name"] for s in stats if s.get("gpu_name")]
+    if len(names) > 1 and len(set(names)) == 1:
+        gpu_name = f"{len(names)}x {names[0]}"
+    elif names:
+        gpu_name = ", ".join(names)
+    else:
+        gpu_name = "GPU"
+    return {
+        "total_mb": total,
+        "used_mb": used,
+        "free_mb": free,
+        "utilization_percent": avg_util,
+        "gpu_name": gpu_name,
+        "gpu_util": avg_util,
+        "gpu_mem_used": used,
+        "gpu_mem_total": total,
+    }
 
 
 class VramManager:
@@ -2411,11 +2438,17 @@ def _warm_up_runner() -> None:
     if MODELS.current_local_path is None or MODELS.n_ctx is None:
         logger.warning("Warm-up skipped: model not loaded yet (load failed earlier?).")
         return
-    payload = {
-        "kind": "chat",
-        "messages": [{"role": "user", "content": "hi"}],
-        "params": {"max_tokens": 1, "temperature": 0.0},
-    }
+    if ENABLE_EMBEDDINGS:
+        payload = {
+            "kind": "embeddings",
+            "input": ["hi"],
+        }
+    else:
+        payload = {
+            "kind": "chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "params": {"max_tokens": 1, "temperature": 0.0},
+        }
     job_id = f"warmup-{int(time.time())}"
     try:
         outcome = run_inference(payload, job_id)

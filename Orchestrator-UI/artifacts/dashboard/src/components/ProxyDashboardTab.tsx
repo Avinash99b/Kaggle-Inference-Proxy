@@ -33,6 +33,8 @@ import {
   ChevronUp,
   Hash,
   ExternalLink,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -45,8 +47,20 @@ import {
 } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 
+interface WorkerGpuStats {
+  name?: string | null;
+  gpu_name?: string | null;
+  total_mb?: number | null;
+  used_mb?: number | null;
+  free_mb?: number | null;
+  utilization_percent?: number | null;
+  gpu_util?: number | null;
+  gpu_mem_used?: number | null;
+  gpu_mem_total?: number | null;
+}
+
 interface WorkerSnapshot {
-  worker_id: str;
+  worker_id: string;
   online: boolean;
   transport: string;
   status: string;
@@ -55,10 +69,11 @@ interface WorkerSnapshot {
   known_models: string[];
   in_flight_jobs: number;
   queue_depth: number;
-  gpu_name: string | null;
-  gpu_util: number | null;
-  gpu_mem_used: number | null;
-  gpu_mem_total: number | null;
+  gpu_name?: string | null;
+  gpu_util?: number | null;
+  gpu_mem_used?: number | null;
+  gpu_mem_total?: number | null;
+  gpu_stats?: WorkerGpuStats | null;
   last_heartbeat_age_seconds: number | null;
 }
 
@@ -80,21 +95,130 @@ interface RequestLogEntry {
   response: Record<string, any>;
 }
 
+function JsonViewer({ data }: { data: unknown }) {
+  if (data === undefined || data === null) {
+    return (
+      <div className="p-4 bg-slate-950/80 rounded-md border border-border/60 text-slate-500 text-xs font-mono">
+        null
+      </div>
+    );
+  }
+
+  const jsonString = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  const tokenRegex = /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|[{}[\]:,])/g;
+  const lines = jsonString.split('\n');
+
+  return (
+    <div className="max-h-[400px] h-auto w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden shadow-inner">
+      <div className="table w-full border-collapse font-mono">
+        {lines.map((line, lineIdx) => {
+          let lastIndex = 0;
+          const lineTokens: React.ReactNode[] = [];
+          tokenRegex.lastIndex = 0;
+          let match: RegExpExecArray | null;
+
+          while ((match = tokenRegex.exec(line)) !== null) {
+            const matchStr = match[0];
+            const matchStart = match.index;
+
+            if (matchStart > lastIndex) {
+              lineTokens.push(line.slice(lastIndex, matchStart));
+            }
+
+            if (/^"/.test(matchStr)) {
+              if (/:$/.test(matchStr)) {
+                const keyStr = matchStr.slice(0, -1);
+                lineTokens.push(
+                  <span key={lineTokens.length} className="text-sky-400 font-semibold">{keyStr}</span>
+                );
+                lineTokens.push(<span key={lineTokens.length + '_c'} className="text-slate-400">:</span>);
+              } else {
+                lineTokens.push(
+                  <span key={lineTokens.length} className="text-emerald-300">{matchStr}</span>
+                );
+              }
+            } else if (/true|false/.test(matchStr)) {
+              lineTokens.push(
+                <span key={lineTokens.length} className="text-pink-400 font-semibold">{matchStr}</span>
+              );
+            } else if (/null/.test(matchStr)) {
+              lineTokens.push(
+                <span key={lineTokens.length} className="text-slate-500 italic">{matchStr}</span>
+              );
+            } else if (/-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?/.test(matchStr) && !/[{}[\]:,]/.test(matchStr)) {
+              lineTokens.push(
+                <span key={lineTokens.length} className="text-amber-300 font-medium">{matchStr}</span>
+              );
+            } else {
+              lineTokens.push(
+                <span key={lineTokens.length} className="text-slate-400">{matchStr}</span>
+              );
+            }
+
+            lastIndex = tokenRegex.lastIndex;
+          }
+
+          if (lastIndex < line.length) {
+            lineTokens.push(line.slice(lastIndex));
+          }
+
+          return (
+            <div key={lineIdx} className="table-row">
+              <span className="table-cell select-none text-right pr-2.5 text-slate-600 text-[10px] leading-relaxed w-7 font-mono border-r border-slate-800/80">
+                {lineIdx + 1}
+              </span>
+              <span className="table-cell pl-3 leading-relaxed whitespace-pre font-mono">
+                {lineTokens}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function ProxyDashboardTab() {
-  const { secret } = useAuth();
+  const { secret, orchestratorUrl } = useAuth();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [ctxInputs, setCtxInputs] = useState<Record<string, string>>({});
   const [selectedLog, setSelectedLog] = useState<RequestLogEntry | null>(null);
+  const [copiedReq, setCopiedReq] = useState(false);
+  const [copiedRes, setCopiedRes] = useState(false);
+
+  const handleCopyJson = (data: unknown, type: 'req' | 'res') => {
+    const jsonStr = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    navigator.clipboard.writeText(jsonStr);
+    if (type === 'req') {
+      setCopiedReq(true);
+      setTimeout(() => setCopiedReq(false), 2000);
+    } else {
+      setCopiedRes(true);
+      setTimeout(() => setCopiedRes(false), 2000);
+    }
+    toast({
+      title: 'Copied to Clipboard',
+      description: `${type === 'req' ? 'Request' : 'Response'} JSON copied to clipboard.`,
+    });
+  };
 
   // Helper for authenticated fetch
   const authFetch = async (path: string, options: RequestInit = {}) => {
     const headers = new Headers(options.headers || {});
     if (secret) {
       headers.set('Authorization', `Bearer ${secret}`);
-      headers.set('Cookie', `orch_secret=${encodeURIComponent(secret)}`);
     }
-    const res = await fetch(path, { ...options, headers });
+    let targetUrl = orchestratorUrl && path.startsWith('/')
+      ? `${orchestratorUrl.replace(/\/+$/, '')}${path}`
+      : path;
+
+    if (secret && !targetUrl.includes('secret=') && !targetUrl.includes('token=')) {
+      const sep = targetUrl.includes('?') ? '&' : '?';
+      targetUrl = `${targetUrl}${sep}secret=${encodeURIComponent(secret)}`;
+    }
+
+    const res = await fetch(targetUrl, { ...options, headers });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
       throw new Error(err.detail || `Request failed with status ${res.status}`);
@@ -223,10 +347,6 @@ export function ProxyDashboardTab() {
     }
   };
 
-  const toggleLogExpand = (index: number) => {
-    setExpandedLogs((prev) => ({ ...prev, [index]: !prev[index] }));
-  };
-
   return (
     <div className="space-y-6 animate-in fade-in duration-500">
       {/* Header */}
@@ -314,125 +434,140 @@ export function ProxyDashboardTab() {
       </div>
 
       {/* Workers Table */}
-      <Card className="border-border/60 shadow-sm">
+      <Card className="border-border/60 shadow-sm overflow-hidden">
         <CardHeader className="pb-3">
           <CardTitle className="text-base font-semibold">Worker Fleet</CardTitle>
           <CardDescription>All active Kaggle worker nodes serving models.</CardDescription>
         </CardHeader>
         <CardContent className="p-0">
-          <Table>
-            <TableHeader className="bg-muted/30">
-              <TableRow className="hover:bg-transparent border-border/60">
-                <TableHead className="font-medium">Worker ID</TableHead>
-                <TableHead className="font-medium">Status</TableHead>
-                <TableHead className="font-medium">Transport</TableHead>
-                <TableHead className="font-medium">Model</TableHead>
-                <TableHead className="font-medium">Context (n_ctx)</TableHead>
-                <TableHead className="font-medium">GPU & VRAM</TableHead>
-                <TableHead className="font-medium">Queue / In-Flight</TableHead>
-                <TableHead className="font-medium">Heartbeat</TableHead>
-                <TableHead className="text-right font-medium">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {isHealthLoading ? (
-                Array.from({ length: 3 }).map((_, i) => (
-                  <TableRow key={i} className="border-border/60">
-                    <TableCell><Skeleton className="h-5 w-24" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-16" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-20" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-28" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-24" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-32" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-16" /></TableCell>
-                    <TableCell><Skeleton className="h-5 w-16" /></TableCell>
-                    <TableCell className="text-right"><Skeleton className="h-8 w-16 ml-auto" /></TableCell>
-                  </TableRow>
-                ))
-              ) : workers.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={9} className="h-24 text-center text-muted-foreground font-mono">
-                    No active worker instances connected to the proxy.
-                  </TableCell>
+          <div className="w-full overflow-x-auto scrollbar-thin">
+            <Table className="w-full min-w-[1000px] whitespace-nowrap">
+              <TableHeader className="bg-muted/30">
+                <TableRow className="hover:bg-transparent border-border/60">
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Worker ID</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Status</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Transport</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Model</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Context (n_ctx)</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">GPU & VRAM</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Queue / In-Flight</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Heartbeat</TableHead>
+                  <TableHead className="text-right font-medium whitespace-nowrap px-4 py-3">Actions</TableHead>
                 </TableRow>
-              ) : (
-                workers.map((w) => (
-                  <TableRow key={w.worker_id} className="border-border/60 hover:bg-muted/20">
-                    <TableCell className="font-mono font-medium text-sm">{w.worker_id}</TableCell>
-                    <TableCell>
-                      <Badge
-                        variant="outline"
-                        className={cn(
-                          'font-mono text-xs',
-                          w.online
-                            ? 'text-green-500 border-green-500/30 bg-green-500/10'
-                            : 'text-red-500 border-red-500/30 bg-red-500/10',
-                        )}
-                      >
-                        {w.online ? (w.status || 'online') : 'offline'}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground uppercase">{w.transport}</TableCell>
-                    <TableCell className="font-mono text-xs text-foreground">{w.current_model || '—'}</TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1.5">
-                        <Input
-                          type="number"
-                          placeholder={w.n_ctx ? String(w.n_ctx) : '—'}
-                          className="h-7 w-20 text-xs font-mono"
-                          value={ctxInputs[w.worker_id] ?? ''}
-                          onChange={(e) => setCtxInputs({ ...ctxInputs, [w.worker_id]: e.target.value })}
-                        />
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => handleSetContext(w.worker_id)}
-                          disabled={setContextMutation.isPending}
-                        >
-                          Set
-                        </Button>
-                      </div>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {w.gpu_name ? (
-                        <div>
-                          <span>{w.gpu_name}</span>
-                          <span className="text-muted-foreground block text-[11px]">
-                            {w.gpu_util}% util | {w.gpu_mem_used}MB/{w.gpu_mem_total}MB
-                          </span>
-                        </div>
-                      ) : (
-                        '—'
-                      )}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">
-                      {w.in_flight_jobs} run / {w.queue_depth} q
-                    </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
-                      {w.last_heartbeat_age_seconds !== null ? `${w.last_heartbeat_age_seconds.toFixed(1)}s ago` : 'never'}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        className="h-7 px-2.5 text-xs"
-                        onClick={() => handleKillWorker(w.worker_id)}
-                        disabled={killWorkerMutation.isPending}
-                      >
-                        <Skull className="w-3.5 h-3.5 mr-1" /> Kill
-                      </Button>
+              </TableHeader>
+              <TableBody>
+                {isHealthLoading ? (
+                  Array.from({ length: 3 }).map((_, i) => (
+                    <TableRow key={i} className="border-border/60">
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-24" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-16" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-20" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-28" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-24" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-32" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-16" /></TableCell>
+                      <TableCell className="px-4 py-3"><Skeleton className="h-5 w-16" /></TableCell>
+                      <TableCell className="text-right px-4 py-3"><Skeleton className="h-8 w-16 ml-auto" /></TableCell>
+                    </TableRow>
+                  ))
+                ) : workers.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={9} className="h-24 text-center text-muted-foreground font-mono">
+                      No active worker instances connected to the proxy.
                     </TableCell>
                   </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
+                ) : (
+                  workers.map((w) => {
+                    const gpuStats = w.gpu_stats;
+                    const gpuUtil = gpuStats?.utilization_percent ?? gpuStats?.gpu_util ?? w.gpu_util;
+                    const gpuMemUsed = gpuStats?.used_mb ?? w.gpu_mem_used;
+                    const gpuMemTotal = gpuStats?.total_mb ?? w.gpu_mem_total;
+                    const gpuName = gpuStats?.name || gpuStats?.gpu_name || w.gpu_name;
+                    const hasGpuData =
+                      (gpuMemTotal !== undefined && gpuMemTotal !== null && gpuMemTotal > 0) ||
+                      (gpuUtil !== undefined && gpuUtil !== null) ||
+                      !!gpuName;
+
+                    return (
+                      <TableRow key={w.worker_id} className="border-border/60 hover:bg-muted/20">
+                        <TableCell className="font-mono font-medium text-sm whitespace-nowrap px-4 py-3">{w.worker_id}</TableCell>
+                        <TableCell className="whitespace-nowrap px-4 py-3">
+                          <Badge
+                            variant="outline"
+                            className={cn(
+                              'font-mono text-xs whitespace-nowrap',
+                              w.online
+                                ? 'text-green-500 border-green-500/30 bg-green-500/10'
+                                : 'text-red-500 border-red-500/30 bg-red-500/10',
+                            )}
+                          >
+                            {w.online ? (w.status || 'online') : 'offline'}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground uppercase whitespace-nowrap px-4 py-3">{w.transport}</TableCell>
+                        <TableCell className="font-mono text-xs text-foreground whitespace-nowrap px-4 py-3">{w.current_model || '—'}</TableCell>
+                        <TableCell className="whitespace-nowrap px-4 py-3">
+                          <div className="flex items-center gap-1.5">
+                            <Input
+                              type="number"
+                              placeholder={w.n_ctx ? String(w.n_ctx) : '—'}
+                              className="h-7 w-20 text-xs font-mono"
+                              value={ctxInputs[w.worker_id] ?? ''}
+                              onChange={(e) => setCtxInputs({ ...ctxInputs, [w.worker_id]: e.target.value })}
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => handleSetContext(w.worker_id)}
+                              disabled={setContextMutation.isPending}
+                            >
+                              Set
+                            </Button>
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs whitespace-nowrap px-4 py-3">
+                          {hasGpuData ? (
+                            <div className="flex flex-col">
+                              <span className="font-semibold text-foreground whitespace-nowrap">{gpuName || 'GPU'}</span>
+                              <span className="text-muted-foreground text-[11px] whitespace-nowrap">
+                                {gpuUtil !== undefined && gpuUtil !== null ? `${gpuUtil}% util` : '—'}
+                                {gpuMemTotal ? ` | ${gpuMemUsed ?? 0}MB/${gpuMemTotal}MB` : ''}
+                              </span>
+                            </div>
+                          ) : (
+                            '—'
+                          )}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs whitespace-nowrap px-4 py-3">
+                          {w.in_flight_jobs} run / {w.queue_depth} q
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap px-4 py-3">
+                          {w.last_heartbeat_age_seconds !== null ? `${w.last_heartbeat_age_seconds.toFixed(1)}s ago` : 'never'}
+                        </TableCell>
+                        <TableCell className="text-right whitespace-nowrap px-4 py-3">
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => handleKillWorker(w.worker_id)}
+                            disabled={killWorkerMutation.isPending}
+                          >
+                            <Skull className="w-3.5 h-3.5 mr-1" /> Kill
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
         </CardContent>
       </Card>
 
       {/* Inference Request Logs (Token Counts & Request History) */}
-      <Card className="border-border/60 shadow-sm">
+      <Card className="border-border/60 shadow-sm overflow-hidden">
         <CardHeader className="pb-3">
           <div className="flex justify-between items-center">
             <div>
@@ -446,130 +581,156 @@ export function ProxyDashboardTab() {
             </Button>
           </div>
         </CardHeader>
-        <CardContent className="space-y-3">
+        <CardContent className="space-y-3 overflow-x-auto w-full pb-4">
           {!logsData?.logs || logsData.logs.length === 0 ? (
             <div className="p-8 text-center text-muted-foreground font-mono text-xs border border-dashed rounded-md">
               No recent inference requests logged yet.
             </div>
           ) : (
-            logsData.logs.map((log, idx) => {
-              const promptTokens = log.response?.usage?.prompt_tokens ?? log.response?.prompt_tokens ?? 0;
-              const completionTokens = log.response?.usage?.completion_tokens ?? log.response?.completion_tokens ?? 0;
-              const totalTokens = log.response?.usage?.total_tokens ?? log.response?.total_tokens ?? (promptTokens + completionTokens);
-              const modelName = log.request?.model || 'unknown';
+            <div className="space-y-3 min-w-[750px] px-1">
+              {logsData.logs.map((log, idx) => {
+                const promptTokens = log.response?.usage?.prompt_tokens ?? log.response?.prompt_tokens ?? 0;
+                const completionTokens = log.response?.usage?.completion_tokens ?? log.response?.completion_tokens ?? 0;
+                const totalTokens = log.response?.usage?.total_tokens ?? log.response?.total_tokens ?? (promptTokens + completionTokens);
+                const modelName = log.request?.model || 'unknown';
 
-              return (
-                <div
-                  key={idx}
-                  onClick={() => setSelectedLog(log)}
-                  className="border border-border/60 rounded-md bg-card p-3 space-y-2 font-mono text-xs cursor-pointer hover:border-primary/50 transition-colors shadow-sm"
-                >
-                  <div className="flex justify-between items-center">
-                    <div className="flex items-center gap-2">
-                      <Badge variant="outline" className="text-xs bg-primary/10 border-primary/20 text-primary font-semibold">
-                        {log.method}
-                      </Badge>
-                      <span className="font-semibold text-foreground">{log.endpoint}</span>
-                      <Badge
-                        variant="outline"
-                        className={cn(log.status_code === 200 ? 'text-green-500 border-green-500/20' : 'text-red-500 border-red-500/20')}
-                      >
-                        {log.status_code}
-                      </Badge>
-                      <span className="text-muted-foreground text-[11px] font-sans">Model: <strong className="text-foreground font-mono">{modelName}</strong></span>
-                      {log.worker_id && <span className="text-muted-foreground text-[11px] font-sans">Worker: <strong className="text-foreground font-mono">{log.worker_id}</strong></span>}
+                return (
+                  <div
+                    key={idx}
+                    onClick={() => setSelectedLog(log)}
+                    className="border border-border/60 rounded-md bg-card p-3.5 space-y-2 font-mono text-xs cursor-pointer hover:border-primary/50 transition-colors shadow-sm overflow-x-auto scrollbar-thin"
+                  >
+                    <div className="flex justify-between items-center min-w-max gap-4 pr-2">
+                      <div className="flex items-center gap-2 whitespace-nowrap">
+                        <Badge variant="outline" className="text-xs bg-primary/10 border-primary/20 text-primary font-semibold whitespace-nowrap">
+                          {log.method}
+                        </Badge>
+                        <span className="font-semibold text-foreground whitespace-nowrap">{log.endpoint}</span>
+                        <Badge
+                          variant="outline"
+                          className={cn('whitespace-nowrap', log.status_code === 200 ? 'text-green-500 border-green-500/20' : 'text-red-500 border-red-500/20')}
+                        >
+                          {log.status_code}
+                        </Badge>
+                        <span className="text-muted-foreground text-[11px] font-sans whitespace-nowrap">Model: <strong className="text-foreground font-mono">{modelName}</strong></span>
+                        {log.worker_id && <span className="text-muted-foreground text-[11px] font-sans whitespace-nowrap">Worker: <strong className="text-foreground font-mono">{log.worker_id}</strong></span>}
+                      </div>
+                      <div className="flex items-center gap-2 text-muted-foreground text-[11px] whitespace-nowrap shrink-0">
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>{new Date(log.timestamp).toLocaleTimeString()}</span>
+                        <ExternalLink className="w-3.5 h-3.5 ml-1 text-primary" />
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 text-muted-foreground text-[11px]">
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>{new Date(log.timestamp).toLocaleTimeString()}</span>
-                      <ExternalLink className="w-3.5 h-3.5 ml-1 text-primary" />
+
+                    {/* Token Count Stats */}
+                    <div className="grid grid-cols-3 gap-2 bg-muted/40 p-2 rounded border border-border/40 text-center min-w-max md:min-w-0">
+                      <div>
+                        <span className="text-[10px] uppercase text-muted-foreground block font-sans whitespace-nowrap">Input (Prompt Tokens)</span>
+                        <span className="font-bold text-sm text-foreground">{promptTokens}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] uppercase text-muted-foreground block font-sans whitespace-nowrap">Output (Completion Tokens)</span>
+                        <span className="font-bold text-sm text-foreground">{completionTokens}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] uppercase text-muted-foreground block font-sans whitespace-nowrap">Total Tokens</span>
+                        <span className="font-bold text-sm text-primary">{totalTokens}</span>
+                      </div>
                     </div>
                   </div>
-
-                  {/* Token Count Stats */}
-                  <div className="grid grid-cols-3 gap-2 bg-muted/40 p-2 rounded border border-border/40 text-center">
-                    <div>
-                      <span className="text-[10px] uppercase text-muted-foreground block font-sans">Input (Prompt Tokens)</span>
-                      <span className="font-bold text-sm text-foreground">{promptTokens}</span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] uppercase text-muted-foreground block font-sans">Output (Completion Tokens)</span>
-                      <span className="font-bold text-sm text-foreground">{completionTokens}</span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] uppercase text-muted-foreground block font-sans">Total Tokens</span>
-                      <span className="font-bold text-sm text-primary">{totalTokens}</span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })
+                );
+              })}
+            </div>
           )}
         </CardContent>
       </Card>
 
       {/* Log Details Modal Dialog */}
       <Dialog open={!!selectedLog} onOpenChange={() => setSelectedLog(null)}>
-        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col font-mono">
-          <DialogHeader>
+        <DialogContent className="w-full max-w-3xl max-h-[85vh] flex flex-col font-mono p-0 overflow-hidden">
+          <DialogHeader className="shrink-0 p-6 pb-3 border-b border-border/40">
             <DialogTitle className="flex items-center gap-2 text-base font-bold">
               <Hash className="w-4 h-4 text-primary" />
               Inference Request & Response Details
             </DialogTitle>
-            <DialogDescription className="text-xs font-mono text-muted-foreground">
+            <DialogDescription className="text-xs font-mono text-muted-foreground break-all">
               {selectedLog?.method} {selectedLog?.endpoint} &middot; Status {selectedLog?.status_code} &middot; {selectedLog?.timestamp ? new Date(selectedLog.timestamp).toLocaleString() : ''}
             </DialogDescription>
           </DialogHeader>
 
-          {selectedLog && (
-            <ScrollArea className="flex-1 pr-4 my-2 space-y-4 max-h-[65vh]">
-              {/* Token Summary */}
-              <div className="grid grid-cols-3 gap-3 bg-muted/40 p-3 rounded-md border border-border/60 text-center mb-4">
-                <div>
-                  <span className="text-[10px] uppercase text-muted-foreground block font-sans">Input Tokens</span>
-                  <span className="font-bold text-base text-foreground">
-                    {selectedLog.response?.usage?.prompt_tokens ?? selectedLog.response?.prompt_tokens ?? 0}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[10px] uppercase text-muted-foreground block font-sans">Output Tokens</span>
-                  <span className="font-bold text-base text-foreground">
-                    {selectedLog.response?.usage?.completion_tokens ?? selectedLog.response?.completion_tokens ?? 0}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[10px] uppercase text-muted-foreground block font-sans">Total Tokens</span>
-                  <span className="font-bold text-base text-primary">
-                    {selectedLog.response?.usage?.total_tokens ?? selectedLog.response?.total_tokens ?? 0}
-                  </span>
-                </div>
-              </div>
+          {selectedLog && (() => {
+            const promptTokens = selectedLog.response?.usage?.prompt_tokens ?? selectedLog.response?.prompt_tokens ?? 0;
+            const completionTokens = selectedLog.response?.usage?.completion_tokens ?? selectedLog.response?.completion_tokens ?? 0;
+            const totalTokens = selectedLog.response?.usage?.total_tokens ?? selectedLog.response?.total_tokens ?? (promptTokens + completionTokens);
 
-              {/* Metadata */}
-              <div className="grid grid-cols-2 gap-2 text-xs mb-4 p-3 bg-card border border-border/60 rounded-md">
-                <div><span className="text-muted-foreground font-sans">Model:</span> {selectedLog.request?.model || 'N/A'}</div>
-                <div><span className="text-muted-foreground font-sans">Worker ID:</span> {selectedLog.worker_id || 'N/A'}</div>
-                <div><span className="text-muted-foreground font-sans">Method:</span> {selectedLog.method}</div>
-                <div><span className="text-muted-foreground font-sans">Endpoint:</span> {selectedLog.endpoint}</div>
-              </div>
+            return (
+              <div className="flex-1 overflow-y-auto p-6 pt-4 space-y-5 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                {/* Token Summary */}
+                <div className="grid grid-cols-3 gap-2 w-full bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
+                  <div className="min-w-0">
+                    <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Input Tokens</span>
+                    <span className="font-bold text-sm md:text-base text-foreground block truncate">
+                      {promptTokens}
+                    </span>
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Output Tokens</span>
+                    <span className="font-bold text-sm md:text-base text-foreground block truncate">
+                      {completionTokens}
+                    </span>
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Total Tokens</span>
+                    <span className="font-bold text-sm md:text-base text-primary block truncate">
+                      {totalTokens}
+                    </span>
+                  </div>
+                </div>
 
-              {/* Full Request Body */}
-              <div className="space-y-1.5 mb-4">
-                <h4 className="text-xs font-semibold text-foreground uppercase font-sans">Request Body</h4>
-                <pre className="p-3 bg-muted/30 rounded-md border border-border/60 overflow-x-auto text-[11px] leading-relaxed text-foreground select-all">
-                  {JSON.stringify(selectedLog.request, null, 2)}
-                </pre>
-              </div>
+                {/* Metadata */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs p-3 bg-card border border-border/60 rounded-md w-full min-w-0 shadow-sm">
+                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Model:</span> <span className="font-semibold text-foreground break-all">{selectedLog.request?.model || 'N/A'}</span></div>
+                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Worker ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.worker_id || 'N/A'}</span></div>
+                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Method:</span> <span className="font-semibold text-foreground">{selectedLog.method}</span></div>
+                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Endpoint:</span> <span className="font-semibold text-foreground break-all">{selectedLog.endpoint}</span></div>
+                </div>
 
-              {/* Full Response Body */}
-              <div className="space-y-1.5">
-                <h4 className="text-xs font-semibold text-foreground uppercase font-sans">Response Body</h4>
-                <pre className="p-3 bg-muted/30 rounded-md border border-border/60 overflow-x-auto text-[11px] leading-relaxed text-foreground select-all">
-                  {JSON.stringify(selectedLog.response, null, 2)}
-                </pre>
+                {/* Full Request Body */}
+                <div className="space-y-1.5 w-full min-w-0">
+                  <h4 className="text-xs font-semibold text-foreground uppercase font-sans flex items-center justify-between">
+                    <span>Request Body</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
+                      onClick={() => handleCopyJson(selectedLog.request, 'req')}
+                    >
+                      {copiedReq ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedReq ? 'Copied!' : 'Copy JSON'}</span>
+                    </Button>
+                  </h4>
+                  <JsonViewer data={selectedLog.request} />
+                </div>
+
+                {/* Full Response Body */}
+                <div className="space-y-1.5 w-full min-w-0">
+                  <h4 className="text-xs font-semibold text-foreground uppercase font-sans flex items-center justify-between">
+                    <span>Response Body</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
+                      onClick={() => handleCopyJson(selectedLog.response, 'res')}
+                    >
+                      {copiedRes ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedRes ? 'Copied!' : 'Copy JSON'}</span>
+                    </Button>
+                  </h4>
+                  <JsonViewer data={selectedLog.response} />
+                </div>
               </div>
-            </ScrollArea>
-          )}
+            );
+          })()}
         </DialogContent>
       </Dialog>
     </div>

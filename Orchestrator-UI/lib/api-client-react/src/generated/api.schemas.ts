@@ -118,6 +118,8 @@ export type DeploymentConfigDefaultGeneration = {
  * Optional per-deployment worker/llama.cpp settings. Each section is merged key-by-key over the worker's DEFAULT_CONFIG at notebook run time (see the worker's load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker's inference_server_config.json shape.
  */
 export interface DeploymentConfig {
+  /** Enable vector embedding output mode on the worker model. */
+  enable_embeddings?: boolean;
   /** llama.cpp / GPU load settings. */
   gpu?: DeploymentConfigGpu;
   /** VRAM / context-shrink safety knobs. */

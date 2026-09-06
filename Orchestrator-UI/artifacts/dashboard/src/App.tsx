@@ -59,7 +59,7 @@ function Dashboard() {
   return (
     <div className="min-h-[100dvh] flex flex-col bg-background text-foreground selection:bg-primary/30">
       <header className="border-b border-border/50 bg-card/80 backdrop-blur-sm sticky top-0 z-10 shadow-sm shadow-black/10">
-        <div className="container mx-auto px-4 h-14 flex items-center justify-between">
+        <div className="container mx-auto px-4 md:px-8 max-w-[1700px] h-14 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="bg-primary/10 p-1.5 rounded-md border border-primary/20">
               <Terminal className="w-4 h-4 text-primary" />
@@ -101,7 +101,7 @@ function Dashboard() {
         </div>
       </header>
 
-      <main className="flex-1 container mx-auto px-4 py-8 max-w-6xl">
+      <main className="flex-1 container mx-auto px-4 md:px-8 py-8 max-w-[1700px] w-full">
         <Tabs defaultValue="accounts" className="w-full">
           <div className="flex justify-center mb-8">
             <TabsList className="grid w-full max-w-xl grid-cols-4 bg-card border border-border/60 shadow-sm p-1">

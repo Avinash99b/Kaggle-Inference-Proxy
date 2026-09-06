@@ -354,32 +354,44 @@ def require_proxy_shared_secret(
     authorization: Optional[str] = Header(default=None),
 ) -> None:
     """
-    FastAPI dependency enforcing shared secret authentication on dashboard and admin endpoints.
+    FastAPI dependency enforcing shared secret or client API key authentication
+    on dashboard and admin endpoints (/kill-all, /worker/.../kill, /worker/.../set-context, etc.).
     Supports Bearer token, Basic Auth, '?secret=' query param, and 'orch_secret' cookie.
     """
-    configured_secret = CONFIG.get("worker_shared_secret", "")
+    worker_secret = CONFIG.get("worker_shared_secret", "")
+    client_keys = CONFIG.get("client_api_keys", [])
 
-    if not configured_secret:
+    valid_secrets = set()
+    if worker_secret:
+        valid_secrets.add(worker_secret)
+    for k in client_keys:
+        if k:
+            valid_secrets.add(k)
+
+    if not valid_secrets:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    def _is_valid(token: str) -> bool:
+        return any(_constant_time_eq(token, s) for s in valid_secrets)
 
     # 1. Check Authorization header (Bearer or Basic)
     if authorization:
         scheme, credentials = get_authorization_scheme_param(authorization)
         if scheme.lower() == "bearer" and credentials:
-            if _constant_time_eq(credentials, configured_secret):
+            if _is_valid(credentials):
                 return
         elif scheme.lower() == "basic" and credentials:
             try:
                 decoded = base64.b64decode(credentials).decode("utf-8")
                 pass_part = decoded.split(":", 1)[-1] if ":" in decoded else decoded
-                if _constant_time_eq(pass_part, configured_secret):
+                if _is_valid(pass_part):
                     return
             except Exception:
                 pass
 
     # 2. Check query parameter '?secret=' or '?token='
     query_secret = request.query_params.get("secret") or request.query_params.get("token")
-    if query_secret and _constant_time_eq(query_secret, configured_secret):
+    if query_secret and _is_valid(query_secret):
         return
 
     # 3. Check cookie 'orch_secret' or 'proxy_secret'
@@ -387,7 +399,7 @@ def require_proxy_shared_secret(
     if cookie_secret:
         import urllib.parse
         unquoted = urllib.parse.unquote(cookie_secret)
-        if _constant_time_eq(unquoted, configured_secret):
+        if _is_valid(unquoted):
             return
 
     raise HTTPException(
@@ -408,7 +420,11 @@ def check_client_key(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail=openai_error(
             "Missing or malformed Authorization header.", "invalid_request_error"))
     token = authorization[len("Bearer "):].strip()
-    if token not in CONFIG["client_api_keys"]:
+    worker_secret = CONFIG.get("worker_shared_secret", "")
+    valid_keys = set(CONFIG.get("client_api_keys", []))
+    if worker_secret:
+        valid_keys.add(worker_secret)
+    if token not in valid_keys:
         raise HTTPException(status_code=401, detail=openai_error(
             "Invalid API key.", "invalid_request_error"))
 
@@ -785,17 +801,23 @@ class WorkerRegistry:
 
     def all_known_models(self) -> Dict[str, dict]:
         """Union of models across all currently-online workers, for
-        GET /v1/models. If multiple workers serve the same model id, the
-        last one wins for metadata purposes (metadata itself is usually
-        trivial/empty)."""
+        GET /v1/models. Includes the worker_id hosting each model as `worker_id`."""
         merged: Dict[str, dict] = {}
+        model_workers: Dict[str, List[str]] = {}
         for w in self.online_workers():
             for model_id, meta in w.models.items():
+                if model_id not in model_workers:
+                    model_workers[model_id] = []
+                model_workers[model_id].append(w.worker_id)
                 entry = dict(meta)
-                # Loaded context size as reported via the worker's latest
-                # heartbeat (None until the model has actually loaded).
                 entry["context_length"] = w.n_ctx
                 merged[model_id] = entry
+
+        for model_id, workers in model_workers.items():
+            if model_id in merged:
+                merged[model_id]["worker_id"] = ", ".join(workers) if len(workers) > 1 else workers[0]
+                merged[model_id]["worker_ids"] = workers
+
         return merged
 
     def total_queue_depth(self) -> int:
@@ -829,14 +851,16 @@ class WorkerRegistry:
         """Pick the best online worker currently serving `model`.
 
         If `affinity_worker_id` is given (from an affinity header), that
-        specific worker is returned whenever it is online and serves the
-        model -- enabling deterministic request->worker pinning (e.g. for
-        prefix-cache reuse verification). Otherwise the least-busy worker
-        is chosen."""
+        specific worker is returned whenever it is online -- regardless of
+        model advertisement, GPU usage percentage, request queue depth, or score.
+        If that worker is offline or not found, None is returned (it does NOT
+        fall back to other workers).
+        Otherwise the least-busy worker is chosen."""
         if affinity_worker_id:
             pinned = self.workers.get(affinity_worker_id)
-            if pinned is not None and pinned.is_online() and model in pinned.models:
+            if pinned is not None and pinned.is_online():
                 return pinned
+            return None
         candidates = [
             w for w in self.workers.values()
             if w.is_online() and model in w.models
@@ -1776,7 +1800,7 @@ def affinity_worker_id(request: Request) -> Optional[str]:
     are treated as absent. The header name is configurable via
     CONFIG["routing"]["affinity_header"] (default "X-Worker-Id")."""
     header = CONFIG["routing"].get("affinity_header", "X-Worker-Id")
-    value = request.headers.get(header)
+    value = request.headers.get(header) or request.headers.get("x-worker-id") or request.headers.get("X-Worker-Id")
     if not value:
         return None
     value = value.strip()
@@ -1791,15 +1815,18 @@ def route_or_503(model: str,
     specific worker (see WorkerRegistry.route_request)."""
     worker = REGISTRY.route_request(model, affinity_worker_id)
     if worker is None:
-        # Distinguish "model unknown anywhere" from "model exists but all
-        # workers serving it are offline" for a clearer error message.
-        known_anywhere = any(model in w.models for w in REGISTRY.all_workers())
-        if known_anywhere:
-            msg = (f"No inference server currently has model '{model}' "
-                   f"online. It is configured on a worker that is not "
-                   f"currently connected.")
+        if affinity_worker_id:
+            msg = f"Requested worker '{affinity_worker_id}' (via X-Worker-Id) is offline or not registered."
         else:
-            msg = f"No inference server currently has model '{model}' loaded."
+            # Distinguish "model unknown anywhere" from "model exists but all
+            # workers serving it are offline" for a clearer error message.
+            known_anywhere = any(model in w.models for w in REGISTRY.all_workers())
+            if known_anywhere:
+                msg = (f"No inference server currently has model '{model}' "
+                       f"online. It is configured on a worker that is not "
+                       f"currently connected.")
+            else:
+                msg = f"No inference server currently has model '{model}' loaded."
         raise HTTPException(status_code=503, detail=openai_error(msg, "server_error"))
     return worker
 
@@ -2046,7 +2073,7 @@ async def list_models(authorization: Optional[str] = Header(None)):
             "id": alias,
             "object": "model",
             "created": now,
-            "owned_by": "kaggle-worker",
+            "owned_by": meta.get("worker_id", "kaggle-worker"),
             "context_length": meta.get("context_length"),
         }
         for alias, meta in REGISTRY.all_known_models().items()
@@ -2069,7 +2096,7 @@ async def get_model(model_id: str, authorization: Optional[str] = Header(None)):
         "id": model_id,
         "object": "model",
         "created": int(time.time()),
-        "owned_by": "kaggle-worker",
+        "owned_by": meta.get("worker_id", "kaggle-worker"),
         "context_length": meta.get("context_length"),
         "repo": meta.get("repo"),
         "file": meta.get("file"),
