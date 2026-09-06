@@ -1156,33 +1156,14 @@ class PersistentRunner:
     killable-in-name-only blocking call.
     """
 
-    def __init__(self):
+    def __init__(self, gpu_id: Optional[int] = None):
+        self.gpu_id = gpu_id
         self.proc: Optional[subprocess.Popen] = None
         self._current_job_id: Optional[str] = None
         self._kill_flag = False
         self._state_lock = threading.Lock()   # guards proc/_current_job_id/_kill_flag/_cancelled_job_ids
         self.job_lock = threading.Lock()       # serializes job execution (one at a time)
-        # job_ids that have been cancelled but were not (yet, or ever)
-        # the currently-running job when the cancel arrived -- e.g. a job
-        # still waiting for job_lock because a previous job hasn't
-        # finished tearing down yet. Without this, a cancel that arrives
-        # slightly early would be silently dropped ("not currently running
-        # here") and the job would go on to run to completion anyway once
-        # the lock freed up. Checked at the top of run_job(), both before
-        # and after acquiring job_lock.
         self._cancelled_job_ids: set = set()
-        # How long run_job() will wait to acquire job_lock before treating
-        # the holder as wedged. In normal operation this lock is essentially
-        # uncontended (the proxy only ever has one job in flight per worker
-        # at a time), so the only time a second run_job() call has to wait
-        # here at all is the brief handoff window after a job is cancelled
-        # (graceful SIGTERM, then SIGKILL -- single-digit seconds). A wait
-        # this long is only ever hit if that teardown itself is stuck (e.g.
-        # a genuinely hung subprocess that doesn't die even to SIGKILL),
-        # which is exactly the case force_reset() below exists to break out
-        # of -- otherwise every job after that point queues up behind the
-        # lock forever and the worker reports "busy" indefinitely with no
-        # way for a job_id-keyed cancel to ever reach it.
         self.job_lock_wait_timeout_seconds = CONFIG.get("cancellation", {}).get(
             "job_lock_wait_timeout_seconds", 30)
 
@@ -1190,6 +1171,9 @@ class PersistentRunner:
         """(Re)spawns the subprocess and blocks until it reports the model
         loaded (or failed to load). Raises RuntimeError on load failure."""
         with self._state_lock:
+            env = dict(os.environ)
+            if self.gpu_id is not None:
+                env["CUDA_VISIBLE_DEVICES"] = str(self.gpu_id)
             self.proc = subprocess.Popen(
                 [sys.executable, _RUNNER_SCRIPT_PATH],
                 stdin=subprocess.PIPE,
@@ -1197,22 +1181,24 @@ class PersistentRunner:
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                env=env,
             )
             self._kill_flag = False
             self._current_job_id = None
             proc = self.proc
             self._stderr_buffer = collections.deque(maxlen=1000)
 
-            def _drain_stderr(stderr_pipe, buffer):
+            def _drain_stderr(stderr_pipe, buffer, prefix):
                 try:
                     for line in stderr_pipe:
                         buffer.append(line.rstrip())
-                        logger.info("[runner-stderr] %s", line.rstrip())
+                        logger.info(f"[{prefix}] %s", line.rstrip())
                 except Exception:
                     pass
 
+            prefix = f"runner-gpu{self.gpu_id}-stderr" if self.gpu_id is not None else "runner-stderr"
             self._stderr_thread = threading.Thread(
-                target=_drain_stderr, args=(proc.stderr, self._stderr_buffer), daemon=True
+                target=_drain_stderr, args=(proc.stderr, self._stderr_buffer, prefix), daemon=True
             )
             self._stderr_thread.start()
 
@@ -1224,13 +1210,9 @@ class PersistentRunner:
             "n_batch": MODELS.n_batch,
             "n_threads": MODELS.n_threads,
             "n_gpu_layers": MODELS.n_gpu_layers,
-            "tensor_split": MODELS.tensor_split,
+            "tensor_split": [1.0] if self.gpu_id is not None else MODELS.tensor_split,
             "split_mode": MODELS.split_mode,
             "flash_attn": MODELS.flash_attn,
-            # Mirrors ENABLE_EMBEDDINGS -- must be set at load time (llama.cpp
-            # needs a different compute graph for embedding output), so
-            # every (re)spawn of the runner subprocess needs to pass it, not
-            # just the initial one.
             "embedding": ENABLE_EMBEDDINGS,
             # The startup probe's n_ctx can go stale by the time a per-job
             # runner actually allocates its own llama_context (VRAM
@@ -1584,7 +1566,107 @@ class PersistentRunner:
             self.job_lock.release()
 
 
-RUNNER = PersistentRunner()
+class DualGpuEmbeddingPool:
+    """Manages parallel embedding runners across multiple GPUs (GPU 0 & GPU 1).
+    Used when ENABLE_EMBEDDINGS=1 and GPU_COUNT >= 2."""
+
+    def __init__(self, gpu_count: int = 2):
+        self.gpu_count = max(1, gpu_count)
+        self.runners = [PersistentRunner(gpu_id=i) for i in range(self.gpu_count)]
+
+    def start(self) -> None:
+        def _start_runner(r: PersistentRunner):
+            r.start()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.gpu_count) as executor:
+            futures = [executor.submit(_start_runner, r) for r in self.runners]
+            for f in concurrent.futures.as_completed(futures):
+                f.result()
+
+    def run_job(self, job_id: str, job_dict: dict, on_token=None) -> dict:
+        if job_dict.get("kind") != "embeddings":
+            return self.runners[0].run_job(job_id, job_dict, on_token=on_token)
+
+        raw_inputs = job_dict.get("input") or []
+        inputs = [raw_inputs] if isinstance(raw_inputs, str) else list(raw_inputs)
+        N = len(inputs)
+
+        if N == 0:
+            return {"result": {"embeddings": [], "usage": {"prompt_tokens": 0, "total_tokens": 0}}}
+
+        if N == 1 or self.gpu_count == 1:
+            return self.runners[0].run_job(job_id, job_dict, on_token=on_token)
+
+        # Partition inputs across active GPU runners
+        partitions = [[] for _ in range(self.gpu_count)]
+        for i, inp in enumerate(inputs):
+            partitions[i % self.gpu_count].append(inp)
+
+        def _run_part(runner_idx: int, part_inputs: list):
+            if not part_inputs:
+                return {"result": {"embeddings": [], "usage": {"prompt_tokens": 0}}}
+            part_dict = {**job_dict, "input": part_inputs}
+            part_job_id = f"{job_id}-gpu{runner_idx}"
+            return self.runners[runner_idx].run_job(part_job_id, part_dict, on_token=on_token)
+
+        outcomes = [None] * self.gpu_count
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.gpu_count) as executor:
+            futures = {
+                executor.submit(_run_part, i, partitions[i]): i
+                for i in range(self.gpu_count)
+                if partitions[i]
+            }
+            for f in concurrent.futures.as_completed(futures):
+                idx = futures[f]
+                outcomes[idx] = f.result()
+
+        for outcome in outcomes:
+            if outcome and "error" in outcome:
+                return outcome
+
+        part_vectors = [outcome["result"]["embeddings"] for outcome in outcomes if outcome]
+        part_pointers = [0] * len(part_vectors)
+
+        combined_vectors = []
+        total_prompt_tokens = 0
+
+        for outcome in outcomes:
+            if outcome:
+                usage = outcome.get("result", {}).get("usage", {})
+                total_prompt_tokens += usage.get("prompt_tokens", usage.get("total_tokens", 0))
+
+        for i in range(N):
+            part_idx = i % self.gpu_count
+            vec = part_vectors[part_idx][part_pointers[part_idx]]
+            part_pointers[part_idx] += 1
+            combined_vectors.append(vec)
+
+        return {
+            "result": {
+                "embeddings": combined_vectors,
+                "usage": {
+                    "prompt_tokens": total_prompt_tokens,
+                    "total_tokens": total_prompt_tokens,
+                },
+            }
+        }
+
+    def cancel_current_job(self, job_id: str) -> bool:
+        cancelled = False
+        for r in self.runners:
+            if r.cancel_current_job(job_id) or r.cancel_current_job(f"{job_id}-gpu0") or r.cancel_current_job(f"{job_id}-gpu1"):
+                cancelled = True
+        return cancelled
+
+    def force_reset(self, reason: str = "force_reset") -> None:
+        for r in self.runners:
+            r.force_reset(reason)
+
+
+if ENABLE_EMBEDDINGS and GPU_COUNT >= 2:
+    RUNNER = DualGpuEmbeddingPool(gpu_count=min(GPU_COUNT, 2))
+else:
+    RUNNER = PersistentRunner()
 
 
 def cancel_job(job_id: str) -> bool:
