@@ -1792,6 +1792,8 @@ def build_gen_kwargs(payload: dict) -> dict:
         gen_kwargs["tool_choice"] = params["tool_choice"]
     if params.get("parallel_tool_calls") is not None:
         gen_kwargs["parallel_tool_calls"] = params["parallel_tool_calls"]
+    if params.get("enable_thinking") is not None:
+        gen_kwargs["enable_thinking"] = params["enable_thinking"]
     return gen_kwargs
 
 

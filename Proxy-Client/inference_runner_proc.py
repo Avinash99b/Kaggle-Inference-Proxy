@@ -1140,43 +1140,6 @@ def _truncate_messages_to_fit(llm, messages: list, max_prompt_tokens: int,
     return best, dropped
 
 
-RAW_RESPONSE_LOG_PATH = os.environ.get("RAW_RESPONSE_LOG_PATH", "qwen_response_tokens.log")
-
-
-def _log_raw_request_response(job: dict, raw_response: str) -> None:
-    """Logs exact raw response tokens without any parsing or transformation.
-    Line 1: Request payload / info
-    Line 2: Response model name and exact raw response tokens
-    Line 3: (blank line gap)
-    """
-    try:
-        model_name = MODEL_PATH or os.environ.get("TARGET_MODEL_REPO", "unknown_model")
-        req_summary = {
-            "job_id": job.get("job_id"),
-            "kind": job.get("kind"),
-            "model": model_name,
-            "messages": job.get("messages"),
-            "prompt": job.get("prompt"),
-            "tools": job.get("tools"),
-            "tool_choice": job.get("tool_choice"),
-        }
-        req_summary = {k: v for k, v in req_summary.items() if v is not None}
-
-        req_line = json.dumps(req_summary, ensure_ascii=False)
-        resp_obj = {
-            "model": model_name,
-            "raw_response_tokens": raw_response,
-        }
-        resp_line = json.dumps(resp_obj, ensure_ascii=False)
-
-        with open(RAW_RESPONSE_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(f"{req_line}\n{resp_line}\n\n")
-
-        logger.info("job %s: logged raw response tokens to '%s'", job.get("job_id"), RAW_RESPONSE_LOG_PATH)
-    except Exception as e:
-        logger.warning("Failed to write raw response tokens log: %s", e)
-
-
 def run_job(llm, job: dict, job_id: str) -> None:
     kind = job["kind"]
 
@@ -1205,6 +1168,8 @@ def run_job(llm, job: dict, job_id: str) -> None:
     )
     if job.get("seed") is not None:
         gen_kwargs["seed"] = job["seed"]
+    if job.get("enable_thinking") is not None:
+        gen_kwargs["enable_thinking"] = job["enable_thinking"]
 
     if kind == "chat":
         messages = _sanitize_messages_for_template(job["messages"])
@@ -1300,8 +1265,6 @@ def run_job(llm, job: dict, job_id: str) -> None:
             # with content=None -- prefer those directly; otherwise fall back
             # to the text-based parser registry (auto/none modes).
             structured_tc = _structured_tool_calls_from_choice(choice)
-            raw_resp_str = raw_text if raw_text else (json.dumps(structured_tc, ensure_ascii=False) if structured_tc else "")
-            _log_raw_request_response(job, raw_resp_str)
             if structured_tc:
                 logger.info(
                     "job %s: llama-cpp-python returned structured tool call(s) directly "
@@ -1327,7 +1290,6 @@ def run_job(llm, job: dict, job_id: str) -> None:
             out = llm(prompt=job["prompt"], **gen_kwargs)
             choice = out["choices"][0]
             text = choice["text"]
-            _log_raw_request_response(job, text)
             finish_reason = choice.get("finish_reason", "stop")
             result = {
                 "text": text,
@@ -1340,7 +1302,6 @@ def run_job(llm, job: dict, job_id: str) -> None:
     completion_tokens = 0
     all_tool_calls = []
     structured_streamed_tc = {}
-    raw_stream_chunks = []
     if kind == "chat":
         gen = llm.create_chat_completion(stream=True, **chat_kwargs)
 
@@ -1361,7 +1322,6 @@ def run_job(llm, job: dict, job_id: str) -> None:
 
             if text:
                 completion_tokens += 1
-                raw_stream_chunks.append(text)
 
             # If llama-cpp-python is streaming a FORCED tool call it emits
             # delta.tool_calls (with a JSON-grammar-constrained arguments
@@ -1458,7 +1418,6 @@ def run_job(llm, job: dict, job_id: str) -> None:
             finish_reason = choice.get("finish_reason")
             if text:
                 completion_tokens += 1
-                raw_stream_chunks.append(text)
             if text or finish_reason:
                 _emit(
                     {
@@ -1468,11 +1427,6 @@ def run_job(llm, job: dict, job_id: str) -> None:
                         "finish_reason": finish_reason,
                     }
                 )
-
-    raw_stream_res = "".join(raw_stream_chunks)
-    if not raw_stream_res and structured_streamed_tc:
-        raw_stream_res = json.dumps(structured_streamed_tc, ensure_ascii=False)
-    _log_raw_request_response(job, raw_stream_res)
 
     logger.debug(
         "job %s finished streaming, completion_tokens=%d", job_id, completion_tokens
