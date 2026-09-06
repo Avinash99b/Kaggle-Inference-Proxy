@@ -1783,6 +1783,8 @@ def build_gen_kwargs(payload: dict) -> dict:
         stop=params.get("stop"),
         presence_penalty=params.get("presence_penalty", 0.0),
         frequency_penalty=params.get("frequency_penalty", 0.0),
+        reasoning_effort=params.get("reasoning_effort", "none"),
+        enable_thinking=params.get("enable_thinking", False),
     )
     if params.get("seed") is not None:
         gen_kwargs["seed"] = params["seed"]
@@ -1792,8 +1794,6 @@ def build_gen_kwargs(payload: dict) -> dict:
         gen_kwargs["tool_choice"] = params["tool_choice"]
     if params.get("parallel_tool_calls") is not None:
         gen_kwargs["parallel_tool_calls"] = params["parallel_tool_calls"]
-    if params.get("enable_thinking") is not None:
-        gen_kwargs["enable_thinking"] = params["enable_thinking"]
     return gen_kwargs
 
 
@@ -1982,13 +1982,24 @@ def run_inference(payload: dict, job_id: str) -> dict:
         return {"error": f"model_not_available: this worker only serves '{MODELS.target_model_id}' "
                           f"(requested '{requested_model}')"}
 
-    if MODELS.current_local_path is None or MODELS.n_ctx is None:
-        return {"error": "model_load_failed: model is not loaded"}
-
     _log_request_diff(payload)
 
     gen_kwargs = build_gen_kwargs(payload)
     job_dict = _build_runner_job_dict(payload, gen_kwargs)
+
+    logger.info(
+        "Job %s (%s, stream=%s, tools=%s, reasoning_effort=%s, enable_thinking=%s, max_tokens=%s, temp=%s, top_p=%s) starting for '%s'",
+        job_id,
+        payload.get("kind"),
+        payload.get("stream"),
+        bool(gen_kwargs.get("tools")),
+        gen_kwargs.get("reasoning_effort", "unspecified"),
+        gen_kwargs.get("enable_thinking", "default"),
+        gen_kwargs.get("max_tokens", "unlimited"),
+        gen_kwargs.get("temperature", 0.8),
+        gen_kwargs.get("top_p", 0.95),
+        requested_model,
+    )
 
     MODELS.status = "busy"
     start = time.time()

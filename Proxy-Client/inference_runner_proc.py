@@ -1168,6 +1168,8 @@ def run_job(llm, job: dict, job_id: str) -> None:
     )
     if job.get("seed") is not None:
         gen_kwargs["seed"] = job["seed"]
+    if job.get("reasoning_effort") is not None:
+        gen_kwargs["reasoning_effort"] = job["reasoning_effort"]
     if job.get("enable_thinking") is not None:
         gen_kwargs["enable_thinking"] = job["enable_thinking"]
 
@@ -1221,6 +1223,8 @@ def run_job(llm, job: dict, job_id: str) -> None:
             "messages": truncated,
             **gen_kwargs,
         }
+        enable_thinking = chat_kwargs.pop("enable_thinking", False)
+        reasoning_effort = chat_kwargs.pop("reasoning_effort", None)
         # Clamp the generation cap to what we actually reserved, so a client
         # that asked for 32k output tokens against a 32768 window can't push
         # the KV cache past the edge and get clipped mid-stream anyway.
@@ -1253,13 +1257,25 @@ def run_job(llm, job: dict, job_id: str) -> None:
                 gen_kwargs.get("max_tokens"),
             )
             _t0 = time.time()
-            out = llm.create_chat_completion(**chat_kwargs)
+            if enable_thinking is not None:
+                chat_kwargs["enable_thinking"] = enable_thinking
+            handler = (
+                llm.chat_handler
+                or llm._chat_handlers.get(llm.chat_format)
+                or getattr(llm, "create_chat_completion", None)
+            )
+            if handler and handler != llm.create_chat_completion:
+                out = handler(llama=llm, **chat_kwargs)
+            else:
+                out = llm.create_chat_completion(**chat_kwargs)
             logger.info(
                 "job %s: create_chat_completion returned after %.1fs",
                 job_id, time.time() - _t0,
             )
             choice = out["choices"][0]
             raw_text = _message_content_from_choice(choice)
+            if raw_text and "</think>" in raw_text and not raw_text.lstrip().startswith("<think>"):
+                raw_text = "<think>\n" + raw_text
             # When llama-cpp-python was forced (via tool_choice=<dict>) it
             # generates the call itself and returns structured message.tool_calls
             # with content=None -- prefer those directly; otherwise fall back
@@ -1303,7 +1319,17 @@ def run_job(llm, job: dict, job_id: str) -> None:
     all_tool_calls = []
     structured_streamed_tc = {}
     if kind == "chat":
-        gen = llm.create_chat_completion(stream=True, **chat_kwargs)
+        if enable_thinking is not None:
+            chat_kwargs["enable_thinking"] = enable_thinking
+        handler = (
+            llm.chat_handler
+            or llm._chat_handlers.get(llm.chat_format)
+            or getattr(llm, "create_chat_completion", None)
+        )
+        if handler and handler != llm.create_chat_completion:
+            gen = handler(llama=llm, stream=True, **chat_kwargs)
+        else:
+            gen = llm.create_chat_completion(stream=True, **chat_kwargs)
 
         # Initialize streaming tool call parser if tool calling is requested
         streaming_parser = None
@@ -1314,6 +1340,9 @@ def run_job(llm, job: dict, job_id: str) -> None:
         # (produced when tool_choice forces a specific function). Keyed by
         # tool index -> {id, name, arguments}; initialized before the loop
         # in run_job so the shared done-result path can merge it.
+        model_template = getattr(llm, "metadata", {}).get("tokenizer.chat_template", "") or ""
+        model_uses_think = "<think>" in model_template
+        emitted_think_prefix = False
         for chunk in gen:
             choice = chunk["choices"][0]
             delta = choice.get("delta", {}) or {}
@@ -1322,6 +1351,17 @@ def run_job(llm, job: dict, job_id: str) -> None:
 
             if text:
                 completion_tokens += 1
+                if not emitted_think_prefix:
+                    emitted_think_prefix = True
+                    if model_uses_think and enable_thinking and not text.lstrip().startswith("<think>"):
+                        _emit(
+                            {
+                                "type": "token",
+                                "job_id": job_id,
+                                "delta": "<think>\n",
+                                "finish_reason": None,
+                            }
+                        )
 
             # If llama-cpp-python is streaming a FORCED tool call it emits
             # delta.tool_calls (with a JSON-grammar-constrained arguments
@@ -1719,8 +1759,16 @@ def main() -> None:
         job_id = req.get("job_id", "")
         job = req.get("job", {})
         logger.info(
-            "job %s: received by runner subprocess (kind=%s, stream=%s, tools=%s)",
-            job_id, job.get("kind"), job.get("stream"), bool(job.get("tools")),
+            "job %s: received by runner subprocess (kind=%s, stream=%s, tools=%s, reasoning_effort=%s, enable_thinking=%s, max_tokens=%s, temp=%s, top_p=%s)",
+            job_id,
+            job.get("kind"),
+            job.get("stream"),
+            bool(job.get("tools")),
+            job.get("reasoning_effort", "unspecified"),
+            job.get("enable_thinking", "default"),
+            job.get("max_tokens", "unlimited"),
+            job.get("temperature", 0.8),
+            job.get("top_p", 0.95),
         )
         try:
             run_job(llm, job, job_id)

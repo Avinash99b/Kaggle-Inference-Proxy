@@ -1818,8 +1818,9 @@ def normalize_generation_params(body: dict) -> dict:
             max_tokens = value
             break
 
-    reasoning_effort = body.get("reasoning_effort")
-    if reasoning_effort in ("none", "disabled", "off"):
+    reasoning_effort = str(body.get("reasoning_effort", "none")).lower().strip()
+    if reasoning_effort in ("none", "disabled", "off", "false"):
+        reasoning_effort = "none"
         enable_thinking = False
     elif reasoning_effort == "low":
         enable_thinking = True
@@ -1829,27 +1830,12 @@ def normalize_generation_params(body: dict) -> dict:
         enable_thinking = True
         if max_tokens is None:
             max_tokens = 4096
-    elif reasoning_effort == "high":
+    elif reasoning_effort in ("high", "on", "true", "enabled"):
+        reasoning_effort = "high"
         enable_thinking = True
-
-    enable_thinking_param = None
-    if "enable_thinking" in body:
-        enable_thinking_param = bool(body["enable_thinking"])
-    elif isinstance(body.get("extra_body"), dict) and "enable_thinking" in body["extra_body"]:
-        enable_thinking_param = bool(body["extra_body"]["enable_thinking"])
-    elif isinstance(body.get("chat_template_kwargs"), dict) and "enable_thinking" in body["chat_template_kwargs"]:
-        enable_thinking_param = bool(body["chat_template_kwargs"]["enable_thinking"])
-    elif isinstance(body.get("thinking"), dict):
-        thinking_type = body["thinking"].get("type")
-        if thinking_type in ("disabled", "off", False):
-            enable_thinking_param = False
-        elif thinking_type in ("enabled", "on", True):
-            enable_thinking_param = True
-    elif body.get("thinking") in (False, "disabled", "off"):
-        enable_thinking_param = False
-
-    if enable_thinking_param is not None:
-        enable_thinking = enable_thinking_param
+    else:
+        reasoning_effort = "none"
+        enable_thinking = False
 
     res = {
         "temperature": body.get("temperature", 0.8),
@@ -1859,9 +1845,9 @@ def normalize_generation_params(body: dict) -> dict:
         "presence_penalty": body.get("presence_penalty", 0.0),
         "frequency_penalty": body.get("frequency_penalty", 0.0),
         "seed": body.get("seed"),
+        "reasoning_effort": reasoning_effort,
+        "enable_thinking": enable_thinking,
     }
-    if enable_thinking is not None:
-        res["enable_thinking"] = enable_thinking
     if "tools" in body:
         res["tools"] = body["tools"]
     if "tool_choice" in body:
