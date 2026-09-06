@@ -136,6 +136,7 @@ DEFAULT_CONFIG = {
     "port": 8000,
     "client_api_keys": ["sk-your-api-key-here"],
     "worker_shared_secret": "change-me-worker-secret",
+    "orchestrator_api_shared_secret": "",
     "max_queue_size_per_worker": 100,
     "request_timeout_seconds": 300,
     "long_poll_timeout_seconds": 40,
@@ -349,6 +350,39 @@ def _constant_time_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+def _get_orchestrator_api_secret_fallback() -> str:
+    """Helper to load orchestrator_api_shared_secret from environment or config file if present."""
+    raw_env = os.environ.get("ORCHESTRATOR_CONFIG")
+    if raw_env:
+        try:
+            decoded = base64.b64decode(raw_env, validate=True).decode("utf-8")
+            data = json.loads(decoded)
+            secret = data.get("orchestrator_api_shared_secret")
+            if secret:
+                return secret
+        except Exception:
+            pass
+
+    candidate_paths = [
+        os.environ.get("ORCHESTRATOR_CONFIG_PATH"),
+        "/app/orchestrator_config.json",
+        "orchestrator_config.json",
+        "Orchestrator/orchestrator_config.json",
+        "../Orchestrator/orchestrator_config.json",
+    ]
+    for p in candidate_paths:
+        if p and os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    secret = data.get("orchestrator_api_shared_secret")
+                    if secret:
+                        return secret
+            except Exception:
+                pass
+    return ""
+
+
 def require_proxy_shared_secret(
     request: Request,
     authorization: Optional[str] = Header(default=None),
@@ -357,11 +391,18 @@ def require_proxy_shared_secret(
     FastAPI dependency enforcing shared secret or client API key authentication
     on dashboard and admin endpoints (/kill-all, /worker/.../kill, /worker/.../set-context, etc.).
     Supports Bearer token, Basic Auth, '?secret=' query param, and 'orch_secret' cookie.
+    Accepts orchestrator_api_shared_secret as well as worker_shared_secret.
     """
     worker_secret = CONFIG.get("worker_shared_secret", "")
+    orch_secret = CONFIG.get("orchestrator_api_shared_secret", "")
+    if not orch_secret:
+        orch_secret = _get_orchestrator_api_secret_fallback()
+
     client_keys = CONFIG.get("client_api_keys", [])
 
     valid_secrets = set()
+    if orch_secret:
+        valid_secrets.add(orch_secret)
     if worker_secret:
         valid_secrets.add(worker_secret)
     for k in client_keys:
