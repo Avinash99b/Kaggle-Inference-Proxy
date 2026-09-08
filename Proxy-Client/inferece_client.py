@@ -204,6 +204,9 @@ DEFAULT_CONFIG = {
         "n_batch": 1024,
         "n_threads": 0,
         "n_gpu_layers": -1,
+        "force_cublas": True,
+        "offload_kqv": True,
+        "use_mmap": True,
     },
     "cancellation": {
         # How long to wait for a subprocess to exit gracefully (SIGTERM)
@@ -824,6 +827,9 @@ class ModelManager:
         self.tensor_split: Optional[List[float]] = None
         self.split_mode: Optional[int] = None
         self.flash_attn: bool = True
+        self.force_cublas: bool = True
+        self.offload_kqv: bool = True
+        self.use_mmap: bool = True
 
     def _remote_file_size(self, repo: str, filename: str, token: Optional[str]) -> Optional[int]:
         try:
@@ -885,7 +891,9 @@ class ModelManager:
                          n_threads: int, attempt_dual: bool,
                          preferred_split_mode: Optional[int] = None,
                          flash_attn: bool = True,
-                         tensor_split: Optional[List[float]] = None) -> None:
+                         tensor_split: Optional[List[float]] = None,
+                         offload_kqv: bool = True,
+                         use_mmap: bool = True) -> None:
         """Loads the model in-process JUST to validate that these settings
         actually work (VRAM fits, no OOM), then immediately releases it.
         The real inference calls happen in a persistent child process via
@@ -900,6 +908,8 @@ class ModelManager:
             n_threads=n_threads,
             n_gpu_layers=n_gpu_layers,
             flash_attn=flash_attn,
+            offload_kqv=offload_kqv,
+            use_mmap=use_mmap,
             # Match whatever the real per-job runner subprocess will load
             # with (see PersistentRunner.start()'s load_req) -- embedding
             # output changes the compute graph enough that a probe done
@@ -974,6 +984,13 @@ class ModelManager:
             n_batch = gpu_cfg.get("n_batch", 1024)
             n_threads = gpu_cfg.get("n_threads", 0) or os.cpu_count() or 4
             flash_attn = bool(gpu_cfg.get("flash_attn", True))
+            force_cublas = bool(gpu_cfg.get("force_cublas", True))
+            offload_kqv = bool(gpu_cfg.get("offload_kqv", True))
+            use_mmap = bool(gpu_cfg.get("use_mmap", True))
+            if force_cublas:
+                os.environ["GGML_CUDA_FORCE_CUBLAS"] = "1"
+            else:
+                os.environ["GGML_CUDA_FORCE_CUBLAS"] = "0"
             configured_tensor_split = gpu_cfg.get("tensor_split")
 
             # Probe GGUF metadata
@@ -1044,7 +1061,8 @@ class ModelManager:
 
                     self._try_load_probe(n_ctx, n_gpu_layers, n_batch, n_threads,
                                          attempt_dual, configured_split_mode,
-                                         flash_attn, configured_tensor_split)
+                                         flash_attn, configured_tensor_split,
+                                         offload_kqv, use_mmap)
 
                     # Success! Store resolved settings for per-job runners.
                     self.n_ctx = n_ctx
@@ -1052,6 +1070,9 @@ class ModelManager:
                     self.n_batch = n_batch
                     self.n_threads = n_threads
                     self.flash_attn = flash_attn
+                    self.force_cublas = force_cublas
+                    self.offload_kqv = offload_kqv
+                    self.use_mmap = use_mmap
                     self.status = "idle"
                     gpu_stats = aggregate_gpu_stats()
                     logger.info("✓ Verified '%s' loads with n_ctx=%d. GPU: %.1f/%.1f GB used "
@@ -1213,6 +1234,9 @@ class PersistentRunner:
             "tensor_split": [1.0] if self.gpu_id is not None else MODELS.tensor_split,
             "split_mode": MODELS.split_mode,
             "flash_attn": MODELS.flash_attn,
+            "force_cublas": getattr(MODELS, "force_cublas", True),
+            "offload_kqv": getattr(MODELS, "offload_kqv", True),
+            "use_mmap": getattr(MODELS, "use_mmap", True),
             "embedding": ENABLE_EMBEDDINGS,
             # The startup probe's n_ctx can go stale by the time a per-job
             # runner actually allocates its own llama_context (VRAM

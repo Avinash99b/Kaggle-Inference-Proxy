@@ -1612,6 +1612,13 @@ def main() -> None:
     tensor_split = load_req.get("tensor_split")
     split_mode = load_req.get("split_mode")
     flash_attn = bool(load_req.get("flash_attn", True))
+    force_cublas = bool(load_req.get("force_cublas", True))
+    offload_kqv = bool(load_req.get("offload_kqv", True))
+    use_mmap = bool(load_req.get("use_mmap", True))
+    if force_cublas:
+        os.environ["GGML_CUDA_FORCE_CUBLAS"] = "1"
+    else:
+        os.environ["GGML_CUDA_FORCE_CUBLAS"] = "0"
     # Must be set at load time -- llama.cpp builds a different compute
     # graph/pooling head for embedding output. A model loaded with
     # embedding=False can still run chat/completion jobs fine, but any
@@ -1675,6 +1682,8 @@ def main() -> None:
                 n_threads=n_threads,
                 n_gpu_layers=n_gpu_layers,
                 flash_attn=flash_attn,
+                offload_kqv=offload_kqv,
+                use_mmap=use_mmap,
                 embedding=embedding,
                 chat_format=chat_format,
                 # verbose=True makes llama-cpp-python print its KV-cache
@@ -1701,6 +1710,9 @@ def main() -> None:
                         "tensor_split": tensor_split,
                         "split_mode": split_mode,
                         "flash_attn": flash_attn,
+                        "force_cublas": force_cublas,
+                        "offload_kqv": offload_kqv,
+                        "use_mmap": use_mmap,
                         "embedding": embedding,
                         "chat_format": chat_format,
                         "verbose": True,

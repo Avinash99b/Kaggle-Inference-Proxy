@@ -365,6 +365,15 @@ components:
             flash_attn:
               type: boolean
               description: Enable llama.cpp flash attention (small decode boost; requires CUDA build).
+            force_cublas:
+              type: boolean
+              description: Force CUBLAS (GGML_CUDA_FORCE_CUBLAS=1) when loading model in llama-cpp.
+            offload_kqv:
+              type: boolean
+              description: Offload KV cache and KQV tensors to GPU (offload_kqv=True).
+            use_mmap:
+              type: boolean
+              description: Use mmap for model loading (use_mmap=True).
             n_ctx:
               type:
               - integer

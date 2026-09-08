@@ -1622,6 +1622,8 @@ class NotebookGenerator:
             )
 
         enable_emb = "1" if (deployment.config and deployment.config.get("enable_embeddings")) else "0"
+        gpu_cfg = (deployment.config or {}).get("gpu", {})
+        force_cublas = "0" if (isinstance(gpu_cfg, dict) and gpu_cfg.get("force_cublas") is False) else "1"
 
         config_cell_text = (
             "import os\n"
@@ -1632,6 +1634,7 @@ class NotebookGenerator:
             f"WORKER_SECRET = \"{config.proxy_shared_secret}\"\n"
             f"HF_TOKEN = \"{config.hf_token or ''}\"\n"
             f"ENABLE_EMBEDDINGS = \"{enable_emb}\"\n"
+            f"GGML_CUDA_FORCE_CUBLAS = \"{force_cublas}\"\n"
             "os.environ.update({\n"
             "    \"TARGET_MODEL_REPO\": TARGET_MODEL_REPO,\n"
             "    \"PROXY_URL\": PROXY_URL,\n"
@@ -1640,6 +1643,7 @@ class NotebookGenerator:
             "    \"WORKER_SECRET\": WORKER_SECRET,\n"
             "    \"HUGGINGFACE_TOKEN\": HF_TOKEN,\n"
             "    \"ENABLE_EMBEDDINGS\": ENABLE_EMBEDDINGS,\n"
+            "    \"GGML_CUDA_FORCE_CUBLAS\": GGML_CUDA_FORCE_CUBLAS,\n"
             "})"
         )
 

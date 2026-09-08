@@ -22,6 +22,12 @@ export type DeploymentConfigGpu = {
   tensor_split?: number[] | null;
   /** Enable llama.cpp flash attention (small decode boost; requires CUDA build). */
   flash_attn?: boolean;
+  /** Force CUBLAS (GGML_CUDA_FORCE_CUBLAS=1) when loading model in llama-cpp. */
+  force_cublas?: boolean;
+  /** Offload KV cache and KQV tensors to GPU (offload_kqv=True). */
+  offload_kqv?: boolean;
+  /** Use mmap for model loading (use_mmap=True). */
+  use_mmap?: boolean;
   /** Context window size, or "max" to use the GGUF train context. */
   n_ctx?: number | string;
   /** Prompt batch size passed to llama.cpp (1024 measured best on dual-T4). */

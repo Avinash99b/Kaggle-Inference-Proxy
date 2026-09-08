@@ -27,6 +27,9 @@ export interface LlamaConfigState {
     attempt_dual_gpu_split: boolean;
     split_mode: 'tensor' | 'layer' | 'auto';
     flash_attn: boolean;
+    force_cublas: boolean;
+    offload_kqv: boolean;
+    use_mmap: boolean;
     n_ctx: string; // "max" or a number string
     n_batch: string;
     n_threads: string;
@@ -41,6 +44,9 @@ export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
     attempt_dual_gpu_split: true,
     split_mode: 'tensor',
     flash_attn: true,
+    force_cublas: true,
+    offload_kqv: true,
+    use_mmap: true,
     n_ctx: 'max',
     n_batch: '1024',
     n_threads: '0',
@@ -57,6 +63,9 @@ function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
       attempt_dual_gpu_split: gpu.attempt_dual_gpu_split ?? true,
       split_mode: gpu.split_mode ?? 'tensor',
       flash_attn: gpu.flash_attn ?? true,
+      force_cublas: gpu.force_cublas ?? true,
+      offload_kqv: gpu.offload_kqv ?? true,
+      use_mmap: gpu.use_mmap ?? true,
       n_ctx: gpu.n_ctx === undefined ? 'max' : String(gpu.n_ctx),
       n_batch: gpu.n_batch === undefined ? '1024' : String(gpu.n_batch),
       n_threads: gpu.n_threads === undefined ? '0' : String(gpu.n_threads),
@@ -76,6 +85,9 @@ export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig 
   if (state.gpu.attempt_dual_gpu_split !== true) gpu.attempt_dual_gpu_split = state.gpu.attempt_dual_gpu_split;
   if (state.gpu.split_mode !== 'tensor') gpu.split_mode = state.gpu.split_mode;
   if (state.gpu.flash_attn !== true) gpu.flash_attn = state.gpu.flash_attn;
+  if (state.gpu.force_cublas !== true) gpu.force_cublas = state.gpu.force_cublas;
+  if (state.gpu.offload_kqv !== true) gpu.offload_kqv = state.gpu.offload_kqv;
+  if (state.gpu.use_mmap !== true) gpu.use_mmap = state.gpu.use_mmap;
   if (state.gpu.n_ctx !== 'max') {
     const parsed = parseInt(state.gpu.n_ctx, 10);
     if (!Number.isNaN(parsed)) gpu.n_ctx = parsed;
@@ -236,6 +248,30 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
               checked={gpu.flash_attn}
               onCheckedChange={(v) => set({ flash_attn: v })}
               data-testid="switch-flash-attn"
+            />
+          </Row>
+
+          <Row label="Force CUBLAS" hint="GGML_CUDA_FORCE_CUBLAS=1">
+            <Switch
+              checked={gpu.force_cublas}
+              onCheckedChange={(v) => set({ force_cublas: v })}
+              data-testid="switch-force-cublas"
+            />
+          </Row>
+
+          <Row label="Offload KQV" hint="offload_kqv=True">
+            <Switch
+              checked={gpu.offload_kqv}
+              onCheckedChange={(v) => set({ offload_kqv: v })}
+              data-testid="switch-offload-kqv"
+            />
+          </Row>
+
+          <Row label="Use mmap" hint="use_mmap=True">
+            <Switch
+              checked={gpu.use_mmap}
+              onCheckedChange={(v) => set({ use_mmap: v })}
+              data-testid="switch-use-mmap"
             />
           </Row>
 
