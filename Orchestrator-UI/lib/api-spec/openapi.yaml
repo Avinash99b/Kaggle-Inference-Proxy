@@ -388,6 +388,31 @@ components:
             n_gpu_layers:
               type: integer
               description: Number of layers to offload to GPU (-1 = all).
+            cache_type_k:
+              type:
+              - string
+              - 'null'
+              enum:
+              - q8_0
+              - q4_0
+              - null
+              description: >
+                TurboQuant KV cache quantization for K tensors.  null = disabled
+                (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4%
+                TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on
+                T4 (26% TPS penalty due to dequantization overhead on Turing
+                CUDA cores).
+            cache_type_v:
+              type:
+              - string
+              - 'null'
+              enum:
+              - q8_0
+              - q4_0
+              - null
+              description: >
+                TurboQuant KV cache quantization for V tensors.  Should normally
+                match cache_type_k.  null = disabled (FP16 default).
         vram_management:
           type: object
           description: VRAM / context-shrink safety knobs.

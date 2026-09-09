@@ -12,6 +12,8 @@ export * from './deployment';
 export * from './deploymentConfig';
 export * from './deploymentConfigDefaultGeneration';
 export * from './deploymentConfigGpu';
+export * from './deploymentConfigGpuCacheTypeK';
+export * from './deploymentConfigGpuCacheTypeV';
 export * from './deploymentConfigGpuSplitMode';
 export * from './deploymentConfigVramManagement';
 export * from './deploymentInput';

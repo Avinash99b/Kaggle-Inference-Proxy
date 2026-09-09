@@ -64,6 +64,30 @@ export const DeploymentConfigGpuSplitMode = {
 } as const;
 
 /**
+ * TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
+ * @nullable
+ */
+export type DeploymentConfigGpuCacheTypeK = typeof DeploymentConfigGpuCacheTypeK[keyof typeof DeploymentConfigGpuCacheTypeK] | null;
+
+
+export const DeploymentConfigGpuCacheTypeK = {
+  q8_0: 'q8_0',
+  q4_0: 'q4_0',
+} as const;
+
+/**
+ * TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).
+ * @nullable
+ */
+export type DeploymentConfigGpuCacheTypeV = typeof DeploymentConfigGpuCacheTypeV[keyof typeof DeploymentConfigGpuCacheTypeV] | null;
+
+
+export const DeploymentConfigGpuCacheTypeV = {
+  q8_0: 'q8_0',
+  q4_0: 'q4_0',
+} as const;
+
+/**
  * llama.cpp / GPU load settings.
  */
 export type DeploymentConfigGpu = {
@@ -92,6 +116,16 @@ export type DeploymentConfigGpu = {
   n_threads?: number;
   /** Number of layers to offload to GPU (-1 = all). */
   n_gpu_layers?: number;
+  /**
+     * TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
+     * @nullable
+     */
+  cache_type_k?: DeploymentConfigGpuCacheTypeK;
+  /**
+     * TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).
+     * @nullable
+     */
+  cache_type_v?: DeploymentConfigGpuCacheTypeV;
 };
 
 /**

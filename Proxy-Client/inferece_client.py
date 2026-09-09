@@ -207,6 +207,17 @@ DEFAULT_CONFIG = {
         "force_cublas": True,
         "offload_kqv": True,
         "use_mmap": True,
+        # TurboQuant KV cache quantization: None = disabled (uses default
+        # FP16 KV cache).  When set, both type_k and type_v are passed
+        # directly to llama-cpp-python's Llama() constructor, which accepts
+        # GGML type enum ints.  Common useful values on Turing (T4) GPUs:
+        #   None  → FP16 (default, best TPS, highest VRAM)
+        #   "q8_0" → 8-bit quantised KV (saves ~50% KV VRAM but -26% TPS on T4)
+        #   "q4_0" → 4-bit quantised KV (saves ~75% KV VRAM, only -4% TPS on T4)
+        # See Phase 4 of the Qwen 3.6 35B benchmark for the micro-
+        # architectural explanation of why Q4_0 beats Q8_0 on Turing GPUs.
+        "cache_type_k": None,
+        "cache_type_v": None,
     },
     "cancellation": {
         # How long to wait for a subprocess to exit gracefully (SIGTERM)
@@ -689,14 +700,36 @@ def probe_gguf_hyperparams(model_path: str) -> Optional[dict]:
         gc.collect()
 
 
-def estimate_kv_bytes_per_token(hyper: dict, kv_dtype_bytes: int = 2) -> int:
+_KV_CACHE_TYPE_BYTES: dict = {
+    # Maps llama.cpp cache type name → effective bytes-per-element.
+    # FP16 is the default when cache_type_k / cache_type_v is None.
+    None: 2.0, "f16": 2.0, "fp16": 2.0,
+    "q8_0": 1.0,
+    "q4_0": 0.5, "q4_1": 0.5,
+}
+
+
+def _kv_bytes_per_element(cache_type: Optional[str]) -> float:
+    """Return per-element byte width for a KV cache quantization type."""
+    if cache_type is None:
+        return 2.0  # FP16 default
+    return _KV_CACHE_TYPE_BYTES.get(cache_type.lower().strip(), 2.0)
+
+
+def estimate_kv_bytes_per_token(hyper: dict, kv_dtype_bytes: int = 2,
+                                 cache_type_k: Optional[str] = None,
+                                 cache_type_v: Optional[str] = None) -> int:
     n_layer = hyper["n_layer"]
     n_embd = hyper["n_embd"]
     n_head = hyper["n_head"]
     n_head_kv = hyper.get("n_head_kv") or n_head
     head_dim = n_embd / n_head
     kv_embd = head_dim * n_head_kv
-    return int(n_layer * kv_embd * 2 * kv_dtype_bytes)
+    # When TurboQuant cache types are specified, use their effective byte
+    # widths instead of the legacy kv_dtype_bytes parameter.
+    k_bytes = _kv_bytes_per_element(cache_type_k) if cache_type_k else kv_dtype_bytes
+    v_bytes = _kv_bytes_per_element(cache_type_v) if cache_type_v else kv_dtype_bytes
+    return int(n_layer * kv_embd * (k_bytes + v_bytes))
 
 
 def resolve_desired_n_ctx(configured: Any, hyper: Optional[dict],
@@ -712,7 +745,9 @@ def resolve_desired_n_ctx(configured: Any, hyper: Optional[dict],
 
 def compute_dynamic_n_ctx(model_path: str, desired_n_ctx: int, n_gpu_layers: int,
                            n_batch: int, vram: VramManager, config: dict,
-                           hyper: Optional[dict] = None) -> int:
+                           hyper: Optional[dict] = None,
+                           cache_type_k: Optional[str] = None,
+                           cache_type_v: Optional[str] = None) -> int:
     if not vram.relevant_gpu_indices():
         return desired_n_ctx
 
@@ -728,7 +763,8 @@ def compute_dynamic_n_ctx(model_path: str, desired_n_ctx: int, n_gpu_layers: int
         n_layer = hyper["n_layer"]
         gpu_layers_used = n_layer if n_gpu_layers < 0 else min(n_gpu_layers, n_layer)
         weight_bytes = int(file_size * (gpu_layers_used / n_layer)) if n_layer else file_size
-        kv_per_token = estimate_kv_bytes_per_token(hyper)
+        kv_per_token = estimate_kv_bytes_per_token(hyper, cache_type_k=cache_type_k,
+                                                    cache_type_v=cache_type_v)
         n_ctx_cap = hyper.get("n_ctx_train") or desired_n_ctx
     else:
         weight_bytes = file_size
@@ -893,7 +929,9 @@ class ModelManager:
                          flash_attn: bool = True,
                          tensor_split: Optional[List[float]] = None,
                          offload_kqv: bool = True,
-                         use_mmap: bool = True) -> None:
+                         use_mmap: bool = True,
+                         cache_type_k: Optional[str] = None,
+                         cache_type_v: Optional[str] = None) -> None:
         """Loads the model in-process JUST to validate that these settings
         actually work (VRAM fits, no OOM), then immediately releases it.
         The real inference calls happen in a persistent child process via
@@ -918,6 +956,13 @@ class ModelManager:
             embedding=ENABLE_EMBEDDINGS,
             verbose=False,
         )
+        # TurboQuant KV cache quantization: pass type_k/type_v to
+        # llama-cpp-python so the probe allocates the exact same KV cache
+        # layout that the real runner subprocess will use.
+        if cache_type_k is not None:
+            kwargs["type_k"] = cache_type_k
+        if cache_type_v is not None:
+            kwargs["type_v"] = cache_type_v
         llm = None
         try:
             if attempt_dual:
@@ -987,6 +1032,12 @@ class ModelManager:
             force_cublas = bool(gpu_cfg.get("force_cublas", True))
             offload_kqv = bool(gpu_cfg.get("offload_kqv", True))
             use_mmap = bool(gpu_cfg.get("use_mmap", True))
+            # TurboQuant KV cache quantization: None = disabled (FP16 default).
+            cache_type_k = gpu_cfg.get("cache_type_k") or None
+            cache_type_v = gpu_cfg.get("cache_type_v") or None
+            if cache_type_k or cache_type_v:
+                logger.info("TurboQuant KV cache enabled: type_k=%s, type_v=%s",
+                            cache_type_k, cache_type_v)
             if force_cublas:
                 os.environ["GGML_CUDA_FORCE_CUBLAS"] = "1"
             else:
@@ -1010,7 +1061,9 @@ class ModelManager:
             n_ctx = desired_n_ctx
             if GPU_COUNT > 0:
                 n_ctx = compute_dynamic_n_ctx(model_path, desired_n_ctx, n_gpu_layers,
-                                            n_batch, self.vram, self.config, hyper=hyper)
+                                            n_batch, self.vram, self.config, hyper=hyper,
+                                            cache_type_k=cache_type_k,
+                                            cache_type_v=cache_type_v)
 
             # GPU split configuration
             attempt_dual = GPU_COUNT >= 2 and gpu_cfg.get("attempt_dual_gpu_split", True)
@@ -1062,7 +1115,8 @@ class ModelManager:
                     self._try_load_probe(n_ctx, n_gpu_layers, n_batch, n_threads,
                                          attempt_dual, configured_split_mode,
                                          flash_attn, configured_tensor_split,
-                                         offload_kqv, use_mmap)
+                                         offload_kqv, use_mmap,
+                                         cache_type_k, cache_type_v)
 
                     # Success! Store resolved settings for per-job runners.
                     self.n_ctx = n_ctx
@@ -1073,6 +1127,8 @@ class ModelManager:
                     self.force_cublas = force_cublas
                     self.offload_kqv = offload_kqv
                     self.use_mmap = use_mmap
+                    self.cache_type_k = cache_type_k
+                    self.cache_type_v = cache_type_v
                     self.status = "idle"
                     gpu_stats = aggregate_gpu_stats()
                     logger.info("✓ Verified '%s' loads with n_ctx=%d. GPU: %.1f/%.1f GB used "
@@ -1237,6 +1293,8 @@ class PersistentRunner:
             "force_cublas": getattr(MODELS, "force_cublas", True),
             "offload_kqv": getattr(MODELS, "offload_kqv", True),
             "use_mmap": getattr(MODELS, "use_mmap", True),
+            "cache_type_k": getattr(MODELS, "cache_type_k", None),
+            "cache_type_v": getattr(MODELS, "cache_type_v", None),
             "embedding": ENABLE_EMBEDDINGS,
             # The startup probe's n_ctx can go stale by the time a per-job
             # runner actually allocates its own llama_context (VRAM

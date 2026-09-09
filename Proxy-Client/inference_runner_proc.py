@@ -1625,6 +1625,11 @@ def main() -> None:
     # "embeddings" job against it will fail with a clear error from
     # run_embeddings_job() above rather than silently misbehaving.
     embedding = bool(load_req.get("embedding", False))
+    # TurboQuant KV cache quantization: when set, passes type_k / type_v
+    # directly to llama-cpp-python's Llama() constructor so the KV cache
+    # uses a quantised format (e.g. "q4_0", "q8_0") instead of default FP16.
+    cache_type_k = load_req.get("cache_type_k")  # None = FP16 default
+    cache_type_v = load_req.get("cache_type_v")  # None = FP16 default
     # Which chat template llama-cpp-python uses to render messages (and,
     # for some formats, tool definitions) into the model's expected
     # prompt shape. Default is None, NOT a model-family shorthand like
@@ -1698,6 +1703,14 @@ def main() -> None:
                 verbose=os.environ.get("LLAMA_CPP_VERBOSE", "1").strip().lower()
                 not in ("0", "false", "no"),
             )
+            # TurboQuant KV cache quantization: inject type_k / type_v into
+            # the Llama() kwargs only when explicitly configured (non-None),
+            # so the default FP16 KV cache is preserved when TurboQuant is
+            # disabled.
+            if cache_type_k is not None:
+                kwargs["type_k"] = cache_type_k
+            if cache_type_v is not None:
+                kwargs["type_v"] = cache_type_v
             logger.debug(
                 "Loading llama.cpp with config:\n%s",
                 json.dumps(
@@ -1715,6 +1728,8 @@ def main() -> None:
                         "use_mmap": use_mmap,
                         "embedding": embedding,
                         "chat_format": chat_format,
+                        "cache_type_k": cache_type_k,
+                        "cache_type_v": cache_type_v,
                         "verbose": True,
                     },
                     indent=2,

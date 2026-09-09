@@ -88,7 +88,9 @@ export const ListDeploymentsResponse = zod.object({
   "n_ctx": zod.union([zod.number().describe('Context window size, or \"max\" to use the GGUF train context.'),zod.string().describe('Context window size, or \"max\" to use the GGUF train context.')]).optional().describe('Context window size, or \"max\" to use the GGUF train context.'),
   "n_batch": zod.number().optional().describe('Prompt batch size passed to llama.cpp (1024 measured best on dual-T4).'),
   "n_threads": zod.number().optional().describe('CPU thread count (0 = auto).'),
-  "n_gpu_layers": zod.number().optional().describe('Number of layers to offload to GPU (-1 = all).')
+  "n_gpu_layers": zod.number().optional().describe('Number of layers to offload to GPU (-1 = all).'),
+  "cache_type_k": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  \"q4_0\" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid \"q8_0\" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).\n'),
+  "cache_type_v": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).\n')
 }).optional().describe('llama.cpp \/ GPU load settings.'),
   "vram_management": zod.object({
   "headroom_fraction": zod.number().optional().describe('Fraction of VRAM kept as headroom (0.05 = 5%).'),
@@ -129,7 +131,9 @@ export const CreateDeploymentBody = zod.object({
   "n_ctx": zod.union([zod.number().describe('Context window size, or \"max\" to use the GGUF train context.'),zod.string().describe('Context window size, or \"max\" to use the GGUF train context.')]).optional().describe('Context window size, or \"max\" to use the GGUF train context.'),
   "n_batch": zod.number().optional().describe('Prompt batch size passed to llama.cpp (1024 measured best on dual-T4).'),
   "n_threads": zod.number().optional().describe('CPU thread count (0 = auto).'),
-  "n_gpu_layers": zod.number().optional().describe('Number of layers to offload to GPU (-1 = all).')
+  "n_gpu_layers": zod.number().optional().describe('Number of layers to offload to GPU (-1 = all).'),
+  "cache_type_k": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  \"q4_0\" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid \"q8_0\" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).\n'),
+  "cache_type_v": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).\n')
 }).optional().describe('llama.cpp \/ GPU load settings.'),
   "vram_management": zod.object({
   "headroom_fraction": zod.number().optional().describe('Fraction of VRAM kept as headroom (0.05 = 5%).'),

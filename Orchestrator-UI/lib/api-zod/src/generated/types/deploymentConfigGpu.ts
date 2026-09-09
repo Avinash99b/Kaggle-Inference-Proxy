@@ -5,6 +5,8 @@
  * Orchestrator Dashboard API — proxies to the remote orchestrator
  * OpenAPI spec version: 0.1.0
  */
+import type { DeploymentConfigGpuCacheTypeK } from './deploymentConfigGpuCacheTypeK';
+import type { DeploymentConfigGpuCacheTypeV } from './deploymentConfigGpuCacheTypeV';
 import type { DeploymentConfigGpuSplitMode } from './deploymentConfigGpuSplitMode';
 
 /**
@@ -36,4 +38,14 @@ export type DeploymentConfigGpu = {
   n_threads?: number;
   /** Number of layers to offload to GPU (-1 = all). */
   n_gpu_layers?: number;
+  /**
+     * TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
+     * @nullable
+     */
+  cache_type_k?: DeploymentConfigGpuCacheTypeK;
+  /**
+     * TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).
+     * @nullable
+     */
+  cache_type_v?: DeploymentConfigGpuCacheTypeV;
 };
