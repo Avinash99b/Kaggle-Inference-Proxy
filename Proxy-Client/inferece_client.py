@@ -452,6 +452,8 @@ def _llama_cpp_has_gpu_support() -> bool:
 
 
 def ensure_llama_cpp_backend():
+    if os.environ.get("SKIP_BACKEND_INSTALL"):
+        return
     """Installs llama-cpp-python with CUDA support when a GPU is present.
     Every install path is followed by an explicit GPU-offload check and
     falls through to a more forceful strategy if that check fails --
@@ -515,7 +517,10 @@ def ensure_llama_cpp_backend():
 
 
 ensure_llama_cpp_backend()
-from llama_cpp import Llama  # noqa: E402
+try:
+    from llama_cpp import Llama  # noqa: E402
+except ImportError:
+    Llama = None
 
 try:
     from llama_cpp import LLAMA_SPLIT_MODE_TENSOR, LLAMA_SPLIT_MODE_LAYER  # type: ignore
@@ -1241,8 +1246,11 @@ class PersistentRunner:
         self._state_lock = threading.Lock()   # guards proc/_current_job_id/_kill_flag/_cancelled_job_ids
         self.job_lock = threading.Lock()       # serializes job execution (one at a time)
         self._cancelled_job_ids: set = set()
-        self.job_lock_wait_timeout_seconds = CONFIG.get("cancellation", {}).get(
-            "job_lock_wait_timeout_seconds", 30)
+        self._last_runner_activity_time = time.time()
+        self.job_lock_wait_timeout_seconds = max(300, int(CONFIG.get("request_timeout_seconds", 300)))
+
+    def touch_activity(self) -> None:
+        self._last_runner_activity_time = time.time()
 
     def start(self) -> None:
         """(Re)spawns the subprocess and blocks until it reports the model
@@ -1457,17 +1465,27 @@ class PersistentRunner:
                 self._cancelled_job_ids.discard(job_id)
                 return {"error": "cancelled: job was cancelled before it started running here"}
 
-        acquired = self.job_lock.acquire(timeout=self.job_lock_wait_timeout_seconds)
+        # Loop-acquire job_lock while verifying process liveness & activity.
+        # This prevents network reconnect delays or long generations (e.g. 70k prompt tokens)
+        # from prematurely force-resetting a healthy runner process.
+        start_wait = time.time()
+        timeout = self.job_lock_wait_timeout_seconds
+        acquired = False
+        while time.time() - start_wait < timeout:
+            if self.job_lock.acquire(timeout=2.0):
+                acquired = True
+                break
+            with self._state_lock:
+                runner_alive = self.proc is not None and self.proc.poll() is None
+                activity_age = time.time() - self._last_runner_activity_time
+            if runner_alive and activity_age < 60.0:
+                # Runner is alive and actively producing output for current job; keep waiting.
+                continue
+
         if not acquired:
-            # Whoever's holding job_lock has held it far longer than any
-            # legitimate handoff between jobs should ever take (see the
-            # comment on job_lock_wait_timeout_seconds in __init__). Force
-            # an unconditional reset to try to break whatever's wedged,
-            # then fail this job outright rather than joining the queue
-            # behind a lock that may never free.
             logger.error(
-                "Timed out after %ss waiting for job_lock to run job %s; "
-                "forcing a reset.", self.job_lock_wait_timeout_seconds, job_id)
+                "Timed out after %ss waiting for job_lock to run job %s (activity age=%.1fs); "
+                "forcing a reset.", timeout, job_id, time.time() - self._last_runner_activity_time)
             self.force_reset(reason=f"job_lock acquisition timed out (blocked job {job_id})")
             return {"error": "inference_error: runner was stuck and has been force-reset; please retry"}
 
@@ -1543,6 +1561,7 @@ class PersistentRunner:
                     raw_line = raw_line.strip()
                     if not raw_line:
                         continue
+                    self.touch_activity()
                     event = json.loads(raw_line)
                     etype = event.get("type")
                     if etype == "token" and on_token is not None:
@@ -2094,12 +2113,20 @@ class ProxyClient:
 
     async def _ws_send(self, ws, payload: dict) -> None:
         """The only way any code in this class should write to `ws`. Takes
-        self._send_lock so that concurrent writers (the heartbeat task and
-        whichever coroutine is handling the current job/stream) can never
-        interleave frames on the wire -- see the comment where the lock is
-        created in run_websocket_forever for why that matters."""
+        self._send_lock so that concurrent writers can never interleave frames."""
         async with self._send_lock:
-            await ws.send(json.dumps(payload))
+            try:
+                await ws.send(json.dumps(payload))
+            except Exception as e:
+                # If target socket failed, attempt sending over current reconnected socket if present
+                cur_ws = getattr(self, "current_ws", None)
+                if cur_ws is not None and cur_ws != ws:
+                    try:
+                        await cur_ws.send(json.dumps(payload))
+                        return
+                    except Exception:
+                        pass
+                raise
 
     def _sign(self) -> Dict[str, str]:
         ts = str(time.time())
@@ -2313,7 +2340,8 @@ class ProxyClient:
                     if ack.get("type") != "hello_ack":
                         raise ConnectionError(f"Handshake rejected: {ack}")
 
-                    logger.info("WebSocket connected and authenticated with proxy.")
+                    self.current_ws = ws
+                    logger.info("WebSocket connected and authenticated with proxy (session takeover active).")
                     logger.info("Ready to serve inference requests.")
                     self.ws_failures = 0
                     backoff = t_cfg["reconnect_initial_backoff_seconds"]

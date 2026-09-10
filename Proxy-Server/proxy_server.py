@@ -2809,18 +2809,21 @@ async def worker_ws(websocket: WebSocket):
 
         worker = await REGISTRY.get_or_create(worker_id)
 
-        if worker.is_online() and worker.ws is not None:
-            # This specific worker_id already has an active connection --
-            # reject the new one rather than silently stealing the slot.
-            # (Unlike the single-worker reference, DIFFERENT worker_ids are
-            # always allowed to be active simultaneously; this check only
-            # guards against the same worker_id double-connecting.)
-            await websocket.send_text(json.dumps({
-                "type": "auth_failed",
-                "reason": f"worker_id '{worker_id}' already has an active connection",
-            }))
-            await websocket.close(code=4009)
-            return
+        if worker.ws is not None:
+            # Session takeover: worker_id possesses valid auth credentials and is establishing a new WS connection.
+            # Evict the old/stale WebSocket cleanly so reconnect happens instantly (target <= 5s) without auth_failed lockout.
+            old_ws = worker.ws
+            old_hb_age = time.time() - worker.last_heartbeat if worker.last_heartbeat > 0 else 0.0
+            logger.warning(
+                "[proxy] Session takeover for worker '%s': evicting previous WS connection "
+                "(last heartbeat %.1fs ago) and binding new authenticated WS connection.",
+                worker_id, old_hb_age
+            )
+            worker.ws = None
+            try:
+                await old_ws.close(code=4000, reason="session_takeover")
+            except Exception as e:
+                logger.debug("[proxy] Error closing replaced WS for worker '%s': %s", worker_id, e)
 
         authed = True
         worker.ws = websocket
