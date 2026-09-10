@@ -490,7 +490,7 @@ def verify_worker_auth(worker_id: str, timestamp: str, signature: str) -> bool:
 
 
 def openai_error(message: str, err_type: str = "server_error", code: Optional[str] = None,
-                  status: Optional[int] = None) -> dict:
+                   status: Optional[int] = None) -> dict:
     return {
         "error": {
             "message": message,
@@ -499,6 +499,72 @@ def openai_error(message: str, err_type: str = "server_error", code: Optional[st
             "code": code,
         }
     }
+
+
+def _estimate_tokens_from_chars(text: str) -> int:
+    # Keep consistent with the runner's rough prompt sizing (char/4).
+    # This is an estimate only; the model still enforces the real context
+    # limit and may raise context_length_exceeded.
+    if not text:
+        return 0
+    return max(0, len(str(text)) // 4)
+
+
+def _estimate_chat_prompt_tokens(messages: list) -> int:
+    # Match the runner's earlier accounting: it only considered each
+    # message's "content" field.
+    total_chars = 0
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if "content" in m:
+            total_chars += len(str(m.get("content") or ""))
+    return max(0, total_chars // 4)
+
+
+def _validate_context_fits_or_400(*, worker: "WorkerState", kind: str,
+                                  messages: Optional[list] = None,
+                                  prompt: Optional[str] = None,
+                                  max_tokens: Optional[int]) -> None:
+    """Reject requests that can't fit into the worker's loaded n_ctx.
+
+    Returns OpenAI-style 400 invalid_request_error with code
+    context_length_exceeded.
+    """
+    n_ctx = getattr(worker, "n_ctx", None)
+    if not n_ctx:
+        return
+
+    if kind == "chat":
+        prompt_tokens = _estimate_chat_prompt_tokens(messages or [])
+    elif kind == "completion":
+        prompt_tokens = _estimate_tokens_from_chars(prompt or "")
+    else:
+        return
+
+    if max_tokens is None:
+        # Unlimited generation: the max additional tokens is whatever
+        # remains of the context window.
+        gen_budget = max(0, n_ctx - prompt_tokens)
+    else:
+        gen_budget = max_tokens
+
+    total = prompt_tokens + gen_budget
+    if prompt_tokens >= n_ctx or total > n_ctx:
+        raise HTTPException(
+            status_code=400,
+            detail=openai_error(
+                (
+                    "This model's maximum context length is "
+                    f"{n_ctx} tokens. "
+                    f"However, your request was approximately {total} tokens "
+                    "(prompt + max_tokens). Please reduce the prompt length "
+                    "or decrease max_tokens." 
+                ),
+                "invalid_request_error",
+                code="context_length_exceeded",
+            ),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1994,6 +2060,17 @@ def validate_chat_messages(messages: Any) -> Optional[str]:
     return None
 
 
+def extract_conversation_id(request: Request, body: dict) -> Optional[str]:
+    cid = (
+        body.get("conversation_id")
+        or body.get("session_id")
+        or body.get("user")
+        or request.headers.get("x-conversation-id")
+        or request.headers.get("x-session-id")
+    )
+    return str(cid).strip() if cid else None
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
     check_client_key(authorization)
@@ -2012,10 +2089,20 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     affinity = affinity_worker_id(request)
     worker = route_or_503(model, affinity)
 
+    params = normalize_generation_params(body)
+    conv_id = extract_conversation_id(request, body)
+    _validate_context_fits_or_400(
+        worker=worker,
+        kind="chat",
+        messages=messages,
+        max_tokens=params.get("max_tokens"),
+    )
+
     if stream and worker_supports_real_streaming(worker):
         payload = {
             "kind": "chat", "model": model, "messages": messages, "stream": True,
-            "params": normalize_generation_params(body),
+            "params": params,
+            "conversation_id": conv_id,
             **extract_tool_call_fields(body),
         }
         job = await REGISTRY.submit_job(worker, "chat", payload, stream=True, request=request)
@@ -2028,7 +2115,8 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     # fallback transport (no true incremental push available there).
     payload = {
         "kind": "chat", "model": model, "messages": messages, "stream": False,
-        "params": normalize_generation_params(body),
+        "params": params,
+        "conversation_id": conv_id,
         **extract_tool_call_fields(body),
     }
     job, result = await run_job_and_wait(worker, "chat", payload, request)
@@ -2056,10 +2144,20 @@ async def completions(request: Request, authorization: Optional[str] = Header(No
     affinity = affinity_worker_id(request)
     worker = route_or_503(model, affinity)
 
+    params = normalize_generation_params(body)
+    conv_id = extract_conversation_id(request, body)
+    _validate_context_fits_or_400(
+        worker=worker,
+        kind="completion",
+        prompt=prompt,
+        max_tokens=params.get("max_tokens"),
+    )
+
     if stream and worker_supports_real_streaming(worker):
         payload = {
             "kind": "completion", "model": model, "prompt": prompt, "stream": True,
-            "params": normalize_generation_params(body),
+            "params": params,
+            "conversation_id": conv_id,
         }
         job = await REGISTRY.submit_job(worker, "completions", payload, stream=True, request=request)
         return StreamingResponse(
@@ -2069,7 +2167,8 @@ async def completions(request: Request, authorization: Optional[str] = Header(No
 
     payload = {
         "kind": "completion", "model": model, "prompt": prompt, "stream": False,
-        "params": normalize_generation_params(body),
+        "params": params,
+        "conversation_id": conv_id,
     }
     job, result = await run_job_and_wait(worker, "completions", payload, request)
     response_data = format_text_completion(job.id, model, result)

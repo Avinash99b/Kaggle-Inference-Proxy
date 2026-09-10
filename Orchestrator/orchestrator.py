@@ -1604,9 +1604,11 @@ class NotebookGenerator:
         self,
         worker_script_source: str,
         inference_subprocess_file_source: Optional[str] = None,
+        ssm_manager_file_source: Optional[str] = None,
     ):
         self.worker_script_source = worker_script_source
         self.inference_subprocess_file_source = inference_subprocess_file_source
+        self.ssm_manager_file_source = ssm_manager_file_source
 
     def generate(
         self,
@@ -1699,6 +1701,20 @@ class NotebookGenerator:
                 ),
             }
         )
+
+        if self.ssm_manager_file_source:
+            cells.append(
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "id": "write-ssm-manager-cell",
+                    "metadata": {},
+                    "outputs": [],
+                    "source": _lines_with_newlines(
+                        f"%%writefile ssm_checkpoint_manager.py\n{self.ssm_manager_file_source}"
+                    ),
+                }
+            )
 
         if self.inference_subprocess_file_source:
             cells.append(
@@ -2887,7 +2903,7 @@ class Orchestrator:
         """
         Builds the NotebookGenerator from local file sources (never URLs):
         the inference client source is mandatory; the subprocess runner
-        source is embedded too whenever `inference_subprocess_file` is set.
+        source and ssm checkpoint manager source are embedded too.
         """
         worker_source = self._load_source_file(
             self.config.inference_client_file, "inference client script"
@@ -2897,7 +2913,12 @@ class Orchestrator:
             subprocess_source = self._load_source_file(
                 self.config.inference_subprocess_file, "inference subprocess script"
             )
-        return NotebookGenerator(worker_source, subprocess_source)
+        _orchestrator_dir = Path(__file__).resolve().parent
+        ssm_file = str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
+        ssm_source = None
+        if os.path.exists(ssm_file):
+            ssm_source = self._load_source_file(ssm_file, "ssm checkpoint manager script")
+        return NotebookGenerator(worker_source, subprocess_source, ssm_source)
 
     def _load_quotas_from_redis(self) -> None:
         """
