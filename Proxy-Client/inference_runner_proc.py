@@ -367,6 +367,7 @@ except ImportError:
                     for i, t in enumerate(prefix_slice):
                         llm._input_ids[i] = t
                 llm._requires_eval = True
+                setattr(llm, "_ssm_restored_pos", pos)
                 return pos
             else:
                 reset_recurrent_state(llm)
@@ -385,6 +386,7 @@ except ImportError:
                     llm._input_ids[i] = t
             setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
             llm._requires_eval = True
+            setattr(llm, "_ssm_restored_pos", pos)
             return pos
         except Exception:
             return 0

@@ -366,8 +366,40 @@ def reset_recurrent_state(llm: Any) -> bool:
     return False
 
 
+_GENERATE_PATCHED = False
+
+def patch_llama_generate() -> None:
+    """Monkey-patch Llama.generate to bypass default reset when SSM checkpoint is restored."""
+    global _GENERATE_PATCHED
+    if _GENERATE_PATCHED:
+        return
+    try:
+        import llama_cpp
+        orig_generate = llama_cpp.Llama.generate
+
+        def ssm_aware_generate(self, tokens, *args, **kwargs):
+            restored_pos = getattr(self, "_ssm_restored_pos", 0)
+            if restored_pos > 0 and len(tokens) >= restored_pos:
+                setattr(self, "_ssm_restored_pos", 0)
+                kwargs["reset"] = False
+                tokens = list(tokens)[restored_pos:]
+                self.n_tokens = restored_pos
+                self._requires_eval = True
+            return orig_generate(self, tokens, *args, **kwargs)
+
+        llama_cpp.Llama.generate = ssm_aware_generate
+        _GENERATE_PATCHED = True
+        logger.info("[ssm_checkpoint] Patched Llama.generate for seamless SSM checkpoint reuse")
+    except Exception as e:
+        logger.debug("[ssm_checkpoint] Could not patch Llama.generate: %s", e)
+
+
+patch_llama_generate()
+
+
 def apply_checkpoint_to_llm(llm: Any, checkpoint: SSMCheckpoint, full_prompt_tokens: Sequence[int]) -> int:
     """Restores SSM checkpoint and aligns llama.cpp KV cache / input_ids to position."""
+    patch_llama_generate()
     pos = checkpoint.pos
     current_active = getattr(llm, "_active_conversation_id", None)
     same_conversation = (current_active == checkpoint.conversation_id)
@@ -414,6 +446,7 @@ def apply_checkpoint_to_llm(llm: Any, checkpoint: SSMCheckpoint, full_prompt_tok
                 for i, t in enumerate(prefix_slice):
                     llm.input_ids[i] = t
             llm._requires_eval = True
+            setattr(llm, "_ssm_restored_pos", pos)
             GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
             logger.info(
                 "[ssm_checkpoint] restore conv=%s pos=%d status=success pure_recurrent=True kv_reuse_tokens=%d",
@@ -459,6 +492,7 @@ def apply_checkpoint_to_llm(llm: Any, checkpoint: SSMCheckpoint, full_prompt_tok
 
         setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
         llm._requires_eval = True
+        setattr(llm, "_ssm_restored_pos", pos)
         GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
         GLOBAL_CHECKPOINT_STORE.metrics["kv_reuse_tokens"] = GLOBAL_CHECKPOINT_STORE.metrics.get("kv_reuse_tokens", 0) + pos
         logger.info(
