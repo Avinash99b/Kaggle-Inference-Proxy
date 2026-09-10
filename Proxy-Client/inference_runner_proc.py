@@ -1837,6 +1837,27 @@ def _install_llama_native_log_filter() -> None:
         logger.warning("could not install llama native log filter: %s", e)
 
 
+def _validate_chat_format(chat_format) -> None:
+    """Fail loudly, at load time, if chat_format names a handler that
+    llama-cpp-python doesn't actually have registered.
+    """
+    if chat_format is None:
+        return
+    try:
+        from llama_cpp.llama_chat_format import LlamaChatCompletionHandlerRegistry
+    except Exception:
+        return
+    try:
+        LlamaChatCompletionHandlerRegistry().get_chat_completion_handler_by_name(chat_format)
+    except Exception as e:
+        raise RuntimeError(
+            f"chat_format={chat_format!r} is not a registered llama-cpp-python "
+            f"chat format. Leave chat_format unset (None) to use the GGUF's "
+            f"own tokenizer.chat_template instead, which is almost always "
+            f"the correct choice. Original error: {e}"
+        ) from e
+
+
 def main() -> None:
     load_req = _read_line()
     if not load_req or load_req.get("type") != "load":
