@@ -16,6 +16,9 @@ USAGE EXAMPLES:
   # Process all accounts from Redis:
   python3 generate_kaggle_sessions_redis.py --redis-url "rediss://default:secret@host:6379"
 
+  # Or using a full redis-cli command (e.g. from cloud dashboards):
+  python3 generate_kaggle_sessions_redis.py --redis-url "redis-cli -u rediss://default:secret@host:6379 --tls --sni host"
+
   # Process only a specific account (e.g. user3):
   python3 generate_kaggle_sessions_redis.py --redis-url "rediss://..." --account user3
 
@@ -29,10 +32,12 @@ import base64
 import json
 import os
 import random
+import shlex
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from redis import Redis
@@ -52,6 +57,133 @@ DEFAULT_KEY_SUFFIX = os.environ.get("REDIS_KEY_SUFFIX", "llama-cpp")
 SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
 
 
+def parse_redis_url(url_or_cmd: str) -> Tuple[str, Dict[str, Any]]:
+    """
+    Parses a Redis connection string, URL, or a full `redis-cli` command line into a tuple of
+    (redis_url, extra_kwargs) suitable for `redis.Redis.from_url(...)`.
+
+    Supports formats like:
+      - "rediss://default:secret@host:6379"
+      - "redis-cli -u rediss://default:secret@host:6379 --tls --sni host"
+      - "redis-cli -h host -p 6379 -a secret --tls --sni host"
+      - "redis-cli --url rediss://user:pass@host:6379 --insecure"
+    """
+    if not url_or_cmd:
+        raise ValueError("Empty Redis URL or command string")
+
+    cleaned = url_or_cmd.strip()
+    if (cleaned.startswith('"') and cleaned.endswith('"')) or (cleaned.startswith("'") and cleaned.endswith("'")):
+        cleaned = cleaned[1:-1].strip()
+
+    if (cleaned.startswith("redis://") or cleaned.startswith("rediss://") or cleaned.startswith("unix://")) and not any(c in cleaned for c in (" ", "\t", "\n")):
+        return cleaned, {}
+
+    try:
+        tokens = shlex.split(cleaned)
+    except Exception:
+        tokens = cleaned.split()
+
+    if tokens and tokens[0] == "redis-cli":
+        tokens = tokens[1:]
+
+    url = None
+    host = None
+    port = 6379
+    user = None
+    password = None
+    tls = False
+    sni = None
+    db = 0
+    insecure = False
+    extra_kwargs = {}
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-u", "--url") and i + 1 < len(tokens):
+            url = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--url="):
+            url = tok.split("=", 1)[1]
+            i += 1
+        elif tok in ("-h", "--host") and i + 1 < len(tokens):
+            host = tokens[i + 1]
+            i += 2
+        elif tok.startswith("-h") and len(tok) > 2:
+            host = tok[2:]
+            i += 1
+        elif tok in ("-p", "--port") and i + 1 < len(tokens):
+            try:
+                port = int(tokens[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        elif tok.startswith("-p") and len(tok) > 2:
+            try:
+                port = int(tok[2:])
+            except ValueError:
+                pass
+            i += 1
+        elif tok in ("-a", "--askpass", "--pass", "--password") and i + 1 < len(tokens):
+            password = tokens[i + 1]
+            i += 2
+        elif tok.startswith("-a") and len(tok) > 2:
+            password = tok[2:]
+            i += 1
+        elif tok == "--user" and i + 1 < len(tokens):
+            user = tokens[i + 1]
+            i += 2
+        elif tok == "--sni" and i + 1 < len(tokens):
+            sni = tokens[i + 1]
+            i += 2
+        elif tok.startswith("--sni="):
+            sni = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--tls":
+            tls = True
+            i += 1
+        elif tok in ("--insecure", "--no-tls-verify"):
+            insecure = True
+            i += 1
+        elif tok in ("-n", "--db") and i + 1 < len(tokens):
+            try:
+                db = int(tokens[i + 1])
+            except ValueError:
+                pass
+            i += 2
+        else:
+            if tok.startswith(("redis://", "rediss://", "unix://")):
+                url = tok
+            i += 1
+
+    if url:
+        url = url.strip("'\"")
+
+    if insecure:
+        extra_kwargs["ssl_cert_reqs"] = "none"
+        extra_kwargs["ssl_check_hostname"] = False
+
+    if url:
+        if tls and url.startswith("redis://"):
+            url = "rediss://" + url[8:]
+        return url, extra_kwargs
+
+    if host:
+        scheme = "rediss" if tls else "redis"
+        auth = ""
+        if user and password:
+            auth = f"{urllib.parse.quote(user)}:{urllib.parse.quote(password)}@"
+        elif password:
+            auth = f":{urllib.parse.quote(password)}@"
+        elif user:
+            auth = f"{urllib.parse.quote(user)}@"
+
+        constructed_url = f"{scheme}://{auth}{host}:{port}/{db}"
+        return constructed_url, extra_kwargs
+
+    return cleaned, extra_kwargs
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Fetch account credentials from Redis, log into Kaggle locally, and inject fresh storage_state into Redis."
@@ -60,7 +192,7 @@ def parse_args():
         "--redis-url",
         type=str,
         default=os.environ.get("REDIS_URL"),
-        help="Redis URL (e.g. rediss://default:password@host:6379). Defaults to REDIS_URL env var.",
+        help="Redis URL or redis-cli command string (e.g. rediss://... or redis-cli -u rediss://... --tls --sni ...). Defaults to REDIS_URL env var.",
     )
     parser.add_argument(
         "--config",
@@ -208,22 +340,28 @@ def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> 
 def main():
     args = parse_args()
 
-    redis_url = args.redis_url
-    if not redis_url and os.path.exists("orchestrator_config.json"):
+    raw_redis_url = args.redis_url
+    if not raw_redis_url and os.path.exists("orchestrator_config.json"):
         try:
             with open("orchestrator_config.json", "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-                redis_url = cfg.get("redis_url")
+                raw_redis_url = cfg.get("redis_url")
         except Exception:
             pass
 
-    if not redis_url:
+    if not raw_redis_url:
         print("ERROR: --redis-url is required (or set REDIS_URL env var / orchestrator_config.json).", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Connecting to Redis at {redis_url[:30]}...")
     try:
-        r = Redis.from_url(redis_url, decode_responses=True)
+        clean_redis_url, redis_kwargs = parse_redis_url(raw_redis_url)
+    except Exception as e:
+        print(f"ERROR parsing Redis URL/command: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Connecting to Redis at {clean_redis_url[:30]}...")
+    try:
+        r = Redis.from_url(clean_redis_url, decode_responses=True, **redis_kwargs)
         r.ping()
         print("Successfully connected to Redis.")
     except Exception as e:
