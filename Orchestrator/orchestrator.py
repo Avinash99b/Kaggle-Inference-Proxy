@@ -1107,7 +1107,7 @@ class KaggleSessionManager:
         with self._browser_context(storage_state) as context:
             page = context.new_page()
             try:
-                response = page.goto(KAGGLE_HOMEPAGE_URL, wait_until="domcontentloaded", timeout=30_000)
+                response = page.goto(KAGGLE_HOMEPAGE_URL, wait_until="commit", timeout=30_000)
                 if response is None:
                     raise KaggleSessionError("No response loading Kaggle homepage.")
 
