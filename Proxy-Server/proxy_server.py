@@ -290,8 +290,8 @@ def _save_proxy_logs(logs: Dict[str, List[dict]]) -> None:
     except Exception as e:
         logger.warning(f"Failed to save proxy logs: {e}")
 
-def log_proxy_request(endpoint: str, method: str, request_body: dict, response_body: dict, status_code: int, worker_id: Optional[str] = None):
-    """Log request/response with token counts, grouped by model, last 3 per model."""
+def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict, response_body: dict, status_code: int, worker_id: Optional[str] = None):
+    """Log request/response with token counts, grouped by model, last 3 per model (synchronous helper)."""
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
@@ -325,6 +325,14 @@ def log_proxy_request(endpoint: str, method: str, request_body: dict, response_b
     _save_proxy_logs(logs)
 
     logger.info(f"Request logged: {method} {endpoint} | Tokens: {prompt_tokens}+{completion_tokens}={total_tokens} | Worker: {worker_id} | Model: {model}")
+
+def log_proxy_request(endpoint: str, method: str, request_body: dict, response_body: dict, status_code: int, worker_id: Optional[str] = None):
+    """Non-blocking wrapper around _sync_log_proxy_request to avoid event-loop disk I/O."""
+    try:
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, _sync_log_proxy_request, endpoint, method, request_body, response_body, status_code, worker_id)
+    except RuntimeError:
+        _sync_log_proxy_request(endpoint, method, request_body, response_body, status_code, worker_id)
 
 
 def get_proxy_logs() -> List[dict]:
@@ -764,6 +772,20 @@ class WorkerState:
         self.last_heartbeat = time.time()
         self.disconnected_at = None
 
+    async def inc_in_flight(self) -> int:
+        async with self.lock:
+            self.in_flight_jobs += 1
+            return self.in_flight_jobs
+
+    async def dec_in_flight(self) -> int:
+        async with self.lock:
+            self.in_flight_jobs = max(0, self.in_flight_jobs - 1)
+            return self.in_flight_jobs
+
+    async def reset_in_flight(self) -> None:
+        async with self.lock:
+            self.in_flight_jobs = 0
+
     def mark_offline(self) -> None:
         """Immediately mark the worker offline instead of waiting for the
         worker_offline_after_seconds grace window to elapse. Used whenever we
@@ -938,20 +960,14 @@ class WorkerRegistry:
             if not j.done_event.is_set()
         )
 
-    def score_worker(self, worker: WorkerState) -> Tuple[float, float, float, int]:
+    def score_worker(self, worker: WorkerState) -> Tuple[float, float, float]:
         """Lower score = better. Used for routing decisions.
 
-        priority = (in_flight_jobs, gpu_utilization_percent, heartbeat_age,
-                    round_robin_counter)
-
-        The round-robin counter is only consulted as the final tiebreaker
-        when everything else is equal (e.g. two freshly-registered, idle
-        workers serving the same model)."""
+        priority = (in_flight_jobs, gpu_utilization_percent, heartbeat_age)"""
         utilization = worker.gpu_stats.get("utilization_percent", 0) or 0
         in_flight = worker.in_flight_jobs
         recency = time.time() - worker.last_heartbeat if worker.last_heartbeat else float("inf")
-        rr = next(self._rr_counter) if CONFIG["routing"].get("fallback_to_round_robin", True) else 0
-        return (in_flight, utilization, recency, rr)
+        return (in_flight, utilization, recency)
 
     def route_request(self, model: str,
                       affinity_worker_id: Optional[str] = None) -> Optional[WorkerState]:
@@ -975,8 +991,12 @@ class WorkerRegistry:
         if not candidates:
             return None
         scored = [(self.score_worker(w), w) for w in candidates]
-        scored.sort(key=lambda pair: pair[0])
-        return scored[0][1]
+        min_score = min(pair[0] for pair in scored)
+        best_candidates = [w for s, w in scored if s == min_score]
+        if len(best_candidates) == 1:
+            return best_candidates[0]
+        idx = next(self._rr_counter) % len(best_candidates) if CONFIG["routing"].get("fallback_to_round_robin", True) else 0
+        return best_candidates[idx]
 
     async def submit_job(self, worker: WorkerState, kind: str, payload: dict,
                           stream: bool, request: Optional[Request] = None) -> Job:
@@ -995,7 +1015,7 @@ class WorkerRegistry:
         if stream:
             job.stream_queue = asyncio.Queue()
         worker.jobs[job.id] = job
-        worker.in_flight_jobs += 1
+        await worker.inc_in_flight()
         await worker.queue.put(job.id)
         logger.info("Routed job %s (kind=%s, model=%s) -> worker '%s' "
                     "(in_flight=%d, gpu_util=%s%%)",
@@ -1197,7 +1217,11 @@ class WorkerRegistry:
         else:
             job.result = result
             job.done_event.set()
-        worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(worker.dec_in_flight())
+        except RuntimeError:
+            worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
         if worker.pending_cancel_job_id == job_id:
             worker.pending_cancel_job_id = None
         return True
@@ -1240,7 +1264,7 @@ class WorkerRegistry:
             await job.stream_queue.put(None)
             job.error = RuntimeError(reason)
             job.done_event.set()
-            worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
+            await worker.dec_in_flight()
             await self.cancel_job_on_worker(worker, job, reason)
             return
         if job.retries < CONFIG["retry"]["max_job_retries"] and worker.is_online():
@@ -1256,7 +1280,7 @@ class WorkerRegistry:
                          job.id, worker.worker_id, reason)
             job.error = RuntimeError(reason)
             job.done_event.set()
-            worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
+            await worker.dec_in_flight()
             await self.cancel_job_on_worker(worker, job, reason)
 
     async def fail_in_flight_jobs_for_worker(self, worker: WorkerState, reason: str) -> None:
@@ -1825,7 +1849,8 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         exiting_via_generator_exit = True
         job.generator_exit_at = time.time()
         if not job.done_event.is_set():
-            asyncio.create_task(abandon("generator closed"))
+            _abandon_task = asyncio.create_task(abandon("generator closed"))
+            _abandon_task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
         raise
     finally:
         if job.liveness_task is not None and not job.liveness_task.done():

@@ -152,7 +152,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from datetime import datetime, timedelta, timezone
@@ -1361,13 +1361,10 @@ class KaggleSessionManager:
             if not accounts:
                 return succeeded
 
-            import concurrent.futures
-            max_workers = min(len(accounts), 8)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                results = executor.map(_login_single, accounts)
-                for res in results:
-                    if res:
-                        succeeded.add(res)
+            for acc in accounts:
+                res = _login_single(acc)
+                if res:
+                    succeeded.add(res)
 
             return succeeded
 
@@ -2361,7 +2358,11 @@ class StateManager:
                 account_data["session_next_reauth_after"] = None
                 account_data["session_last_auth_failure"] = None
 
-                account = AccountState(**account_data)
+                account_fields = {f.name for f in fields(AccountState)}
+                dep_fields = {f.name for f in fields(DeploymentState)}
+
+                filtered_acc_data = {k: v for k, v in account_data.items() if k in account_fields}
+                account = AccountState(**filtered_acc_data)
 
                 if deployment_data:
                     # notebook_status may have been written by an older,
@@ -2372,14 +2373,16 @@ class StateManager:
                         deployment_data["notebook_status"] = _normalize_status(
                             deployment_data["notebook_status"]
                         )
-                    account.deployment = DeploymentState(**deployment_data)
+                    filtered_dep_data = {k: v for k, v in deployment_data.items() if k in dep_fields}
+                    account.deployment = DeploymentState(**filtered_dep_data)
 
                 accounts[account_id] = account
 
             for dep_id, dep_data in data.get("deployments", {}).items():
                 if "notebook_status" in dep_data:
                     dep_data["notebook_status"] = _normalize_status(dep_data["notebook_status"])
-                deployments[dep_id] = DeploymentState(**dep_data)
+                filtered_dep_data = {k: v for k, v in dep_data.items() if k in dep_fields}
+                deployments[dep_id] = DeploymentState(**filtered_dep_data)
 
             settings = data.get("settings", {})
             logger.info(f"Loaded state: {len(accounts)} accounts, {len(deployments)} deployments")

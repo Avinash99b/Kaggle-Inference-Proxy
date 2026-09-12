@@ -1350,6 +1350,12 @@ class PersistentRunner:
         logger.warning("Killing runner subprocess (%s): pid=%s", reason, proc.pid)
         graceful_timeout = CONFIG.get("cancellation", {}).get("graceful_term_timeout_seconds", 2.0)
         try:
+            if proc.stdout:
+                try: proc.stdout.close()
+                except Exception: pass
+            if proc.stderr:
+                try: proc.stderr.close()
+                except Exception: pass
             proc.terminate()
             try:
                 proc.wait(timeout=graceful_timeout)
@@ -1478,7 +1484,10 @@ class PersistentRunner:
             with self._state_lock:
                 runner_alive = self.proc is not None and self.proc.poll() is None
                 activity_age = time.time() - self._last_runner_activity_time
-            if runner_alive and activity_age < 60.0:
+            if not runner_alive:
+                logger.warning("Runner subprocess is dead while waiting for job_lock for job %s; breaking wait loop.", job_id)
+                break
+            if activity_age < 60.0:
                 # Runner is alive and actively producing output for current job; keep waiting.
                 continue
 
@@ -2092,7 +2101,7 @@ class ProxyClient:
         self.ws_url = self.proxy_url.replace("http://", "ws://").replace("https://", "wss://")             + config["transport"]["ws_path"]
         self.worker_id = config["worker_id"]
         self.secret = config["worker_shared_secret"]
-        self.seen_job_ids: set = set()
+        self.seen_job_ids: dict = {}
         self.ws_failures = 0
         self.loop = asyncio.get_event_loop()
         # Dedicated single-thread executor for aggregate_gpu_stats(), kept
@@ -2179,9 +2188,10 @@ class ProxyClient:
         if job_id in self.seen_job_ids:
             logger.info("Duplicate delivery of job %s ignored.", job_id)
             return True
-        self.seen_job_ids.add(job_id)
+        self.seen_job_ids[job_id] = True
         if len(self.seen_job_ids) > 10000:
-            self.seen_job_ids = set(list(self.seen_job_ids)[-2000:])
+            for k in list(self.seen_job_ids.keys())[:-2000]:
+                del self.seen_job_ids[k]
         return False
 
     async def process_job(self, job_id: str, payload: dict) -> dict:

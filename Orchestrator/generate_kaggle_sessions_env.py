@@ -202,7 +202,7 @@ def _random_reauth_deadline(now: Optional[datetime] = None) -> str:
 ###############################################################################
 
 
-def _login_one_account(browser, account: Dict[str, str]) -> Optional[Dict[str, Any]]:
+def _login_one_account(browser, account: Dict[str, str], headed: bool = False) -> Optional[Dict[str, Any]]:
     """
     Logs into Kaggle as `account` in a fresh, isolated BrowserContext and
     returns that context's storage_state() dict on success, or None on
@@ -231,24 +231,27 @@ def _login_one_account(browser, account: Dict[str, str]) -> Optional[Dict[str, A
         # First, give the automatic path a normal amount of time.
         try:
             page.wait_for_url(lambda url: "/account/login" not in url, timeout=AUTOMATIC_LOGIN_TIMEOUT_MS)
-        except Exception:
-            # Likely a CAPTCHA, 2FA prompt, or unusual verification step.
-            # Hand off to the human instead of failing outright.
-            print(
-                f"\n>>> [{kaggle_username}] Login did not complete automatically. "
-                f"If a CAPTCHA or verification step is showing in the opened browser "
-                f"window, please complete it now. Waiting up to "
-                f"{MANUAL_INTERVENTION_TIMEOUT_MS // 1000}s for you to finish... <<<\n",
-                file=sys.stderr,
-            )
-            try:
-                page.wait_for_url(lambda url: "/account/login" not in url, timeout=MANUAL_INTERVENTION_TIMEOUT_MS)
-            except Exception:
-                logger.error(
-                    f"[{kaggle_username}] Still on the login page after manual-intervention "
-                    f"window elapsed. Skipping this account."
+        except Exception as e:
+            if headed:
+                # Likely a CAPTCHA, 2FA prompt, or unusual verification step.
+                # Hand off to the human instead of failing outright.
+                print(
+                    f"\n>>> [{kaggle_username}] Login did not complete automatically. "
+                    f"If a CAPTCHA or verification step is showing in the opened browser "
+                    f"window, please complete it now. Waiting up to "
+                    f"{MANUAL_INTERVENTION_TIMEOUT_MS // 1000}s for you to finish... <<<\n",
+                    file=sys.stderr,
                 )
-                return None
+                try:
+                    page.wait_for_url(lambda url: "/account/login" not in url, timeout=MANUAL_INTERVENTION_TIMEOUT_MS)
+                except Exception:
+                    logger.error(
+                        f"[{kaggle_username}] Still on the login page after manual-intervention "
+                        f"window elapsed. Skipping this account."
+                    )
+                    return None
+            else:
+                raise e
 
         final_url = page.url or ""
         if "/account/login" in final_url:
@@ -288,7 +291,7 @@ def _generate_sessions(accounts: List[Dict[str, str]], headless: bool) -> Dict[s
             for account in accounts:
                 kaggle_username = account["kaggle_username"]
                 try:
-                    storage_state = _login_one_account(browser, account)
+                    storage_state = _login_one_account(browser, account, headed=not headless)
                 except Exception as e:
                     logger.error(f"[{kaggle_username}] Unexpected error during login: {e}")
                     storage_state = None

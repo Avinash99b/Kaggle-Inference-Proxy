@@ -216,6 +216,7 @@ except ImportError:
     class SSMCheckpointStore:
         def __init__(self, rolling_limit: int = 10):
             self.rolling_limit = max(1, rolling_limit)
+            self.max_conversations: int = 50
             self._lock = threading.Lock()
             self.store: Dict[str, List[SSMCheckpoint]] = {}
             self.metrics = {"created": 0, "evicted": 0, "lookups": 0, "hits": 0, "misses": 0, "restores_success": 0, "restores_failed": 0, "rejections": 0, "tokens_reevaluated_saved": 0}
@@ -233,6 +234,9 @@ except ImportError:
             with self._lock:
                 if conversation_id not in self.store:
                     self.store[conversation_id] = []
+                    while len(self.store) > self.max_conversations:
+                        oldest_conv = next(iter(self.store))
+                        del self.store[oldest_conv]
                 self.store[conversation_id] = [c for c in self.store[conversation_id] if c.pos != pos]
                 self.store[conversation_id].append(ckpt)
                 self.store[conversation_id].sort(key=lambda c: c.pos)
@@ -475,8 +479,11 @@ _protect_stdout_protocol()
 
 
 def _emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(json.dumps(obj, default=str) + "\n")
+        sys.stdout.flush()
+    except (BrokenPipeError, IOError):
+        pass
 
 
 def _read_line() -> dict:
@@ -984,9 +991,9 @@ class StreamingToolCallParser:
                     if result.content is not None:
                         # Find position of last tool call in buffer and trim
                         last_call_end = self.buffer.rfind(result.tool_calls[-1]["function"]["name"])
-                        if last_call_end > 0:
-                            # Keep a small overlap to handle partial tags at boundary
-                            self.buffer = self.buffer[max(0, last_call_end - 100):]
+                        if last_call_end >= 0:
+                            tool_name_len = len(result.tool_calls[-1]["function"]["name"])
+                            self.buffer = self.buffer[last_call_end + tool_name_len:]
 
         return new_calls
 
@@ -1747,6 +1754,9 @@ def _maybe_save_ssm_checkpoint(llm, is_ssm: bool, conv_id: str, model_id: str, j
                 )
     except Exception as e:
         logger.warning("job %s: failed to save SSM checkpoint: %s", job_id, e)
+
+
+def _validate_chat_format(chat_format) -> None:
     """Fail loudly, at load time, if chat_format names a handler that
     llama-cpp-python doesn't actually have registered -- rather than
     letting Llama(...) raise an opaque
@@ -1835,27 +1845,6 @@ def _install_llama_native_log_filter() -> None:
         )
     except Exception as e:  # pragma: no cover - defensive; never crash on logging
         logger.warning("could not install llama native log filter: %s", e)
-
-
-def _validate_chat_format(chat_format) -> None:
-    """Fail loudly, at load time, if chat_format names a handler that
-    llama-cpp-python doesn't actually have registered.
-    """
-    if chat_format is None:
-        return
-    try:
-        from llama_cpp.llama_chat_format import LlamaChatCompletionHandlerRegistry
-    except Exception:
-        return
-    try:
-        LlamaChatCompletionHandlerRegistry().get_chat_completion_handler_by_name(chat_format)
-    except Exception as e:
-        raise RuntimeError(
-            f"chat_format={chat_format!r} is not a registered llama-cpp-python "
-            f"chat format. Leave chat_format unset (None) to use the GGUF's "
-            f"own tokenizer.chat_template instead, which is almost always "
-            f"the correct choice. Original error: {e}"
-        ) from e
 
 
 def main() -> None:

@@ -298,10 +298,11 @@ def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> 
         raise ValueError(f"Missing username/password for account {account_id}")
 
     browser = playwright.chromium.launch(headless=not headed)
-    context = browser.new_context()
-    page = context.new_page()
-
+    context = None
     try:
+        context = browser.new_context()
+        page = context.new_page()
+
         print(f"[{account_id}] Navigating to Kaggle login page...")
         page.goto(KAGGLE_LOGIN_URL, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
 
@@ -331,7 +332,8 @@ def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> 
         return storage_state
     finally:
         try:
-            context.close()
+            if context:
+                context.close()
             browser.close()
         except Exception:
             pass
