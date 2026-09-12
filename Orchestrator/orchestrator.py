@@ -1525,10 +1525,20 @@ class KaggleSessionManager:
     def _mark_expired(self, account_id: str, error_detail: str) -> None:
         with self._lock:
             entry = self._sessions.get(account_id)
+            orig_gen_at = entry.get("generated_at") if entry is not None else None
             if entry is not None:
                 entry["status"] = "SESSION_EXPIRED"
                 entry["last_auth_failure"] = self._format_iso(datetime.now(timezone.utc))
-        self._persist_session(account_id)
+
+        skip_persist = False
+        if self.redis and self.redis.available:
+            redis_entry = self.redis.load_session(account_id)
+            if isinstance(redis_entry, dict):
+                if redis_entry.get("status") == "ok" and redis_entry.get("generated_at") != orig_gen_at:
+                    skip_persist = True
+
+        if not skip_persist:
+            self._persist_session(account_id)
         logger.error(f"KaggleSessionManager: marking {account_id} SESSION_EXPIRED: {error_detail}")
 
 
@@ -1990,7 +2000,7 @@ class KaggleService:
         touched inside KaggleSessionManager's rare reauthentication
         fallback, gated by that account's own randomized reauth window.
         """
-        if self.session_manager is None or not self.session_manager.loaded:
+        if self.session_manager is None or (not self.session_manager.loaded and not (self.session_manager.redis and self.session_manager.redis.available)):
             logger.error(
                 f"refresh_quota: KaggleSessionManager has no sessions loaded yet "
                 f"(startup login and any {SESSIONS_ENV_VAR}/fallback-file load must "
