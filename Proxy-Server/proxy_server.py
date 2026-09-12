@@ -2754,7 +2754,7 @@ async def dashboard():
 ###############################################################################
 
 @app.get("/api/proxy-logs", dependencies=[Depends(require_proxy_shared_secret)])
-async def get_proxy_logs():
+async def api_get_proxy_logs():
     """Get the last 3 request/response logs with token counts."""
     return {"logs": get_proxy_logs()}
 
