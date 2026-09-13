@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import unittest
+import unittest.mock
 import threading
 
 # Add paths
@@ -29,7 +30,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../Proxy-Client")))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../Proxy-Server")))
 
-from inferece_client import PersistentRunner, ProxyClient, CONFIG
+from inferece_client import PersistentRunner, ProxyClient, CONFIG, MODELS, RUNNER
 from proxy_server import WorkerState, WorkerRegistry, verify_worker_auth
 
 
@@ -78,7 +79,7 @@ class TestWSReconnectSimulation(unittest.TestCase):
 
             # Now a new authenticated connection arrives for the same worker_id
             ws_new = MockWebSocket("ws_new")
-            
+
             # Simulate proxy session takeover logic from proxy_server.py
             if worker.ws is not None:
                 old_ws = worker.ws
@@ -149,6 +150,76 @@ class TestWSReconnectSimulation(unittest.TestCase):
             worker.touch()
             self.assertTrue(worker.is_online())
             self.assertEqual(worker.worker_id, "happy_worker")
+
+        asyncio.run(_run())
+
+    def test_reload_model_lock_acquisition_failure_aborts(self):
+        async def _run():
+            cfg = {
+                "proxy_url": "http://127.0.0.1:8000",
+                "worker_id": "w1",
+                "worker_shared_secret": "sec",
+                "transport": {"ws_path": "/ws"},
+            }
+            client = ProxyClient(cfg, "repo/file", "repo", "file")
+
+            orig_n_ctx = MODELS.n_ctx
+            reset_called = []
+
+            def mock_force_reset(reason=""):
+                reset_called.append(reason)
+
+            original_force_reset = RUNNER.force_reset
+            RUNNER.force_reset = mock_force_reset
+
+            # Simulate lock acquisition failure (lock held by long-running job)
+            mock_lock = unittest.mock.MagicMock()
+            mock_lock.acquire.return_value = False
+            original_lock = RUNNER.job_lock
+            RUNNER.job_lock = mock_lock
+
+            try:
+                client._safe_reload_model_sync(n_ctx=99999, seq=1)
+                # Ensure context size was NOT updated to 99999
+                self.assertNotEqual(MODELS.n_ctx, 99999)
+                # Ensure force_reset was NOT called
+                self.assertEqual(len(reset_called), 0)
+            finally:
+                RUNNER.job_lock = original_lock
+                RUNNER.force_reset = original_force_reset
+                MODELS.n_ctx = orig_n_ctx
+
+        asyncio.run(_run())
+
+    def test_stale_reload_request_skipped(self):
+        async def _run():
+            cfg = {
+                "proxy_url": "http://127.0.0.1:8000",
+                "worker_id": "w1",
+                "worker_shared_secret": "sec",
+                "transport": {"ws_path": "/ws"},
+            }
+            client = ProxyClient(cfg, "repo/file", "repo", "file")
+            client._reload_seq = 2  # A newer reload request with seq=2 came in
+
+            orig_n_ctx = MODELS.n_ctx
+            reset_called = []
+
+            def mock_force_reset(reason=""):
+                reset_called.append(reason)
+
+            original_force_reset = RUNNER.force_reset
+            RUNNER.force_reset = mock_force_reset
+
+            try:
+                # Task for seq=1 executes after seq=2 was already scheduled
+                client._safe_reload_model_sync(n_ctx=4096, seq=1)
+                # Context size should NOT be changed by the stale request
+                self.assertNotEqual(MODELS.n_ctx, 4096)
+                self.assertEqual(len(reset_called), 0)
+            finally:
+                RUNNER.force_reset = original_force_reset
+                MODELS.n_ctx = orig_n_ctx
 
         asyncio.run(_run())
 

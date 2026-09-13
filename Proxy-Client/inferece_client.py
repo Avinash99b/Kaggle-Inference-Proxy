@@ -1417,6 +1417,10 @@ class PersistentRunner:
         Returns True if either action was taken (subprocess killed now, or
         the job was marked so it never runs)."""
         with self._state_lock:
+            was_known = (
+                self._current_job_id == job_id
+                or job_id in self._cancelled_job_ids
+            )
             self._cancelled_job_ids.add(job_id)
             if len(self._cancelled_job_ids) > 10000:
                 self._cancelled_job_ids = set(list(self._cancelled_job_ids)[-2000:])
@@ -1425,7 +1429,7 @@ class PersistentRunner:
                 self._kill_flag = True
         if is_current:
             self._teardown(reason=f"cancelled job {job_id}")
-        return True
+        return is_current or not was_known
 
     def force_reset(self, reason: str) -> None:
         """Unconditionally kills whatever subprocess exists and clears all
@@ -1484,10 +1488,7 @@ class PersistentRunner:
             with self._state_lock:
                 runner_alive = self.proc is not None and self.proc.poll() is None
                 activity_age = time.time() - self._last_runner_activity_time
-            if not runner_alive:
-                logger.warning("Runner subprocess is dead while waiting for job_lock for job %s; breaking wait loop.", job_id)
-                break
-            if activity_age < 60.0:
+            if runner_alive and activity_age < 60.0:
                 # Runner is alive and actively producing output for current job; keep waiting.
                 continue
 
@@ -1676,6 +1677,27 @@ class PersistentRunner:
             self.job_lock.release()
 
 
+class MultiJobLock:
+    """Admission lock covering every runner in a multi-GPU pool.
+
+    Pool-level embedding jobs hold this lock while their individual runner
+    jobs execute. Reloads use the same lock before tearing down the pool.
+    """
+
+    def __init__(self, locks=None):
+        # Individual runner locks remain owned by PersistentRunner. This
+        # separate gate coordinates whole-pool operations such as reloads.
+        self._lock = threading.Lock()
+
+    def acquire(self, timeout=None) -> bool:
+        if timeout is None:
+            return self._lock.acquire()
+        return self._lock.acquire(timeout=timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
 class DualGpuEmbeddingPool:
     """Manages parallel embedding runners across multiple GPUs (GPU 0 & GPU 1).
     Used when ENABLE_EMBEDDINGS=1 and GPU_COUNT >= 2."""
@@ -1683,6 +1705,7 @@ class DualGpuEmbeddingPool:
     def __init__(self, gpu_count: int = 2):
         self.gpu_count = max(1, gpu_count)
         self.runners = [PersistentRunner(gpu_id=i) for i in range(self.gpu_count)]
+        self.job_lock = MultiJobLock([r.job_lock for r in self.runners])
 
     def start(self) -> None:
         def _start_runner(r: PersistentRunner):
@@ -1694,6 +1717,15 @@ class DualGpuEmbeddingPool:
                 f.result()
 
     def run_job(self, job_id: str, job_dict: dict, on_token=None) -> dict:
+        acquired = self.job_lock.acquire(timeout=None)
+        if not acquired:
+            return {"error": "inference_error: embedding pool is unavailable"}
+        try:
+            return self._run_job_unlocked(job_id, job_dict, on_token=on_token)
+        finally:
+            self.job_lock.release()
+
+    def _run_job_unlocked(self, job_id: str, job_dict: dict, on_token=None) -> dict:
         if job_dict.get("kind") != "embeddings":
             return self.runners[0].run_job(job_id, job_dict, on_token=on_token)
 
@@ -1719,6 +1751,10 @@ class DualGpuEmbeddingPool:
             part_job_id = f"{job_id}-gpu{runner_idx}"
             return self.runners[runner_idx].run_job(part_job_id, part_dict, on_token=on_token)
 
+        # Hold pool admission while every partition is active. This makes
+        # reload_model mutually exclusive with the complete embedding job,
+        # rather than only with whichever individual runner it happens to
+        # acquire first.
         outcomes = [None] * self.gpu_count
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.gpu_count) as executor:
             futures = {
@@ -1764,8 +1800,9 @@ class DualGpuEmbeddingPool:
     def cancel_current_job(self, job_id: str) -> bool:
         cancelled = False
         for r in self.runners:
-            if r.cancel_current_job(job_id) or r.cancel_current_job(f"{job_id}-gpu0") or r.cancel_current_job(f"{job_id}-gpu1"):
-                cancelled = True
+            cancelled = r.cancel_current_job(job_id) or cancelled
+            for suffix in range(self.gpu_count):
+                cancelled = r.cancel_current_job(f"{job_id}-gpu{suffix}") or cancelled
         return cancelled
 
     def force_reset(self, reason: str = "force_reset") -> None:
@@ -2119,6 +2156,8 @@ class ProxyClient:
         # connection can clean up cleanly instead of leaking task refs
         # across reconnects.
         self.active_job_tasks: Dict[str, asyncio.Task] = {}
+        self._reload_seq = 0
+        self._reload_lock = threading.Lock()
 
     async def _ws_send(self, ws, payload: dict) -> None:
         """The only way any code in this class should write to `ws`. Takes
@@ -2462,28 +2501,42 @@ class ProxyClient:
         await self.loop.run_in_executor(None, RUNNER.force_reset, "kill_all received from proxy")
         self.seen_job_ids.clear()
 
-    def _safe_reload_model_sync(self, n_ctx: int) -> None:
+    def _safe_reload_model_sync(self, n_ctx: int, seq: int) -> None:
         """Acquires the job lock to wait for any currently running job to finish,
         then updates the context size and resets the runner subprocess so the next
         job loads with the new size."""
-        logger.info("Waiting for current job (if any) to finish before reloading model with n_ctx=%d...", n_ctx)
+        logger.info("Waiting for current job (if any) to finish before reloading model with n_ctx=%d (seq=%d)...", n_ctx, seq)
         # We use a long timeout here since we want to wait for the current job to finish normally.
         # If it takes more than 10 minutes, something is probably wrong anyway.
         acquired = RUNNER.job_lock.acquire(timeout=600)
+        if not acquired:
+            logger.error("Timed out waiting for job_lock for reload_model (n_ctx=%d, seq=%d); aborting reload.", n_ctx, seq)
+            return
+
         try:
+            with self._reload_lock:
+                if seq < self._reload_seq:
+                    logger.info("Skipping stale reload request (n_ctx=%d, seq=%d) as newer reload request (seq=%d) is pending.",
+                                n_ctx, seq, self._reload_seq)
+                    return
+            if MODELS.n_ctx == n_ctx:
+                logger.info("Model context size is already %d; skipping runner reset.", n_ctx)
+                return
             MODELS.n_ctx = n_ctx
             logger.info("Context size updated to %d. Resetting runner subprocess to apply changes on next job.", n_ctx)
             RUNNER.force_reset("context size updated via dashboard")
         finally:
-            if acquired:
-                RUNNER.job_lock.release()
+            RUNNER.job_lock.release()
 
     async def _handle_reload_model(self, n_ctx: int) -> None:
         """Schedules a safe teardown of the runner after the current job finishes,
         to reload the model with a new context size."""
-        logger.warning("Received reload_model from proxy: scheduling safe reload with n_ctx=%d.", n_ctx)
+        with self._reload_lock:
+            self._reload_seq += 1
+            seq = self._reload_seq
+        logger.warning("Received reload_model from proxy: scheduling safe reload with n_ctx=%d (seq=%d).", n_ctx, seq)
         # Run in executor to avoid blocking the event loop while waiting for the job lock
-        await self.loop.run_in_executor(None, self._safe_reload_model_sync, n_ctx)
+        await self.loop.run_in_executor(None, self._safe_reload_model_sync, n_ctx, seq)
 
     async def deregister(self):
         """Tells the proxy we're going away so it stops waiting on us."""
