@@ -79,6 +79,7 @@ import hmac
 import json
 import logging
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -1331,7 +1332,34 @@ class PersistentRunner:
             proc.stdin.write(json.dumps(load_req) + "\n")
             proc.stdin.flush()
 
-            line = proc.stdout.readline()
+            startup_timeout = max(
+                60.0,
+                float(CONFIG.get("request_timeout_seconds", 300)),
+            )
+            deadline = time.monotonic() + startup_timeout
+            line = ""
+            try:
+                stdout_fd = proc.stdout.fileno()
+                if not isinstance(stdout_fd, int):
+                    raise TypeError("fileno() returned a non-integer")
+            except (AttributeError, OSError, ValueError, TypeError):
+                # Test doubles and unusual file-like wrappers may not expose
+                # a selectable descriptor; retain their normal readline path.
+                line = proc.stdout.readline()
+            else:
+                while time.monotonic() < deadline:
+                    with self._state_lock:
+                        if ((job_id and job_id in self._cancelled_job_ids)
+                                or self._kill_flag or self.proc is not proc):
+                            raise RunnerStartupCancelledError("runner startup cancelled")
+                    remaining = max(0.0, deadline - time.monotonic())
+                    ready, _, _ = select.select([proc.stdout], [], [], min(1.0, remaining))
+                    if ready:
+                        line = proc.stdout.readline()
+                        break
+            if not line and time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Runner subprocess did not report loaded within {startup_timeout:.0f}s")
         except Exception as e:
             with self._state_lock:
                 if (job_id and job_id in self._cancelled_job_ids) or self._kill_flag or self.proc is not proc:
@@ -1380,12 +1408,10 @@ class PersistentRunner:
         logger.warning("Killing runner subprocess (%s): pid=%s", reason, proc.pid)
         graceful_timeout = CONFIG.get("cancellation", {}).get("graceful_term_timeout_seconds", 2.0)
         try:
-            if proc.stdout:
-                try: proc.stdout.close()
-                except Exception: pass
-            if proc.stderr:
-                try: proc.stderr.close()
-                except Exception: pass
+            # Terminate the child before closing its Python pipe wrappers.
+            # A run_job reader or stderr-drain thread may currently own one
+            # of those wrappers; closing it first can block teardown before
+            # SIGTERM/SIGKILL is delivered, leaving the GPU child alive.
             proc.terminate()
             try:
                 proc.wait(timeout=graceful_timeout)
@@ -1395,6 +1421,13 @@ class PersistentRunner:
                 proc.wait(timeout=5)
         except Exception as e:
             logger.warning("Error while killing runner subprocess: %s", e)
+        finally:
+            for pipe in (proc.stdout, proc.stderr, proc.stdin):
+                if pipe:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         self._hard_gpu_reset()
 
     @staticmethod
