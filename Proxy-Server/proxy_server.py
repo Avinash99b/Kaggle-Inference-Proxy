@@ -539,7 +539,7 @@ def _validate_context_fits_or_400(*, worker: "WorkerState", kind: str,
     Returns OpenAI-style 400 invalid_request_error with code
     context_length_exceeded.
     """
-    n_ctx = getattr(worker, "n_ctx", None)
+    n_ctx = getattr(worker, "effective_n_ctx", getattr(worker, "n_ctx", None))
     if not n_ctx:
         return
 
@@ -722,6 +722,7 @@ class WorkerState:
         self.in_flight_jobs: int = 0
         self.gpu_stats: dict = {}                     # {"total_mb", "used_mb", "free_mb", "utilization_percent"}
         self.n_ctx: Optional[int] = None               # loaded context size, reported via heartbeat
+        self.requested_n_ctx: Optional[int] = None     # target/pending context size requested via set-context
         self.lock = asyncio.Lock()
 
         # Per-worker job queue + job map (jobs routed to this worker only).
@@ -732,16 +733,16 @@ class WorkerState:
         # Bookkeeping for the WS dispatcher task tied to this connection.
         self.dispatcher_task: Optional["asyncio.Task"] = None
 
-        # Job id the worker should be told to cancel on its next heartbeat
+        # Job ids the worker should be told to cancel on its next heartbeat
         # response, for workers on the long-poll transport (which has no
         # push channel to deliver a cancel immediately). WS workers instead
         # get an immediate out-of-band "cancel" message -- see
         # request_cancel() below -- and don't use this field.
-        self.pending_cancel_job_id: Optional[str] = None
+        self.pending_cancel_job_ids: Set[str] = set()
 
         # Set by /kill-all (see request_kill_all() below) for long-poll
         # workers, which have no push channel: relayed on the worker's next
-        # heartbeat/poll response, same pattern as pending_cancel_job_id.
+        # heartbeat/poll response, same pattern as pending_cancel_job_ids.
         # WS workers instead get an immediate out-of-band "kill_all"
         # message and don't use this field.
         self.pending_kill_all: bool = False
@@ -762,6 +763,11 @@ class WorkerState:
         # dead queue. Cleared (set back to None) the moment the worker
         # successfully re-registers, on either transport.
         self.disconnected_at: Optional[float] = None
+
+    @property
+    def effective_n_ctx(self) -> Optional[int]:
+        """Returns requested_n_ctx if set (reload pending), otherwise loaded n_ctx."""
+        return self.requested_n_ctx if self.requested_n_ctx is not None else self.n_ctx
 
     def is_online(self) -> bool:
         if self.last_heartbeat == 0:
@@ -822,11 +828,8 @@ class WorkerState:
                 logger.warning("Failed to send cancel for job %s to worker '%s': %s",
                                 job_id, self.worker_id, e)
         else:
-            # Long-poll: no push channel. Stash it; /worker/heartbeat will
-            # hand it back on the worker's next heartbeat call. Only keep
-            # the most recent request -- a worker running one job at a time
-            # only ever needs to cancel the one it's currently working on.
-            self.pending_cancel_job_id = job_id
+            # Long-poll: no push channel. Queue it for heartbeat/poll delivery.
+            self.pending_cancel_job_ids.add(job_id)
             logger.info("Queued cancel for job %s for worker '%s' (%s); will be delivered "
                         "on next long-poll heartbeat.", job_id, self.worker_id, reason)
 
@@ -861,6 +864,11 @@ class WorkerState:
         its current runner subprocess (there's no way to resize a live
         llama_context in place) and respawn it with the new n_ctx, the
         same way it already does for a cancelled/wedged job."""
+        self.requested_n_ctx = n_ctx
+        # Retain the command until a heartbeat confirms that the worker loaded
+        # it. This also lets a reconnect replay a command whose WS send
+        # succeeded but whose connection dropped before the worker processed it.
+        self.pending_reload_n_ctx = n_ctx
         if self.transport == "ws" and self.ws is not None:
             try:
                 async with self.lock:
@@ -868,9 +876,13 @@ class WorkerState:
                 logger.info("Sent reload_model (n_ctx=%d) to worker '%s' (%s) over WS.",
                             n_ctx, self.worker_id, reason)
             except Exception as e:
+                # Do not advertise a context that the worker never received.
+                # The WS connection may be replaced shortly, at which point
+                # the request is retried through the normal control path.
+                if self.requested_n_ctx == n_ctx:
+                    self.requested_n_ctx = None
                 logger.warning("Failed to send reload_model to worker '%s': %s", self.worker_id, e)
         else:
-            self.pending_reload_n_ctx = n_ctx
             logger.info("Queued reload_model (n_ctx=%d) for worker '%s' (%s); will be "
                         "delivered on next long-poll heartbeat.", n_ctx, self.worker_id, reason)
 
@@ -885,10 +897,13 @@ class WorkerState:
             "status": self.status,
             "current_model": self.current_model,
             "n_ctx": self.n_ctx,
+            "requested_n_ctx": self.requested_n_ctx,
+            "n_ctx_reload_pending": self.requested_n_ctx is not None and self.requested_n_ctx != self.n_ctx,
             "in_flight_jobs": self.in_flight_jobs,
             "gpu_stats": self.gpu_stats,
             "known_models": list(self.models.keys()),
             "queue_depth": self.qsize(),
+            "pending_cancel_job_ids": list(self.pending_cancel_job_ids),
             "last_heartbeat_age_seconds": round(time.time() - self.last_heartbeat, 1)
             if self.last_heartbeat else None,
             "disconnected_for_seconds": round(time.time() - self.disconnected_at, 1)
@@ -939,7 +954,7 @@ class WorkerRegistry:
                     model_workers[model_id] = []
                 model_workers[model_id].append(w.worker_id)
                 entry = dict(meta)
-                entry["context_length"] = w.n_ctx
+                entry["context_length"] = w.effective_n_ctx
                 merged[model_id] = entry
 
         for model_id, workers in model_workers.items():
@@ -1222,8 +1237,7 @@ class WorkerRegistry:
             loop.create_task(worker.dec_in_flight())
         except RuntimeError:
             worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
-        if worker.pending_cancel_job_id == job_id:
-            worker.pending_cancel_job_id = None
+        worker.pending_cancel_job_ids.discard(job_id)
         return True
 
     async def cancel_job_on_worker(self, worker: WorkerState, job: Job, reason: str) -> None:
@@ -2800,6 +2814,22 @@ def apply_worker_hello(worker: WorkerState, models: dict, transport: str) -> Non
                 worker.worker_id, transport, list(worker.models.keys()))
 
 
+async def replay_pending_worker_controls(worker: WorkerState) -> None:
+    """Replay controls retained while a worker's prior connection failed."""
+    if worker.transport != "ws" or worker.ws is None:
+        return
+    if worker.pending_reload_n_ctx is not None:
+        try:
+            async with worker.lock:
+                await worker.ws.send_text(json.dumps({
+                    "type": "reload_model", "n_ctx": worker.pending_reload_n_ctx,
+                }))
+            worker.requested_n_ctx = worker.pending_reload_n_ctx
+            worker.pending_reload_n_ctx = None
+        except Exception as e:
+            logger.warning("Failed to replay reload_model for worker '%s': %s", worker.worker_id, e)
+
+
 # --------------------------------------------------------------------------- #
 # WebSocket transport (primary)
 # --------------------------------------------------------------------------- #
@@ -2854,6 +2884,7 @@ async def worker_ws(websocket: WebSocket):
         worker.ws = websocket
         apply_worker_hello(worker, hello.get("models", {}), "ws")
         await websocket.send_text(json.dumps({"type": "hello_ack"}))
+        await replay_pending_worker_controls(worker)
 
         heartbeat_timeout = CONFIG["websocket"]["heartbeat_timeout_seconds"]
 
@@ -2932,6 +2963,8 @@ async def worker_ws(websocket: WebSocket):
                     worker.current_model = msg.get("current_model", worker.current_model)
                     if "n_ctx" in msg:
                         worker.n_ctx = msg.get("n_ctx")
+                        if worker.requested_n_ctx is not None and worker.n_ctx == worker.requested_n_ctx:
+                            worker.requested_n_ctx = None
                     gpu_stats = msg.get("gpu_stats")
                     if isinstance(gpu_stats, dict):
                         worker.gpu_stats = gpu_stats
@@ -3053,6 +3086,10 @@ async def worker_poll(worker_id: str, timestamp: str, signature: str):
         n_ctx = worker.pending_reload_n_ctx
         worker.pending_reload_n_ctx = None
         return {"job": None, "reload_model": {"n_ctx": n_ctx}}
+    if worker.pending_cancel_job_ids:
+        cancel_ids = list(worker.pending_cancel_job_ids)
+        worker.pending_cancel_job_ids.clear()
+        return {"job": None, "cancel_job_ids": cancel_ids, "cancel_job_id": cancel_ids[0]}
     job = await REGISTRY.wait_next_for_delivery(
         worker, timeout=CONFIG["long_poll_timeout_seconds"])
     if job is None:
@@ -3108,6 +3145,9 @@ async def worker_heartbeat(request: Request):
     worker.current_model = body.get("current_model", worker.current_model)
     if "n_ctx" in body:
         worker.n_ctx = body.get("n_ctx")
+        if worker.requested_n_ctx is not None and worker.n_ctx == worker.requested_n_ctx:
+            worker.requested_n_ctx = None
+            worker.pending_reload_n_ctx = None
     gpu_stats = body.get("gpu_stats")
     if isinstance(gpu_stats, dict):
         worker.gpu_stats = gpu_stats
@@ -3115,9 +3155,11 @@ async def worker_heartbeat(request: Request):
         worker.models = body["models"]
 
     response: Dict[str, Any] = {"status": "ok"}
-    if worker.pending_cancel_job_id:
-        response["cancel_job_id"] = worker.pending_cancel_job_id
-        worker.pending_cancel_job_id = None
+    if worker.pending_cancel_job_ids:
+        cancel_ids = list(worker.pending_cancel_job_ids)
+        response["cancel_job_ids"] = cancel_ids
+        response["cancel_job_id"] = cancel_ids[0]
+        worker.pending_cancel_job_ids.clear()
     if worker.pending_kill_all:
         response["kill_all"] = True
         worker.pending_kill_all = False

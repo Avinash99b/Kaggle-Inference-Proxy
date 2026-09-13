@@ -1223,6 +1223,11 @@ MODELS = ModelManager(CONFIG, TARGET_MODEL_REPO, FILE_NAME)
 _RUNNER_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference_runner_proc.py")
 
 
+class RunnerStartupCancelledError(RuntimeError):
+    """Raised when runner startup / model loading is cancelled."""
+    pass
+
+
 class PersistentRunner:
     """Owns ONE long-lived subprocess running inference_runner_proc.py, which
     loads the model once and then serves jobs one at a time in a loop. This
@@ -1248,11 +1253,13 @@ class PersistentRunner:
         self._cancelled_job_ids: set = set()
         self._last_runner_activity_time = time.time()
         self.job_lock_wait_timeout_seconds = max(300, int(CONFIG.get("request_timeout_seconds", 300)))
+        self._stderr_buffer: collections.deque = collections.deque(maxlen=1000)
+        self._stderr_thread: Optional[threading.Thread] = None
 
     def touch_activity(self) -> None:
         self._last_runner_activity_time = time.time()
 
-    def start(self) -> None:
+    def start(self, job_id: Optional[str] = None) -> None:
         """(Re)spawns the subprocess and blocks until it reports the model
         loaded (or failed to load). Raises RuntimeError on load failure."""
         with self._state_lock:
@@ -1269,23 +1276,28 @@ class PersistentRunner:
                 env=env,
             )
             self._kill_flag = False
-            self._current_job_id = None
+            self._current_job_id = job_id
             proc = self.proc
             self._stderr_buffer = collections.deque(maxlen=1000)
+            buffer = self._stderr_buffer
 
-            def _drain_stderr(stderr_pipe, buffer, prefix):
+            def _drain_stderr(stderr_pipe, buf, prefix):
                 try:
                     for line in stderr_pipe:
-                        buffer.append(line.rstrip())
+                        buf.append(line.rstrip())
                         logger.info(f"[{prefix}] %s", line.rstrip())
                 except Exception:
                     pass
 
             prefix = f"runner-gpu{self.gpu_id}-stderr" if self.gpu_id is not None else "runner-stderr"
             self._stderr_thread = threading.Thread(
-                target=_drain_stderr, args=(proc.stderr, self._stderr_buffer, prefix), daemon=True
+                target=_drain_stderr, args=(proc.stderr, buffer, prefix), daemon=True
             )
             self._stderr_thread.start()
+
+        with self._state_lock:
+            if (job_id and job_id in self._cancelled_job_ids) or self._kill_flag or self.proc is not proc:
+                raise RunnerStartupCancelledError("runner startup cancelled")
 
         vram_cfg = CONFIG.get("vram_management", {})
         load_req = {
@@ -1315,14 +1327,32 @@ class PersistentRunner:
             "max_load_retries": vram_cfg.get("max_oom_retries", 4),
         }
         assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(load_req) + "\n")
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(json.dumps(load_req) + "\n")
+            proc.stdin.flush()
 
-        line = proc.stdout.readline()
+            line = proc.stdout.readline()
+        except Exception as e:
+            with self._state_lock:
+                if (job_id and job_id in self._cancelled_job_ids) or self._kill_flag or self.proc is not proc:
+                    raise RunnerStartupCancelledError("runner startup cancelled") from e
+            raise
+
         if not line:
-            stderr_tail = proc.stderr.read()[-2000:] if proc.stderr else ""
+            with self._state_lock:
+                if (job_id and job_id in self._cancelled_job_ids) or self._kill_flag or self.proc is not proc:
+                    raise RunnerStartupCancelledError("runner startup cancelled")
+            # stderr is consumed by the dedicated drain thread; reading the
+            # same pipe here can block or steal bytes from that thread.
+            stderr_tail = "\n".join(list(self._stderr_buffer)[-20:])
             raise RuntimeError(f"Runner subprocess exited during model load. stderr: {stderr_tail}")
-        event = json.loads(line)
+        try:
+            event = json.loads(line)
+        except Exception as e:
+            with self._state_lock:
+                if (job_id and job_id in self._cancelled_job_ids) or self._kill_flag or self.proc is not proc:
+                    raise RunnerStartupCancelledError("runner startup cancelled") from e
+            raise
         if event.get("type") == "load_error":
             raise RuntimeError(f"Runner subprocess failed to load model: {event.get('error')}")
         if event.get("type") != "loaded":
@@ -1507,17 +1537,28 @@ class PersistentRunner:
                 need_start = self.proc is None
             if need_start:
                 try:
-                    self.start()
+                    self.start(job_id=job_id)
                 except Exception as e:
+                    with self._state_lock:
+                        was_cancelled = (
+                            isinstance(e, RunnerStartupCancelledError)
+                            or (job_id is not None and job_id in self._cancelled_job_ids)
+                            or self._kill_flag
+                            or "runner startup cancelled" in str(e)
+                        )
+                        if job_id:
+                            self._cancelled_job_ids.discard(job_id)
                     # start() may have spawned a subprocess that then failed
-                    # to load the model and exited (or is half-alive). It is
+                    # to load the model or was cancelled. It is
                     # still referenced by self.proc, so unless we tear it
                     # down here every later job sees `self.proc is not None`,
                     # skips respawn, writes to the dead pipe and fails with
                     # "Broken pipe" forever -- the exact failure cascade seen
                     # when a large-context request blew the runner's model
                     # load. Tear it down so the next job respawns fresh.
-                    self._teardown(reason=f"model load failed ({e})")
+                    self._teardown(reason=f"model load {'cancelled' if was_cancelled else 'failed'} ({e})")
+                    if was_cancelled:
+                        return {"error": "cancelled: job was cancelled during model load"}
                     return {"error": f"model_load_failed: {e}"}
 
             with self._state_lock:
@@ -1764,14 +1805,45 @@ class DualGpuEmbeddingPool:
             }
             for f in concurrent.futures.as_completed(futures):
                 idx = futures[f]
-                outcomes[idx] = f.result()
+                try:
+                    outcomes[idx] = f.result()
+                except Exception as exc:
+                    # Stop sibling partitions before returning. A native
+                    # runner failure must not leave another GPU processing a
+                    # request whose result is already unusable.
+                    for sibling_idx, sibling_inputs in enumerate(partitions):
+                        if sibling_inputs:
+                            self.runners[sibling_idx].cancel_current_job(
+                                f"{job_id}-gpu{sibling_idx}")
+                    return {
+                        "error": f"inference_error: dual-gpu partition {idx} failed: {exc}"
+                    }
+                if isinstance(outcomes[idx], dict) and "error" in outcomes[idx]:
+                    for sibling_idx, sibling_inputs in enumerate(partitions):
+                        if sibling_inputs and sibling_idx != idx:
+                            self.runners[sibling_idx].cancel_current_job(
+                                f"{job_id}-gpu{sibling_idx}")
 
         for outcome in outcomes:
             if outcome and "error" in outcome:
                 return outcome
 
-        part_vectors = [outcome["result"]["embeddings"] for outcome in outcomes if outcome]
-        part_pointers = [0] * len(part_vectors)
+        for i in range(self.gpu_count):
+            if partitions[i]:
+                outcome = outcomes[i]
+                if not outcome:
+                    return {"error": f"inference_error: dual-gpu partition {i} returned no outcome"}
+                res = outcome.get("result")
+                if not isinstance(res, dict) or "embeddings" not in res or not isinstance(res["embeddings"], list):
+                    return {"error": f"inference_error: dual-gpu partition {i} returned invalid embeddings shape"}
+                if len(res["embeddings"]) != len(partitions[i]):
+                    return {
+                        "error": f"inference_error: dual-gpu partition {i} returned {len(res['embeddings'])} "
+                                 f"vectors for {len(partitions[i])} inputs"
+                    }
+
+        part_vectors = [outcomes[i]["result"]["embeddings"] if partitions[i] else [] for i in range(self.gpu_count)]
+        part_pointers = [0] * self.gpu_count
 
         combined_vectors = []
         total_prompt_tokens = 0
