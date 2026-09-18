@@ -1847,6 +1847,96 @@ def _install_llama_native_log_filter() -> None:
         logger.warning("could not install llama native log filter: %s", e)
 
 
+def create_vision_chat_handler(
+    clip_model_path: str,
+    model_path: Optional[str] = None,
+    chat_format: Optional[str] = None,
+    verbose: bool = False,
+):
+    """Instantiate the appropriate multimodal vision chat handler for llama-cpp-python.
+
+    Validates that:
+    1. clip_model_path exists on disk.
+    2. Model is not combining MTP speculative decoding with mmproj.
+    3. Selects the best matching handler from llama_chat_format:
+       - MTMDChatHandler (unified MTMD handler in modern llama.cpp / llama-cpp-python 0.3.x)
+       - Qwen25VLChatHandler (for Qwen2-VL, Qwen2.5-VL, Qwen3.5)
+       - Llava15ChatHandler / Llava16ChatHandler (for LLaVA family)
+       - MiniCPMv26ChatHandler (for MiniCPM-V)
+       - MoondreamChatHandler (for Moondream)
+       - NanoLlavaChatHandler (for NanoLlava)
+       - Gemma4ChatHandler (for Gemma vision)
+    """
+    if not clip_model_path or not os.path.exists(clip_model_path):
+        raise FileNotFoundError(f"Multimodal projector file not found on disk: {clip_model_path}")
+
+    # Inspect MTP configuration if present in model or environment
+    if os.environ.get("SPEC_TYPE", "").lower() in ("mtp", "draft-mtp") or os.environ.get("ENABLE_MTP", "").lower() in ("1", "true", "yes"):
+        raise RuntimeError(
+            "llama.cpp multimodal vision (--mmproj) is currently incompatible with MTP speculative decoding. "
+            "Please disable MTP to run vision models with an mmproj projector."
+        )
+
+    try:
+        from llama_cpp import llama_chat_format
+    except ImportError as e:
+        raise RuntimeError(f"Cannot import llama_cpp.llama_chat_format to initialize vision support: {e}")
+
+    # Determine candidate handler classes based on model name / chat_format / available handlers
+    model_name_lower = os.path.basename(model_path or "").lower()
+    format_lower = (chat_format or "").lower()
+
+    # Prioritized handler selection
+    selected_cls = None
+
+    if "qwen" in model_name_lower or "qwen" in format_lower:
+        if hasattr(llama_chat_format, "Qwen25VLChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Qwen25VLChatHandler")
+        elif hasattr(llama_chat_format, "MTMDChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
+    elif "llava-1.6" in model_name_lower or "llava-1.6" in format_lower or "llava16" in format_lower:
+        if hasattr(llama_chat_format, "Llava16ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Llava16ChatHandler")
+    elif "llava" in model_name_lower or "llava" in format_lower:
+        if hasattr(llama_chat_format, "Llava15ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Llava15ChatHandler")
+    elif "minicpm" in model_name_lower or "minicpm" in format_lower:
+        if hasattr(llama_chat_format, "MiniCPMv26ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MiniCPMv26ChatHandler")
+    elif "moondream" in model_name_lower or "moondream" in format_lower:
+        if hasattr(llama_chat_format, "MoondreamChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MoondreamChatHandler")
+    elif "nanollava" in model_name_lower or "nanollava" in format_lower:
+        if hasattr(llama_chat_format, "NanoLlavaChatHandler"):
+            selected_cls = getattr(llama_chat_format, "NanoLlavaChatHandler")
+    elif "gemma" in model_name_lower or "gemma" in format_lower:
+        if hasattr(llama_chat_format, "Gemma4ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Gemma4ChatHandler")
+
+    # If no family-specific match, fall back to MTMDChatHandler or Llava15ChatHandler
+    if selected_cls is None:
+        if hasattr(llama_chat_format, "MTMDChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
+        elif hasattr(llama_chat_format, "Llava15ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Llava15ChatHandler")
+
+    if selected_cls is None:
+        raise RuntimeError("No suitable multimodal vision chat handler found in llama-cpp-python.")
+
+    cls_name = getattr(selected_cls, "__name__", str(selected_cls))
+    logger.info("Initializing vision chat handler %s with projector %s", cls_name, clip_model_path)
+    try:
+        import inspect
+        sig = inspect.signature(selected_cls.__init__)
+        init_kwargs = {"clip_model_path": clip_model_path}
+        if "verbose" in sig.parameters:
+            init_kwargs["verbose"] = verbose
+        return selected_cls(**init_kwargs)
+    except Exception as e:
+        logger.error("Failed to initialize vision chat handler %s: %s", cls_name, e)
+        raise RuntimeError(f"Vision projector initialization failed with {cls_name}: {e}")
+
+
 def main() -> None:
     load_req = _read_line()
     if not load_req or load_req.get("type") != "load":
@@ -1903,6 +1993,20 @@ def main() -> None:
     except Exception as e:
         _emit({"type": "load_error", "error": str(e)})
         return
+
+    clip_model_path = load_req.get("clip_model_path")
+    chat_handler = None
+    if clip_model_path:
+        try:
+            chat_handler = create_vision_chat_handler(
+                clip_model_path=clip_model_path,
+                model_path=model_path,
+                chat_format=chat_format,
+                verbose=False,
+            )
+        except Exception as e:
+            _emit({"type": "load_error", "error": f"Failed to initialize multimodal vision projector: {e}"})
+            return
 
     try:
         from llama_cpp import Llama
@@ -1965,11 +2069,14 @@ def main() -> None:
                 kwargs["type_k"] = cache_type_k
             if cache_type_v is not None:
                 kwargs["type_v"] = cache_type_v
+            if chat_handler is not None:
+                kwargs["chat_handler"] = chat_handler
             logger.debug(
                 "Loading llama.cpp with config:\n%s",
                 json.dumps(
                     {
                         "model_path": model_path,
+                        "clip_model_path": clip_model_path,
                         "n_ctx": cur_ctx,
                         "n_batch": n_batch,
                         "n_threads": n_threads,
@@ -1984,6 +2091,7 @@ def main() -> None:
                         "chat_format": chat_format,
                         "cache_type_k": cache_type_k,
                         "cache_type_v": cache_type_v,
+                        "has_chat_handler": chat_handler is not None,
                         "verbose": True,
                     },
                     indent=2,

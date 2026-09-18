@@ -11,6 +11,11 @@ export interface DeploymentInput {
   account_id: string;
   model_repo: string;
   model_file: string;
+  /**
+     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * @nullable
+     */
+  mmproj_file?: string | null;
   model_name: string;
   estimated_quota_hours: number;
   config?: DeploymentConfig;

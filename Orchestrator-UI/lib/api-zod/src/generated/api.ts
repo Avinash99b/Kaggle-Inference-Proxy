@@ -66,6 +66,7 @@ export const ListDeploymentsResponse = zod.object({
   "account_id": zod.string(),
   "model_repo": zod.string(),
   "model_file": zod.string(),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF file for vision models.'),
   "model_name": zod.string(),
   "notebook_url": zod.string().nullable(),
   "status": zod.enum(['created', 'running', 'stopped', 'error']),
@@ -77,6 +78,7 @@ export const ListDeploymentsResponse = zod.object({
   "kill_locked": zod.boolean().optional(),
   "config": zod.object({
   "enable_embeddings": zod.boolean().optional().describe('Enable vector embedding output mode on the worker model.'),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
   "gpu": zod.object({
   "attempt_dual_gpu_split": zod.boolean().optional().describe('Use both GPUs when available (2+ GPUs detected).'),
   "split_mode": zod.enum(['tensor', 'layer', 'auto']).optional().describe('tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.\n'),
@@ -116,10 +118,12 @@ export const CreateDeploymentBody = zod.object({
   "account_id": zod.string(),
   "model_repo": zod.string(),
   "model_file": zod.string(),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
   "model_name": zod.string(),
   "estimated_quota_hours": zod.number(),
   "config": zod.object({
   "enable_embeddings": zod.boolean().optional().describe('Enable vector embedding output mode on the worker model.'),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
   "gpu": zod.object({
   "attempt_dual_gpu_split": zod.boolean().optional().describe('Use both GPUs when available (2+ GPUs detected).'),
   "split_mode": zod.enum(['tensor', 'layer', 'auto']).optional().describe('tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.\n'),

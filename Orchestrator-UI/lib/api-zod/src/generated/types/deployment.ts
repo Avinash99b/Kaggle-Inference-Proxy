@@ -14,6 +14,11 @@ export interface Deployment {
   account_id: string;
   model_repo: string;
   model_file: string;
+  /**
+     * Optional multimodal projector GGUF file for vision models.
+     * @nullable
+     */
+  mmproj_file?: string | null;
   model_name: string;
   /** @nullable */
   notebook_url: string | null;

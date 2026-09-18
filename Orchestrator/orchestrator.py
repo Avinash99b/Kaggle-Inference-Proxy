@@ -332,6 +332,7 @@ class DeploymentState:
     notebook_status: str
     worker_id: str
     created_at: float
+    mmproj_file: Optional[str] = None
     started_at: Optional[float] = None
     last_status_check: float = field(default_factory=time.time)
     error_message: Optional[str] = None
@@ -1638,6 +1639,7 @@ class NotebookGenerator:
             "import os\n"
             f"TARGET_MODEL_REPO = \"{deployment.model_repo}\"\n"
             f"FILE_NAME = \"{deployment.model_file}\"\n"
+            f"MMPROJ_FILE = \"{deployment.mmproj_file or ''}\"\n"
             f"PROXY_URL = \"{config.proxy_url}\"\n"
             f"WORKER_ID = \"{deployment.worker_id}\"\n"
             f"WORKER_SECRET = \"{config.proxy_shared_secret}\"\n"
@@ -1648,6 +1650,7 @@ class NotebookGenerator:
             "    \"TARGET_MODEL_REPO\": TARGET_MODEL_REPO,\n"
             "    \"PROXY_URL\": PROXY_URL,\n"
             "    \"FILE_NAME\": FILE_NAME,\n"
+            "    \"MMPROJ_FILE\": MMPROJ_FILE,\n"
             "    \"WORKER_ID\": WORKER_ID,\n"
             "    \"WORKER_SECRET\": WORKER_SECRET,\n"
             "    \"HUGGINGFACE_TOKEN\": HF_TOKEN,\n"
@@ -3375,6 +3378,7 @@ class Orchestrator:
                     model_name=deployment.model_name,
                     estimated_hours=estimated_hours,
                     config=deployment.config,
+                    mmproj_file=deployment.mmproj_file,
                     failed_account_ids=list(previous_failed_accounts),
                 )
                 logger.info(
@@ -3422,6 +3426,7 @@ class Orchestrator:
         model_name: str,
         estimated_hours: int,
         config: Optional[dict] = None,
+        mmproj_file: Optional[str] = None,
         failed_account_ids: Optional[List[str]] = None,
     ) -> DeploymentState:
         """Create and deploy a new inference server."""
@@ -3475,6 +3480,7 @@ class Orchestrator:
                 model_name=model_name,
                 model_repo=model_repo,
                 model_file=model_file,
+                mmproj_file=mmproj_file,
                 notebook_id="",
                 notebook_url="",
                 notebook_status="creating",
@@ -3763,6 +3769,7 @@ async def list_deployments():
                 "model_name": d.model_name,
                 "model_repo": d.model_repo,
                 "model_file": d.model_file,
+                "mmproj_file": d.mmproj_file,
                 "notebook_id": d.notebook_id,
                 "notebook_url": d.notebook_url,
                 "notebook_status": d.notebook_status,
@@ -3793,6 +3800,7 @@ async def get_deployment(deployment_id: str):
         "model_name": d.model_name,
         "model_repo": d.model_repo,
         "model_file": d.model_file,
+        "mmproj_file": d.mmproj_file,
         "notebook_id": d.notebook_id,
         "notebook_url": d.notebook_url,
         "notebook_status": d.notebook_status,
@@ -3874,6 +3882,7 @@ async def deploy(body: dict):
         account_id = body.get("account_id")
         model_repo = body.get("model_repo")
         model_file = body.get("model_file")
+        mmproj_file = body.get("mmproj_file") or (body.get("config", {}) or {}).get("mmproj_file")
         model_name = body.get("model_name")
         estimated_hours = body.get("estimated_quota_hours", 1)
         deploy_config = body.get("config")
@@ -3897,6 +3906,7 @@ async def deploy(body: dict):
             model_name=model_name,
             estimated_hours=estimated_hours,
             config=deploy_config,
+            mmproj_file=mmproj_file,
         )
 
         return {

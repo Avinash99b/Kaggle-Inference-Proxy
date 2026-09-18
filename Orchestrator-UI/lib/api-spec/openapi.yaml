@@ -279,6 +279,11 @@ components:
           type: string
         model_file:
           type: string
+        mmproj_file:
+          type:
+          - string
+          - 'null'
+          description: Optional multimodal projector GGUF file for vision models.
         model_name:
           type: string
         notebook_url:
@@ -338,6 +343,11 @@ components:
         enable_embeddings:
           type: boolean
           description: Enable vector embedding output mode on the worker model.
+        mmproj_file:
+          type:
+          - string
+          - 'null'
+          description: Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
         gpu:
           type: object
           description: llama.cpp / GPU load settings.
@@ -463,6 +473,11 @@ components:
           type: string
         model_file:
           type: string
+        mmproj_file:
+          type:
+          - string
+          - 'null'
+          description: Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
         model_name:
           type: string
         estimated_quota_hours:

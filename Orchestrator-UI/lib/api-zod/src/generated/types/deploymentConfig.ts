@@ -15,6 +15,11 @@ import type { DeploymentConfigVramManagement } from './deploymentConfigVramManag
 export interface DeploymentConfig {
   /** Enable vector embedding output mode on the worker model. */
   enable_embeddings?: boolean;
+  /**
+     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * @nullable
+     */
+  mmproj_file?: string | null;
   /** llama.cpp / GPU load settings. */
   gpu?: DeploymentConfigGpu;
   /** VRAM / context-shrink safety knobs. */

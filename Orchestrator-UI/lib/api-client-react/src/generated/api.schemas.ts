@@ -160,6 +160,11 @@ export type DeploymentConfigDefaultGeneration = {
 export interface DeploymentConfig {
   /** Enable vector embedding output mode on the worker model. */
   enable_embeddings?: boolean;
+  /**
+     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * @nullable
+     */
+  mmproj_file?: string | null;
   /** llama.cpp / GPU load settings. */
   gpu?: DeploymentConfigGpu;
   /** VRAM / context-shrink safety knobs. */
@@ -174,6 +179,11 @@ export interface Deployment {
   account_id: string;
   model_repo: string;
   model_file: string;
+  /**
+     * Optional multimodal projector GGUF file for vision models.
+     * @nullable
+     */
+  mmproj_file?: string | null;
   model_name: string;
   /** @nullable */
   notebook_url: string | null;
@@ -197,6 +207,11 @@ export interface DeploymentInput {
   account_id: string;
   model_repo: string;
   model_file: string;
+  /**
+     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * @nullable
+     */
+  mmproj_file?: string | null;
   model_name: string;
   estimated_quota_hours: number;
   config?: DeploymentConfig;

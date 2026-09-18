@@ -6,6 +6,20 @@ export interface GgufFile {
   size: number;
 }
 
+export function isMmprojFile(filename: string | undefined): boolean {
+  if (!filename) return false;
+  const base = filename.split('/').pop()?.toLowerCase() ?? filename.toLowerCase();
+  if (!base.endsWith('.gguf')) return false;
+  return base.includes('mmproj') || base.includes('clip') || base.startsWith('projector');
+}
+
+export function isMainModelFile(filename: string | undefined): boolean {
+  if (!filename) return false;
+  const base = filename.split('/').pop()?.toLowerCase() ?? filename.toLowerCase();
+  if (!base.endsWith('.gguf')) return false;
+  return !isMmprojFile(filename);
+}
+
 interface HfTreeEntry {
   type: 'file' | 'directory';
   path: string;

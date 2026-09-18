@@ -256,6 +256,7 @@ CONFIG = load_or_create_config(CONFIG_PATH, DEFAULT_CONFIG)
 # --- Env-var overrides (these are what the orchestrator/dashboard sets) --- #
 TARGET_MODEL_REPO = os.environ.get("TARGET_MODEL_REPO")
 FILE_NAME = os.environ.get("FILE_NAME")
+MMPROJ_FILE = os.environ.get("MMPROJ_FILE", "").strip() or None
 PROXY_URL = os.environ.get("PROXY_URL", "http://0.0.0.0:8000")
 WORKER_ID = os.environ.get("WORKER_ID", "kaggle-worker-1")
 WORKER_SECRET = os.environ.get("WORKER_SECRET", "change-me-worker-secret")
@@ -300,8 +301,8 @@ logger = logging.getLogger("worker")
 
 os.makedirs(CONFIG["model_cache_dir"], exist_ok=True)
 
-logger.info("Starting inference server worker '%s' -> proxy %s (target model: %s)",
-            WORKER_ID, PROXY_URL, TARGET_MODEL_ID)
+logger.info("Starting inference server worker '%s' -> proxy %s (target model: %s, mmproj: %s)",
+            WORKER_ID, PROXY_URL, TARGET_MODEL_ID, MMPROJ_FILE or "none")
 
 # --------------------------------------------------------------------------- #
 # Step 2: GPU detection
@@ -753,7 +754,8 @@ def compute_dynamic_n_ctx(model_path: str, desired_n_ctx: int, n_gpu_layers: int
                            n_batch: int, vram: VramManager, config: dict,
                            hyper: Optional[dict] = None,
                            cache_type_k: Optional[str] = None,
-                           cache_type_v: Optional[str] = None) -> int:
+                           cache_type_v: Optional[str] = None,
+                           clip_model_path: Optional[str] = None) -> int:
     if not vram.relevant_gpu_indices():
         return desired_n_ctx
 
@@ -777,9 +779,17 @@ def compute_dynamic_n_ctx(model_path: str, desired_n_ctx: int, n_gpu_layers: int
         kv_per_token = 128 * 1024
         n_ctx_cap = desired_n_ctx
 
+    # Multimodal projector overhead: model weights + vision compute graph buffer (~256MB)
+    mmproj_overhead = 0
+    if clip_model_path and os.path.exists(clip_model_path):
+        mmproj_size = os.path.getsize(clip_model_path)
+        mmproj_overhead = mmproj_size + 256 * 1024 * 1024
+        logger.info("Accounting for multimodal vision projector in VRAM: %.2f GB (weights=%.2f GB + 256MB buffer)",
+                    mmproj_overhead / (1024 ** 3), mmproj_size / (1024 ** 3))
+
     flat_overhead = max(512 * 1024 ** 2, n_batch * 1024 * 1024)
     per_token_compute_overhead = 2 * 1024  # ~2KB/token, conservative estimate
-    available_for_kv = usable_free - weight_bytes - flat_overhead
+    available_for_kv = usable_free - weight_bytes - mmproj_overhead - flat_overhead
 
     if available_for_kv <= 0:
         max_ctx_by_vram = 0
@@ -832,6 +842,79 @@ def _stderr_has_cuda_oom(stderr_text: str) -> bool:
     return False
 
 
+def create_vision_chat_handler(
+    clip_model_path: str,
+    model_path: Optional[str] = None,
+    chat_format: Optional[str] = None,
+    verbose: bool = False,
+):
+    """Instantiate the appropriate multimodal vision chat handler for llama-cpp-python."""
+    if not clip_model_path or not os.path.exists(clip_model_path):
+        raise FileNotFoundError(f"Multimodal projector file not found on disk: {clip_model_path}")
+
+    if os.environ.get("SPEC_TYPE", "").lower() in ("mtp", "draft-mtp") or os.environ.get("ENABLE_MTP", "").lower() in ("1", "true", "yes"):
+        raise RuntimeError(
+            "llama.cpp multimodal vision (--mmproj) is currently incompatible with MTP speculative decoding. "
+            "Please disable MTP to run vision models with an mmproj projector."
+        )
+
+    try:
+        from llama_cpp import llama_chat_format
+    except ImportError as e:
+        raise RuntimeError(f"Cannot import llama_cpp.llama_chat_format to initialize vision support: {e}")
+
+    model_name_lower = os.path.basename(model_path or "").lower()
+    format_lower = (chat_format or "").lower()
+
+    selected_cls = None
+
+    if "qwen" in model_name_lower or "qwen" in format_lower:
+        if hasattr(llama_chat_format, "Qwen25VLChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Qwen25VLChatHandler")
+        elif hasattr(llama_chat_format, "MTMDChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
+    elif "llava-1.6" in model_name_lower or "llava-1.6" in format_lower or "llava16" in format_lower:
+        if hasattr(llama_chat_format, "Llava16ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Llava16ChatHandler")
+    elif "llava" in model_name_lower or "llava" in format_lower:
+        if hasattr(llama_chat_format, "Llava15ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Llava15ChatHandler")
+    elif "minicpm" in model_name_lower or "minicpm" in format_lower:
+        if hasattr(llama_chat_format, "MiniCPMv26ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MiniCPMv26ChatHandler")
+    elif "moondream" in model_name_lower or "moondream" in format_lower:
+        if hasattr(llama_chat_format, "MoondreamChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MoondreamChatHandler")
+    elif "nanollava" in model_name_lower or "nanollava" in format_lower:
+        if hasattr(llama_chat_format, "NanoLlavaChatHandler"):
+            selected_cls = getattr(llama_chat_format, "NanoLlavaChatHandler")
+    elif "gemma" in model_name_lower or "gemma" in format_lower:
+        if hasattr(llama_chat_format, "Gemma4ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Gemma4ChatHandler")
+
+    if selected_cls is None:
+        if hasattr(llama_chat_format, "MTMDChatHandler"):
+            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
+        elif hasattr(llama_chat_format, "Llava15ChatHandler"):
+            selected_cls = getattr(llama_chat_format, "Llava15ChatHandler")
+
+    if selected_cls is None:
+        raise RuntimeError("No suitable multimodal vision chat handler found in llama-cpp-python.")
+
+    cls_name = getattr(selected_cls, "__name__", str(selected_cls))
+    logger.info("Initializing vision chat handler %s with projector %s", cls_name, clip_model_path)
+    try:
+        import inspect
+        sig = inspect.signature(selected_cls.__init__)
+        init_kwargs = {"clip_model_path": clip_model_path}
+        if "verbose" in sig.parameters:
+            init_kwargs["verbose"] = verbose
+        return selected_cls(**init_kwargs)
+    except Exception as e:
+        logger.error("Failed to initialize vision chat handler %s: %s", cls_name, e)
+        raise RuntimeError(f"Vision projector initialization failed with {cls_name}: {e}")
+
+
 # --------------------------------------------------------------------------- #
 # Step 6: single-model manager (download/load ONE model at startup)
 #
@@ -846,13 +929,15 @@ def _stderr_has_cuda_oom(stderr_text: str) -> bool:
 
 
 class ModelManager:
-    def __init__(self, config: dict, target_repo: str, file_name: str):
+    def __init__(self, config: dict, target_repo: str, file_name: str, mmproj_file: Optional[str] = None):
         self.config = config
         self.target_repo = target_repo
         self.file_name = file_name
+        self.mmproj_file = mmproj_file
         self.target_model_id = f"{target_repo}/{file_name}"
         self.cache_dir = config["model_cache_dir"]
         self.current_local_path: Optional[str] = None
+        self.current_mmproj_path: Optional[str] = None
         self.status: str = "loading_model"  # "loading_model" | "idle" | "busy"
         self.disk_cache = DiskCacheManager(self.cache_dir, config)
         self.vram = VramManager(config)
@@ -882,9 +967,8 @@ class ModelManager:
             logger.warning("Could not fetch remote size for %s/%s: %s", repo, filename, e)
             return None
 
-    def _resolve_local_path(self) -> str:
+    def _download_hf_file(self, filename: str, desc: str = "model") -> str:
         repo = self.target_repo
-        filename = self.file_name
         cache_key = f"{repo}/{filename}"
         token = self.config.get("huggingface_token") or None
 
@@ -892,7 +976,8 @@ class ModelManager:
         max_retries = dl_cfg.get("max_retries", 4)
         backoff = dl_cfg.get("retry_backoff_seconds", 5)
 
-        already_cached = cache_key in self.disk_cache.entries and             os.path.exists(self.disk_cache.entries[cache_key]["path"])
+        already_cached = cache_key in self.disk_cache.entries and \
+            os.path.exists(self.disk_cache.entries[cache_key]["path"])
         if not already_cached:
             disk_cfg = self.config.get("disk_management", {})
             if disk_cfg.get("enabled", True):
@@ -902,32 +987,40 @@ class ModelManager:
                     if not ok:
                         free_gb = self.disk_cache.free_space_bytes(self.cache_dir) / (1024 ** 3)
                         raise RuntimeError(
-                            f"Not enough disk space to download '{self.target_model_id}' "
+                            f"Not enough disk space to download {desc} '{repo}/{filename}' "
                             f"({remote_size / (1024 ** 3):.2f} GB needed, only "
                             f"{free_gb:.2f} GB free even after evicting all evictable cached models).")
                 else:
-                    logger.info("Proceeding without a pre-download space check for '%s' "
-                                "(remote size unknown).", self.target_model_id)
+                    logger.info("Proceeding without a pre-download space check for %s '%s/%s' "
+                                "(remote size unknown).", desc, repo, filename)
 
         last_err = None
         for attempt in range(1, max_retries + 1):
             try:
-                logger.info("Resolving '%s' from %s (attempt %d/%d)...", filename, repo, attempt, max_retries)
+                logger.info("Resolving %s '%s' from %s (attempt %d/%d)...", desc, filename, repo, attempt, max_retries)
                 path = hf_hub_download(repo_id=repo, filename=filename, cache_dir=self.cache_dir, token=token)
-                logger.info("Model resolved at %s", path)
+                logger.info("%s resolved at %s", desc.capitalize(), path)
                 size = os.path.getsize(path)
                 self.disk_cache.touch(cache_key, path, size)
                 return path
             except Exception as e:
                 last_err = e
-                logger.warning("Download attempt %d failed: %s", attempt, e)
+                logger.warning("Download attempt %d for %s '%s' failed: %s", attempt, desc, filename, e)
                 disk_cfg = self.config.get("disk_management", {})
                 if disk_cfg.get("enabled", True):
                     remote_size = self._remote_file_size(repo, filename, token)
                     if remote_size:
                         self.disk_cache.ensure_space_for(remote_size)
                 time.sleep(backoff * attempt)
-        raise RuntimeError(f"Failed to download model '{self.target_model_id}' after {max_retries} attempts: {last_err}")
+        raise RuntimeError(f"Failed to download {desc} '{repo}/{filename}' after {max_retries} attempts: {last_err}")
+
+    def _resolve_local_path(self) -> str:
+        return self._download_hf_file(self.file_name, desc="model")
+
+    def _resolve_mmproj_path(self) -> Optional[str]:
+        if not self.mmproj_file:
+            return None
+        return self._download_hf_file(self.mmproj_file, desc="multimodal projector")
 
     def _try_load_probe(self, n_ctx: int, n_gpu_layers: int, n_batch: int,
                          n_threads: int, attempt_dual: bool,
@@ -937,7 +1030,8 @@ class ModelManager:
                          offload_kqv: bool = True,
                          use_mmap: bool = True,
                          cache_type_k: Optional[str] = None,
-                         cache_type_v: Optional[str] = None) -> None:
+                         cache_type_v: Optional[str] = None,
+                         clip_model_path: Optional[str] = None) -> None:
         """Loads the model in-process JUST to validate that these settings
         actually work (VRAM fits, no OOM), then immediately releases it.
         The real inference calls happen in a persistent child process via
@@ -969,6 +1063,13 @@ class ModelManager:
             kwargs["type_k"] = cache_type_k
         if cache_type_v is not None:
             kwargs["type_v"] = cache_type_v
+        if clip_model_path:
+            chat_handler = create_vision_chat_handler(
+                clip_model_path=clip_model_path,
+                model_path=self.current_local_path,
+                verbose=False,
+            )
+            kwargs["chat_handler"] = chat_handler
         llm = None
         try:
             if attempt_dual:
@@ -1029,6 +1130,13 @@ class ModelManager:
             model_path = self._resolve_local_path()
             self.current_local_path = model_path
 
+            mmproj_path = None
+            if self.mmproj_file:
+                logger.info("Resolving multimodal projector '%s' from repo '%s'...", self.mmproj_file, self.target_repo)
+                mmproj_path = self._resolve_mmproj_path()
+                self.current_mmproj_path = mmproj_path
+                logger.info("Multimodal projector resolved at %s", mmproj_path)
+
             gpu_cfg = self.config.get("gpu", {})
             configured_n_ctx = gpu_cfg.get("n_ctx", "max")
             n_gpu_layers = gpu_cfg.get("n_gpu_layers", -1) if GPU_COUNT > 0 else 0
@@ -1069,7 +1177,8 @@ class ModelManager:
                 n_ctx = compute_dynamic_n_ctx(model_path, desired_n_ctx, n_gpu_layers,
                                             n_batch, self.vram, self.config, hyper=hyper,
                                             cache_type_k=cache_type_k,
-                                            cache_type_v=cache_type_v)
+                                            cache_type_v=cache_type_v,
+                                            clip_model_path=mmproj_path)
 
             # GPU split configuration
             attempt_dual = GPU_COUNT >= 2 and gpu_cfg.get("attempt_dual_gpu_split", True)
@@ -1122,7 +1231,8 @@ class ModelManager:
                                          attempt_dual, configured_split_mode,
                                          flash_attn, configured_tensor_split,
                                          offload_kqv, use_mmap,
-                                         cache_type_k, cache_type_v)
+                                         cache_type_k, cache_type_v,
+                                         clip_model_path=mmproj_path)
 
                     # Success! Store resolved settings for per-job runners.
                     self.n_ctx = n_ctx
@@ -1218,7 +1328,7 @@ class ModelManager:
             pass
 
 
-MODELS = ModelManager(CONFIG, TARGET_MODEL_REPO, FILE_NAME)
+MODELS = ModelManager(CONFIG, TARGET_MODEL_REPO, FILE_NAME, MMPROJ_FILE)
 
 # Path to the child-process entrypoint script, expected alongside this file.
 _RUNNER_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference_runner_proc.py")
@@ -1304,6 +1414,7 @@ class PersistentRunner:
         load_req = {
             "type": "load",
             "model_path": MODELS.current_local_path,
+            "clip_model_path": MODELS.current_mmproj_path,
             "n_ctx": MODELS.n_ctx,
             "n_batch": MODELS.n_batch,
             "n_threads": MODELS.n_threads,
@@ -2234,11 +2345,12 @@ def run_inference_streaming(payload: dict, job_id: str, on_token) -> dict:
 
 
 class ProxyClient:
-    def __init__(self, config: dict, target_model_id: str, target_repo: str, file_name: str):
+    def __init__(self, config: dict, target_model_id: str, target_repo: str, file_name: str, mmproj_file: Optional[str] = None):
         self.config = config
         self.target_model_id = target_model_id
         self.target_repo = target_repo
         self.file_name = file_name
+        self.mmproj_file = mmproj_file
         self.proxy_url = config["proxy_url"].rstrip("/")
         self.ws_url = self.proxy_url.replace("http://", "ws://").replace("https://", "wss://")             + config["transport"]["ws_path"]
         self.worker_id = config["worker_id"]
@@ -2291,12 +2403,12 @@ class ProxyClient:
         # The proxy routes purely by "is this model id a key in
         # worker.models" -- it doesn't currently read capability flags out
         # of this metadata dict for routing decisions. "supports_embeddings"
-        # is included anyway so a dashboard/operator can see at a glance
-        # which connected workers were started with ENABLE_EMBEDDINGS,
-        # without having to know that out-of-band.
+        # and "supports_vision" are included for dashboard/operator visibility.
         return {
             "repo": self.target_repo,
             "file": self.file_name,
+            "mmproj_file": self.mmproj_file,
+            "supports_vision": bool(getattr(MODELS, "current_mmproj_path", None)),
             "supports_embeddings": ENABLE_EMBEDDINGS,
         }
 
@@ -2743,7 +2855,7 @@ async def main():
     # proxy (and any load-time OOM gets shrunk gracefully by the crash path).
     threading.Thread(target=_warm_up_runner, daemon=True, name="warmup").start()
 
-    client = ProxyClient(CONFIG, MODELS.target_model_id, TARGET_MODEL_REPO, FILE_NAME)
+    client = ProxyClient(CONFIG, MODELS.target_model_id, TARGET_MODEL_REPO, FILE_NAME, MMPROJ_FILE)
     monitor_task = asyncio.create_task(disk_monitor_loop())
     try:
         while True:

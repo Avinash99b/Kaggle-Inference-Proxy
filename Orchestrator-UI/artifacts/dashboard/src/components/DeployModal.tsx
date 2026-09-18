@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useCreateDeployment, useListAccounts } from '@workspace/api-client-react';
-import { useHuggingFaceGgufFiles } from '@/hooks/useHuggingFaceGgufFiles';
+import { useHuggingFaceGgufFiles, isMmprojFile, isMainModelFile } from '@/hooks/useHuggingFaceGgufFiles';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { useToast } from '@/hooks/use-toast';
 import {
@@ -26,6 +26,7 @@ import {
   HardDrive,
   Star,
   Search,
+  Eye,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -311,6 +312,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const [repo, setRepo] = useState('');
   const [debouncedRepo, setDebouncedRepo] = useState('');
   const [modelFile, setModelFile] = useState('');
+  const [mmprojFile, setMmprojFile] = useState('');
   const [modelName, setModelName] = useState('');
   const [hours, setHours] = useState('1');
   const [llamaConfig, setLlamaConfig] = useState(DEFAULT_LLAMA_CONFIG);
@@ -332,6 +334,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
 
   useEffect(() => {
     setModelFile('');
+    setMmprojFile('');
   }, [debouncedRepo]);
 
   const {
@@ -339,6 +342,15 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
     isFetching: isFetchingFiles,
     error: filesError,
   } = useHuggingFaceGgufFiles(debouncedRepo);
+
+  const modelCandidates = useMemo(() => {
+    const main = ggufFiles.filter((f) => isMainModelFile(f.path));
+    return main.length > 0 ? main : ggufFiles;
+  }, [ggufFiles]);
+
+  const mmprojCandidates = useMemo(() => {
+    return ggufFiles.filter((f) => isMmprojFile(f.path));
+  }, [ggufFiles]);
 
   const requestedSeconds = parseFloat(hours) * 3600;
   const isOverQuota = requestedSeconds > remainingSeconds;
@@ -354,6 +366,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
           account_id: accountId,
           model_repo: repo,
           model_file: modelFile,
+          mmproj_file: mmprojFile || undefined,
           model_name: modelName || modelFile.split('/').pop()?.replace('.gguf', '') || modelFile,
           estimated_quota_hours: parseFloat(hours),
           config: buildConfigFromState(llamaConfig),
@@ -425,18 +438,18 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
                   <Loader2 className="w-3 h-3 animate-spin" /> Fetching…
                 </span>
               )}
-              {!isFetchingFiles && ggufFiles.length > 0 && (
+              {!isFetchingFiles && modelCandidates.length > 0 && (
                 <span className="text-xs text-muted-foreground font-mono">
-                  {ggufFiles.length} file{ggufFiles.length !== 1 ? 's' : ''}
+                  {modelCandidates.length} file{modelCandidates.length !== 1 ? 's' : ''}
                 </span>
               )}
             </div>
 
             <ModelFilePicker
-              files={ggufFiles}
+              files={modelCandidates}
               value={modelFile}
               onChange={setModelFile}
-              disabled={pickerDisabled || ggufFiles.length === 0}
+              disabled={pickerDisabled || modelCandidates.length === 0}
               isLoading={isFetchingFiles}
               placeholder={pickerPlaceholder}
             />
@@ -448,6 +461,35 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
               </p>
             )}
           </div>
+
+          {/* Multimodal Projector (mmproj) Picker - displayed when repo has vision projectors */}
+          {mmprojCandidates.length > 0 && (
+            <div className="space-y-1.5 p-3 rounded-lg border border-primary/20 bg-primary/5">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <Eye className="w-4 h-4 text-primary" />
+                  <Label className="text-foreground text-sm font-medium">
+                    Vision Projector (MMPROJ File)
+                  </Label>
+                </div>
+                <span className="text-[11px] font-medium text-primary font-mono">
+                  {mmprojCandidates.length} candidate{mmprojCandidates.length !== 1 ? 's' : ''}
+                </span>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Vision projector GGUF for multimodal / image understanding. Select a projector or leave empty for text-only mode.
+              </p>
+
+              <ModelFilePicker
+                files={mmprojCandidates}
+                value={mmprojFile}
+                onChange={setMmprojFile}
+                disabled={pickerDisabled}
+                isLoading={isFetchingFiles}
+                placeholder="None (Text Only - no vision)"
+              />
+            </div>
+          )}
 
           {/* Deployment Name */}
           <div className="space-y-1.5">

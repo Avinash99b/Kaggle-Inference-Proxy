@@ -340,6 +340,20 @@ export function DeploymentsTab() {
                         {dep.model_file}
                       </span>
                     </div>
+                    {dep.mmproj_file && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-muted-foreground flex items-center gap-1">
+                          <Eye className="w-3.5 h-3.5 text-primary" />
+                          Projector
+                        </span>
+                        <span
+                          className="font-mono text-primary font-medium truncate max-w-[160px]"
+                          title={dep.mmproj_file}
+                        >
+                          {dep.mmproj_file}
+                        </span>
+                      </div>
+                    )}
                     {dep.quota_reserved_seconds != null && (
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-muted-foreground">Reserved</span>

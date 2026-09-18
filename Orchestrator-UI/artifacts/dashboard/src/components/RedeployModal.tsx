@@ -25,7 +25,7 @@ import {
   buildConfigFromState,
   parseGpuConfig,
 } from '@/components/LlamaConfigFields';
-import { Loader2, AlertCircle, RotateCcw } from 'lucide-react';
+import { Loader2, AlertCircle, RotateCcw, Eye } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 // ---------------------------------------------------------------------------
@@ -89,6 +89,7 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
           account_id: selectedAccountId,
           model_repo: deployment.model_repo,
           model_file: deployment.model_file,
+          mmproj_file: deployment.mmproj_file || undefined,
           model_name: deployment.model_name,
           estimated_quota_hours: hours,
           config: buildConfigFromState(llamaConfig),
@@ -150,6 +151,17 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
                 {deployment?.model_file}
               </span>
             </div>
+            {deployment?.mmproj_file && (
+              <div className="flex justify-between items-center text-xs">
+                <span className="text-muted-foreground flex items-center gap-1">
+                  <Eye className="w-3.5 h-3.5 text-primary" />
+                  Vision Projector
+                </span>
+                <span className="font-mono text-primary font-medium truncate max-w-[260px]" title={deployment?.mmproj_file}>
+                  {deployment?.mmproj_file}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between items-center text-xs">
               <span className="text-muted-foreground">Reserved</span>
               <span className="font-mono text-foreground font-medium">
