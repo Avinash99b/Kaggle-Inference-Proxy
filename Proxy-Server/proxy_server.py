@@ -519,15 +519,29 @@ def _estimate_tokens_from_chars(text: str) -> int:
 
 
 def _estimate_chat_prompt_tokens(messages: list) -> int:
-    # Match the runner's earlier accounting: it only considered each
-    # message's "content" field.
-    total_chars = 0
+    # Estimate prompt token usage, accounting for text characters (approx 4 chars/token)
+    # and multimodal image blocks (~2048 tokens/image) rather than counting raw base64 string bytes.
+    total_tokens = 0
     for m in messages or []:
         if not isinstance(m, dict):
             continue
-        if "content" in m:
-            total_chars += len(str(m.get("content") or ""))
-    return max(0, total_chars // 4)
+        content = m.get("content")
+        if isinstance(content, str):
+            total_tokens += max(0, len(content) // 4)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        total_tokens += max(0, len(str(part.get("text") or "")) // 4)
+                    elif part.get("type") in ("image_url", "image", "video") or "image_url" in part or "image" in part:
+                        total_tokens += 2048  # conservative vision token allocation per image
+                    else:
+                        total_tokens += max(0, len(str(part)) // 4)
+                elif isinstance(part, str):
+                    total_tokens += max(0, len(part) // 4)
+        elif content is not None:
+            total_tokens += max(0, len(str(content)) // 4)
+    return total_tokens
 
 
 def _validate_context_fits_or_400(*, worker: "WorkerState", kind: str,

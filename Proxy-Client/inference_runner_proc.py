@@ -1268,15 +1268,28 @@ def _estimate_prompt_tokens(llm, messages: list, tools=None) -> int:
     little so truncation based on it never actually overflows n_ctx."""
     def _msg_tokens(m: dict) -> int:
         parts = []
+        n = 0
         if m.get("content"):
-            parts.append(str(m["content"]))
+            content = m["content"]
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict):
+                        if item.get("type") == "text":
+                            parts.append(str(item.get("text") or ""))
+                        elif item.get("type") in ("image_url", "image", "video") or "image_url" in item or "image" in item:
+                            n += 2048  # conservative vision tokens estimate
+                        else:
+                            parts.append(str(item))
+                    elif isinstance(item, str):
+                        parts.append(item)
+            else:
+                parts.append(str(content))
         for tc in (m.get("tool_calls") or []):
             fn = tc.get("function") or {}
             if fn.get("name"):
                 parts.append(fn["name"])
             if fn.get("arguments"):
                 parts.append(fn["arguments"])
-        n = 0
         for p in parts:
             try:
                 n += len(llm.tokenize(p.encode("utf-8"), add_bos=False))
