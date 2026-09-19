@@ -1185,42 +1185,24 @@ def run_embeddings_job(llm, job: dict, job_id: str) -> None:
     )
 
 
+def _is_multimodal_content(content) -> bool:
+    """Check if content contains multimodal blocks (e.g. image_url, image, video)."""
+    if isinstance(content, list):
+        return any(
+            isinstance(item, dict) and (
+                item.get("type") in ("image_url", "image", "video", "input_audio", "file")
+                or "image_url" in item
+                or "image" in item
+            )
+            for item in content
+        )
+    return False
+
+
 def _sanitize_messages_for_template(messages: list) -> list:
     """Coerce `content: None` to `content: ""` on every message before it
-    reaches llama-cpp-python's Jinja renderer.
-
-    `content: None` is the correct, OpenAI-spec value for an assistant
-    message that carries `tool_calls` (see format_chat_completion() in
-    proxy_server.py, which sets it deliberately). Any OpenAI-compatible
-    client -- including our own tool_tester_v2.py -- round-trips that
-    exact message back into `messages` on the next multi-turn request,
-    which is spec-compliant behavior on the client's part.
-
-    The GGUF's own embedded chat template, however, only guards against
-    None in its dedicated tool_calls branch; its generic
-    user/system/assistant fallback branch does `'\n' + message.content +
-    ...` with Jinja's `+` operator (not `~`), which does not
-    auto-stringify and raises `TypeError: can only concatenate str (not
-    "NoneType") to str` the moment a message with `content: None` lands
-    there instead -- e.g. a round-tripped tool-call message being
-    re-rendered as history, or any other message that legitimately ends
-    up with None content.
-
-    Rather than patching every call site that might originate a None
-    (proxy, client, future callers), this normalizes right before the
-    one place that actually breaks on it, so it can't recur regardless
-    of which upstream code produced the None. List-form content (OpenAI's
-    list-of-content-parts shape) is also collapsed to its text parts
-    here: Qwen-family GGUF templates string-concatenate message.content
-    with Jinja's `+` operator, which raises "can only concatenate str
-    (not "list") to str" on a list the same way it does on None.
-
-    Assistant messages that carry tool_calls get their per-call
-    `function.arguments` coerced from OpenAI's JSON-string form into a
-    dict. Qwen-family templates render history tool calls with Jinja's
-    `|items` filter on arguments (`{%- for args_name, args_value in
-    tool_call.arguments|items %}`), which raises "Can only get item
-    pairs from a mapping." when given the JSON string the proxy emits.
+    reaches llama-cpp-python's Jinja renderer, while preserving multimodal
+    content blocks (e.g. image_url) for vision models.
     """
     sanitized = []
     for msg in messages:
@@ -1228,6 +1210,10 @@ def _sanitize_messages_for_template(messages: list) -> list:
             content = msg.get("content")
             if content is None:
                 msg = {**msg, "content": ""}
+            elif isinstance(content, list):
+                if not _is_multimodal_content(content):
+                    # Only collapse non-multimodal (text-only) list parts
+                    msg = {**msg, "content": _coerce_content_text(content)}
             elif not isinstance(content, str):
                 msg = {**msg, "content": _coerce_content_text(content)}
             tool_calls = msg.get("tool_calls")
@@ -1889,11 +1875,14 @@ def create_vision_chat_handler(
     # Prioritized handler selection
     selected_cls = None
 
-    if "qwen" in model_name_lower or "qwen" in format_lower:
+    # MTMDChatHandler is the modern, unified native MTMD handler in llama-cpp-python (0.3.x+)
+    # It delegates multimodal prompt templating to the GGUF's embedded tokenizer chat template
+    # and handles Qwen3.5, Qwen3.8, Qwen2.5-VL, LLaVA, etc. natively via mtmd_cpp without hardcoded template bugs.
+    if hasattr(llama_chat_format, "MTMDChatHandler"):
+        selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
+    elif "qwen" in model_name_lower or "qwen" in format_lower:
         if hasattr(llama_chat_format, "Qwen25VLChatHandler"):
             selected_cls = getattr(llama_chat_format, "Qwen25VLChatHandler")
-        elif hasattr(llama_chat_format, "MTMDChatHandler"):
-            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
     elif "llava-1.6" in model_name_lower or "llava-1.6" in format_lower or "llava16" in format_lower:
         if hasattr(llama_chat_format, "Llava16ChatHandler"):
             selected_cls = getattr(llama_chat_format, "Llava16ChatHandler")
@@ -1913,11 +1902,9 @@ def create_vision_chat_handler(
         if hasattr(llama_chat_format, "Gemma4ChatHandler"):
             selected_cls = getattr(llama_chat_format, "Gemma4ChatHandler")
 
-    # If no family-specific match, fall back to MTMDChatHandler or Llava15ChatHandler
+    # If no family-specific match, fall back to Llava15ChatHandler
     if selected_cls is None:
-        if hasattr(llama_chat_format, "MTMDChatHandler"):
-            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
-        elif hasattr(llama_chat_format, "Llava15ChatHandler"):
+        if hasattr(llama_chat_format, "Llava15ChatHandler"):
             selected_cls = getattr(llama_chat_format, "Llava15ChatHandler")
 
     if selected_cls is None:

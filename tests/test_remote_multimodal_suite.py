@@ -358,6 +358,14 @@ class TestMultimodalVisionEndToEnd(unittest.TestCase):
         # 2. Live Model Test using downloaded weights
         candidates = [
             (
+                "/tmp/gguf_models/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-IQ1_S.gguf",
+                "/tmp/gguf_models/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/mmproj-F16.gguf",
+            ),
+            (
+                "/tmp/hf_cache/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-IQ1_S.gguf",
+                "/tmp/hf_cache/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/mmproj-F16.gguf",
+            ),
+            (
                 "/tmp/models/models--unsloth--Qwen3.5-4B-MTP-GGUF/snapshots/86835bf9949e4d14d6860f7910b1340ad4f271a9/Qwen3.5-4B-UD-IQ2_M.gguf",
                 "/tmp/models/models--unsloth--Qwen3.5-4B-MTP-GGUF/snapshots/86835bf9949e4d14d6860f7910b1340ad4f271a9/mmproj-BF16.gguf",
             ),
@@ -374,7 +382,7 @@ class TestMultimodalVisionEndToEnd(unittest.TestCase):
                 model_path, mmproj_path = m, p
                 break
 
-        if os.path.exists(model_path) and os.path.exists(mmproj_path):
+        if model_path and mmproj_path and os.path.exists(model_path) and os.path.exists(mmproj_path):
             print("Running live vision inference on Dual Tesla T4 GPUs...")
             from llama_cpp import Llama
             handler = create_vision_chat_handler(

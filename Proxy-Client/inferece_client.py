@@ -866,13 +866,17 @@ def create_vision_chat_handler(
     model_name_lower = os.path.basename(model_path or "").lower()
     format_lower = (chat_format or "").lower()
 
+    # Prioritized handler selection
     selected_cls = None
 
-    if "qwen" in model_name_lower or "qwen" in format_lower:
+    # MTMDChatHandler is the modern, unified native MTMD handler in llama-cpp-python (0.3.x+)
+    # It delegates multimodal prompt templating to the GGUF's embedded tokenizer chat template
+    # and handles Qwen3.5, Qwen3.8, Qwen2.5-VL, LLaVA, etc. natively via mtmd_cpp without hardcoded template bugs.
+    if hasattr(llama_chat_format, "MTMDChatHandler"):
+        selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
+    elif "qwen" in model_name_lower or "qwen" in format_lower:
         if hasattr(llama_chat_format, "Qwen25VLChatHandler"):
             selected_cls = getattr(llama_chat_format, "Qwen25VLChatHandler")
-        elif hasattr(llama_chat_format, "MTMDChatHandler"):
-            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
     elif "llava-1.6" in model_name_lower or "llava-1.6" in format_lower or "llava16" in format_lower:
         if hasattr(llama_chat_format, "Llava16ChatHandler"):
             selected_cls = getattr(llama_chat_format, "Llava16ChatHandler")
@@ -892,10 +896,9 @@ def create_vision_chat_handler(
         if hasattr(llama_chat_format, "Gemma4ChatHandler"):
             selected_cls = getattr(llama_chat_format, "Gemma4ChatHandler")
 
+    # If no family-specific match, fall back to Llava15ChatHandler
     if selected_cls is None:
-        if hasattr(llama_chat_format, "MTMDChatHandler"):
-            selected_cls = getattr(llama_chat_format, "MTMDChatHandler")
-        elif hasattr(llama_chat_format, "Llava15ChatHandler"):
+        if hasattr(llama_chat_format, "Llava15ChatHandler"):
             selected_cls = getattr(llama_chat_format, "Llava15ChatHandler")
 
     if selected_cls is None:
