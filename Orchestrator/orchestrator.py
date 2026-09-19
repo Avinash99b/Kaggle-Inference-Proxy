@@ -1171,105 +1171,203 @@ class KaggleSessionManager:
             finally:
                 page.close()
 
-    def get_quota(self, account: "AccountState", force_login: bool = False) -> dict:
+    def reload_session_from_sources(self, account_id: str) -> bool:
+        """
+        Attempts to reload a fresh storage_state for `account_id` from
+        persistent sources (Redis first, then fallback file / env var).
+        Returns True if a session was found and loaded into memory.
+        """
+        # 1. Try Redis
+        if self.redis and self.redis.available:
+            try:
+                redis_entry = self.redis.load_session(account_id)
+                if isinstance(redis_entry, dict) and "storage_state" in redis_entry:
+                    storage_state = redis_entry["storage_state"]
+                    if isinstance(storage_state, dict):
+                        with self._lock:
+                            curr = self._sessions.get(account_id)
+                            # Load if not present, or if redis has a different/newer timestamp or ok status
+                            if (
+                                not curr
+                                or redis_entry.get("generated_at") != curr.get("generated_at")
+                                or (redis_entry.get("status") == "ok" and curr.get("status") != "ok")
+                                or curr.get("status") == "SESSION_EXPIRED"
+                            ):
+                                self._sessions[account_id] = {
+                                    "storage_state": storage_state,
+                                    "generated_at": redis_entry.get("generated_at"),
+                                    "last_verified": redis_entry.get("last_verified"),
+                                    "next_reauth_after": redis_entry.get("next_reauth_after")
+                                    or self._format_iso(self._random_reauth_deadline()),
+                                    "last_auth_failure": redis_entry.get("last_auth_failure"),
+                                    "status": redis_entry.get("status", "ok"),
+                                }
+                                self._loaded = True
+                                logger.info(f"[SESSION_RELOAD] account={account_id} source=redis result=found")
+                                return True
+            except Exception as e:
+                logger.warning(f"Failed reloading session for {account_id} from Redis: {e}")
+
+        # 2. Try Fallback file / env var
+        raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
+        file_path = os.environ.get("KAGGLE_SESSIONS_PATH", "/app/kaggle_sessions.json")
+        payload = None
+        source_label = None
+
+        if raw_env_value:
+            try:
+                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
+                payload = json.loads(decoded_bytes.decode("utf-8"))
+                source_label = "environment"
+            except Exception:
+                pass
+        elif os.path.exists(file_path):
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                source_label = "fallback_file"
+            except Exception:
+                pass
+
+        if isinstance(payload, dict) and "accounts" in payload:
+            accounts_dict = payload.get("accounts", {})
+            if isinstance(accounts_dict, dict) and account_id in accounts_dict:
+                entry = accounts_dict[account_id]
+                if isinstance(entry, dict) and "storage_state" in entry:
+                    storage_state = entry["storage_state"]
+                    if isinstance(storage_state, dict):
+                        with self._lock:
+                            curr = self._sessions.get(account_id)
+                            if (
+                                not curr
+                                or entry.get("generated_at") != curr.get("generated_at")
+                                or curr.get("status") == "SESSION_EXPIRED"
+                            ):
+                                next_reauth_after = entry.get("next_reauth_after") or self._format_iso(
+                                    self._random_reauth_deadline()
+                                )
+                                self._sessions[account_id] = {
+                                    "storage_state": storage_state,
+                                    "generated_at": entry.get("generated_at"),
+                                    "last_verified": entry.get("last_verified"),
+                                    "next_reauth_after": next_reauth_after,
+                                    "last_auth_failure": entry.get("last_auth_failure"),
+                                    "status": "ok",
+                                }
+                                self._loaded = True
+                        self._persist_session(account_id)
+                        logger.info(f"[SESSION_RELOAD] account={account_id} source={source_label} result=found")
+                        return True
+
+        logger.info(f"[SESSION_RELOAD] account={account_id} source=none result=not_found")
+        return False
+
+    def get_quota(
+        self,
+        account: "AccountState",
+        force_login: bool = False,
+        manual_refresh: bool = False,
+    ) -> dict:
         """
         Main entry point used by KaggleService.refresh_quota. Returns
         the raw quota JSON dict on success.
 
-        Flow:
-          1. Load the stored storage_state for this account.
-          2. Try it (no login page visited).
-          3. On auth failure, retry once with a brand-new browser
-             context using the same storage_state (covers transient
-             issues, not stale credentials).
-          4. If it still fails:
-               - If the account's reauth window is open (time expired
-                 AND this failure), attempt exactly one Playwright
-                 login using username/password, update the in-memory
-                 session + a fresh random next_reauth_after on success.
-               - Otherwise, mark the account SESSION_EXPIRED and skip
-                 (raise KaggleSessionError so the caller skips this
-                 refresh cycle) -- never hammer Kaggle with repeated
-                 logins outside the account's own window.
-
-        Passwords are only ever touched inside the reauthentication
-        branch below -- never during the normal storage_state path.
+        Recovery Hierarchy:
+          1. Load latest available session state (Redis / memory / fallback).
+          2. Try quota using current storage_state (fast path).
+          3. If 401/403: reload latest session from Redis/fallback storage and retry quota.
+          4. If no usable session exists or session remains invalid:
+             perform Playwright reauthentication if manual_refresh or reauth window is open.
+          5. Capture newly authenticated storage_state, retry quota, persist state, and mark healthy.
         """
-        # Always attempt to load the latest session state directly from Redis if available
+        account_id = account.account_id
+        logger.info(f"[REFRESH_REQUEST] account={account_id} force_login={force_login} manual={manual_refresh}")
+
+        # Check if Redis has an updated session first
         if self.redis and self.redis.available:
-            redis_entry = self.redis.load_session(account.account_id)
-            if isinstance(redis_entry, dict) and "storage_state" in redis_entry:
-                with self._lock:
-                    curr = self._sessions.get(account.account_id)
-                    if (
-                        not curr
-                        or redis_entry.get("status") == "ok"
-                        or redis_entry.get("generated_at") != curr.get("generated_at")
-                    ):
-                        self._sessions[account.account_id] = redis_entry
-                        self._loaded = True
+            self.reload_session_from_sources(account_id)
 
         with self._lock:
-            entry = self._sessions.get(account.account_id)
+            entry = self._sessions.get(account_id)
 
-        if entry is None and not force_login:
-            raise KaggleSessionError(
-                f"No Kaggle session for account {account.account_id!r} -- the headless "
-                f"login at startup failed or was skipped for this account, and no "
-                f"{SESSIONS_ENV_VAR}/fallback-file entry was available either. It will "
-                f"be retried automatically once this account's reauth window opens."
-            )
+        # If no session at all, attempt loading from fallback sources
+        if entry is None:
+            self.reload_session_from_sources(account_id)
+            with self._lock:
+                entry = self._sessions.get(account_id)
 
-        storage_state = entry["storage_state"] if entry else None
-
+        storage_state = entry.get("storage_state") if (entry and isinstance(entry, dict)) else None
         last_error: Optional[Exception] = None
-        if not force_login and storage_state:
-            # Attempt 1, then one retry with a fresh context on the same
-            # storage_state (transient-failure tolerant; still never touches
-            # the login page or a password).
+
+        # 1. Session-first: test current storage_state unless force_login explicitly requested a bypass
+        if storage_state and not force_login:
+            logger.info(f"[SESSION_LOAD] account={account_id} source=in_memory")
             for attempt in (1, 2):
                 try:
+                    logger.info(f"[QUOTA_REQUEST] account={account_id} attempt={attempt}")
                     quota_json = self._try_quota_with_storage_state(storage_state)
-                    self._mark_verified(account.account_id)
+                    logger.info(f"[SESSION_VALIDATION] account={account_id} result=valid")
+                    logger.info(f"[QUOTA_RESULT] account={account_id} result=success")
+                    self._mark_verified(account_id)
                     return quota_json
+                except KaggleSessionError as e:
+                    last_error = e
+                    logger.warning(f"[SESSION_VALIDATION] account={account_id} attempt={attempt}/2 result=error: {e}")
                 except Exception as e:
                     last_error = e
-                    logger.warning(
-                        f"KaggleSessionManager: quota check attempt {attempt}/2 failed for "
-                        f"{account.account_id}: {e}"
-                    )
+                    logger.warning(f"[SESSION_VALIDATION] account={account_id} attempt={attempt}/2 unexpected: {e}")
 
-            # Both attempts failed. Only now do we even consider a login,
-            # and only if this account's randomized window has elapsed.
-            reauth_open = self._reauth_window_open(entry)
+            # Both attempts with current storage_state failed (e.g. HTTP 401).
+            # Attempt dynamic reload from persistent sources (Redis, fallback file, env var).
+            logger.info(f"[SESSION_VALIDATION] account={account_id} result=invalid -- attempting reload from storage")
+            reloaded = self.reload_session_from_sources(account_id)
+            if reloaded:
+                with self._lock:
+                    entry = self._sessions.get(account_id)
+                new_storage_state = entry.get("storage_state") if entry else None
+                if new_storage_state and new_storage_state != storage_state:
+                    try:
+                        logger.info(f"[QUOTA_REQUEST] account={account_id} with_reloaded_session")
+                        quota_json = self._try_quota_with_storage_state(new_storage_state)
+                        logger.info(f"[SESSION_VALIDATION] account={account_id} reloaded_result=valid")
+                        logger.info(f"[QUOTA_RESULT] account={account_id} result=success")
+                        self._mark_verified(account_id)
+                        return quota_json
+                    except Exception as e:
+                        last_error = e
+                        logger.warning(f"[SESSION_VALIDATION] account={account_id} reloaded_result=failed: {e}")
 
-            if not reauth_open:
-                self._mark_expired(account.account_id, str(last_error))
-                raise KaggleSessionError(
-                    f"Stored session for {account.account_id} failed and reauth window is "
-                    f"not yet open (next_reauth_after={entry.get('next_reauth_after')}); "
-                    f"skipping quota refresh for this account without logging in."
-                )
-
-        logger.info(
-            f"KaggleSessionManager: reauth window open for {account.account_id} and "
-            f"stored session failed -- attempting one Playwright login."
+        # If we reach here, storage_state was absent, force_login was requested, or all session attempts failed.
+        # Check if reauthentication is allowed:
+        # Allowed if manual_refresh or force_login is True, or if the account's reauth deadline has passed.
+        reauth_open = (
+            manual_refresh
+            or force_login
+            or (entry is None)
+            or self._reauth_window_open(entry)
         )
-        try:
-            new_storage_state = self._login_and_capture_storage_state(account)
-        except Exception as e:
-            self._mark_expired(account.account_id, str(e))
+
+        if not reauth_open:
+            self._mark_expired(account_id, str(last_error) if last_error else "Session invalid and reauth window closed")
             raise KaggleSessionError(
-                f"Reauthentication failed for {account.account_id}: {e}"
+                f"Stored session for {account_id} failed and reauth window is "
+                f"not yet open (next_reauth_after={entry.get('next_reauth_after') if entry else 'none'}); "
+                f"skipping quota refresh for this account without logging in."
             )
 
-        # Reauth succeeded: persist updated storage_state, generated_at,
-        # and a fresh randomized next_reauth_after into memory. No env
-        # var is rewritten -- this is in-memory only, as specified.
+        logger.info(f"[REAUTH] account={account_id} started")
+        try:
+            new_storage_state = self._login_and_capture_storage_state(account)
+            logger.info(f"[REAUTH] account={account_id} result=success")
+        except Exception as e:
+            logger.error(f"[REAUTH] account={account_id} result=failure error={e}")
+            self._mark_expired(account_id, str(e))
+            raise KaggleSessionError(f"Reauthentication failed for {account_id}: {e}")
+
         now_iso = self._format_iso(datetime.now(timezone.utc))
         new_deadline = self._format_iso(self._random_reauth_deadline())
         with self._lock:
-            self._sessions[account.account_id] = {
+            self._sessions[account_id] = {
                 "storage_state": new_storage_state,
                 "generated_at": now_iso,
                 "last_verified": now_iso,
@@ -1277,26 +1375,24 @@ class KaggleSessionManager:
                 "last_auth_failure": None,
                 "status": "ok",
             }
-        self._persist_session(account.account_id)
+        self._persist_session(account_id)
         logger.info(
             f"KaggleSessionManager: session refreshed via Playwright login for "
-            f"{account.account_id}; next_reauth_after={new_deadline}"
+            f"{account_id}; next_reauth_after={new_deadline}"
         )
 
-        # Use the freshly-logged-in session to actually answer this
-        # quota request too, rather than making the caller wait another
-        # cycle.
         try:
+            logger.info(f"[QUOTA_REQUEST] account={account_id} post_reauth")
             quota_json = self._try_quota_with_storage_state(new_storage_state)
-            self._mark_verified(account.account_id)
+            logger.info(f"[QUOTA_RESULT] account={account_id} post_reauth result=success")
+            self._mark_verified(account_id)
             return quota_json
         except Exception as e:
-            # Reauth "succeeded" but the very next call still failed --
-            # be conservative and mark expired rather than looping.
-            self._mark_expired(account.account_id, str(e))
+            logger.error(f"[QUOTA_RESULT] account={account_id} post_reauth result=error: {e}")
+            self._mark_expired(account_id, str(e))
             raise KaggleSessionError(
                 f"Quota check failed even immediately after a successful reauth for "
-                f"{account.account_id}: {e}"
+                f"{account_id}: {e}"
             )
 
     # -- Bulk login at process startup ------------------------------------
@@ -1480,9 +1576,10 @@ class KaggleSessionManager:
         only in the offline generate_kaggle_sessions_env.py helper,
         which runs headed/interactively for exactly this reason.)
         """
+        account_id = account.account_id
         if not account.username or not account.password:
             raise KaggleSessionError(
-                f"Account {account.account_id} has no username/password configured; "
+                f"Account {account_id} has no username/password configured; "
                 f"cannot reauthenticate."
             )
 
@@ -1492,19 +1589,61 @@ class KaggleSessionManager:
             context = browser.new_context()
             try:
                 page = context.new_page()
-                page.goto("https://www.kaggle.com/account/login?phase=emailSignIn", wait_until="domcontentloaded", timeout=30_000)
+                logger.info(f"[REAUTH_NAVIGATION] account={account_id} navigating to login page")
+                try:
+                    response = page.goto(
+                        "https://www.kaggle.com/account/login?phase=emailSignIn",
+                        wait_until="commit",
+                        timeout=30_000,
+                    )
+                    if response is None:
+                        logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=network_error (no response)")
+                        raise KaggleSessionError("No response received while loading Kaggle login page.")
+                except Exception as e:
+                    logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=timeout_or_error: {e}")
+                    raise KaggleSessionError(f"Failed to navigate to Kaggle login page: {e}")
 
-                #email input details, type=text, name=email
-                page.fill('input[name="email"]', account.username, timeout=15_000)
-                page.fill('input[name="password"]', account.password, timeout=15_000)
-                page.click('button[type="submit"]', timeout=15_000)
+                # Check for bot challenge or block before looking for form
+                content = page.content() or ""
+                if "cf-challenge" in content or "Just a moment..." in content or "Verify you are human" in content:
+                    logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=challenge (Cloudflare/Bot protection detected)")
+                    raise KaggleSessionError("Cloudflare / Bot protection challenge encountered on login page.")
 
-                page.wait_for_url(lambda url: "/account/login" not in url, timeout=30_000)
+                # Explicitly wait for the email input field to appear in DOM
+                try:
+                    page.wait_for_selector('input[name="email"]', timeout=15_000)
+                except Exception:
+                    curr_url = page.url or ""
+                    curr_content = page.content() or ""
+                    if "challenge" in curr_content.lower() or "captcha" in curr_content.lower() or "verify" in curr_content.lower():
+                        logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=challenge (CAPTCHA/Challenge detected on {curr_url})")
+                        raise KaggleSessionError(f"Login form not found; bot verification/challenge present on page ({curr_url})")
+                    logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=timeout (login form not rendered on {curr_url})")
+                    raise KaggleSessionError(f"Login form element 'input[name=\"email\"]' did not appear within 15s on {curr_url}")
+
+                # Fill credentials and submit
+                try:
+                    page.fill('input[name="email"]', account.username, timeout=10_000)
+                    page.fill('input[name="password"]', account.password, timeout=10_000)
+                    page.click('button[type="submit"]', timeout=10_000)
+                except Exception as e:
+                    raise KaggleSessionError(f"Failed to fill/submit login form: {e}")
+
+                # Wait for navigation away from login page
+                try:
+                    page.wait_for_url(lambda url: "/account/login" not in url, timeout=30_000)
+                except Exception:
+                    final_url = page.url or ""
+                    post_content = page.content() or ""
+                    if "challenge" in post_content.lower() or "captcha" in post_content.lower() or "two-step" in post_content.lower() or "2fa" in post_content.lower():
+                        raise KaggleSessionError(f"Interactive CAPTCHA or 2FA challenge presented after submitting login form on {final_url}")
+                    raise KaggleSessionError(f"Timed out waiting for post-login redirect (current url: {final_url})")
 
                 final_url = page.url or ""
                 if "/account/login" in final_url:
-                    raise KaggleSessionError("Still on login page after submit -- credentials rejected or CAPTCHA required.")
+                    raise KaggleSessionError(f"Still on login page after submit -- credentials rejected or CAPTCHA required (url: {final_url})")
 
+                logger.info(f"[REAUTH_NAVIGATION] account={account_id} result=success url={final_url}")
                 return context.storage_state()
             finally:
                 context.close()
@@ -1515,9 +1654,12 @@ class KaggleSessionManager:
         with self._lock:
             entry = self._sessions.get(account_id)
             if entry is not None:
+                old_status = entry.get("status")
                 entry["status"] = "ok"
                 entry["last_verified"] = self._format_iso(datetime.now(timezone.utc))
                 entry["last_auth_failure"] = None
+                if old_status != "ok":
+                    logger.info(f"[ACCOUNT_STATE] account={account_id} old={old_status} new=ACTIVE")
         self._persist_session(account_id)
 
     def _mark_expired(self, account_id: str, error_detail: str) -> None:
@@ -1525,8 +1667,11 @@ class KaggleSessionManager:
             entry = self._sessions.get(account_id)
             orig_gen_at = entry.get("generated_at") if entry is not None else None
             if entry is not None:
+                old_status = entry.get("status")
                 entry["status"] = "SESSION_EXPIRED"
                 entry["last_auth_failure"] = self._format_iso(datetime.now(timezone.utc))
+                if old_status != "SESSION_EXPIRED":
+                    logger.warning(f"[ACCOUNT_STATE] account={account_id} old={old_status} new=SESSION_EXPIRED")
 
         skip_persist = False
         if self.redis and self.redis.available:
@@ -1986,44 +2131,32 @@ class KaggleService:
 
                 self._purge_kaggle_modules()
 
-    async def refresh_quota(self, account: AccountState, force_login: bool = False) -> Optional[tuple]:
+    async def refresh_quota(
+        self,
+        account: AccountState,
+        force_login: bool = False,
+        manual_refresh: bool = False,
+    ) -> Optional[tuple]:
         """
-        Fetches GPU quota for `account` using the pre-generated
-        Playwright storage_state via KaggleSessionManager -- no
-        per-refresh Kaggle login. Returns (total, used, remaining,
-        refresh_time) on success, or None if this account's session is
-        unavailable/expired and should simply be skipped this cycle
-        (the caller -- Orchestrator.refresh_quotas -- treats None as
-        "leave existing quota fields as-is, log, move on").
-
-        Passwords are never read or used here; they are only ever
-        touched inside KaggleSessionManager's rare reauthentication
-        fallback, gated by that account's own randomized reauth window.
+        Fetches GPU quota for `account` using Playwright via KaggleSessionManager.
+        Follows the recovery hierarchy (stored session -> reload from sources -> reauth fallback).
+        Returns (total, used, remaining, refresh_time) on success, or None on failure.
         """
-        if self.session_manager is None or (not self.session_manager.loaded and not (self.session_manager.redis and self.session_manager.redis.available)):
+        if self.session_manager is None:
             logger.error(
-                f"refresh_quota: KaggleSessionManager has no sessions loaded yet "
-                f"(startup login and any {SESSIONS_ENV_VAR}/fallback-file load must "
-                f"have both failed); cannot fetch quota for {account.account_id}."
+                f"refresh_quota: KaggleSessionManager not initialized; cannot fetch quota for {account.account_id}."
             )
             return None
 
         # IMPORTANT: this must run on KaggleSessionManager's own
         # dedicated single-worker executor (_pw_executor), NOT on
-        # asyncio's default run_in_executor(None, ...) pool. The
-        # default pool can (and under concurrent quota refreshes,
-        # eventually will) run this call on a different OS thread than
-        # the one that originally started the shared Playwright driver,
-        # which raises `greenlet.error: Cannot switch to a different
-        # thread` -- a failure that looked identical to an auth failure
-        # from here, incorrectly flipping healthy accounts to
-        # SESSION_EXPIRED. Every Playwright call for every account is
-        # serialized through that one thread; this is deliberately not
-        # parallel across accounts, which is fine given the refresh
-        # interval is minutes, not seconds, and this environment's tiny
-        # CPU/RAM budget (0.1 vCPU / 512MB) can't run concurrent
-        # browsers anyway.
-        future = self.session_manager._pw_executor.submit(self.session_manager.get_quota, account, force_login)
+        # asyncio's default run_in_executor(None, ...) pool.
+        future = self.session_manager._pw_executor.submit(
+            self.session_manager.get_quota,
+            account,
+            force_login,
+            manual_refresh,
+        )
 
         try:
             quota = await asyncio.wrap_future(future)
@@ -2035,10 +2168,8 @@ class KaggleService:
             return None
 
         try:
-            # Real Kaggle response shape (matches KaggleQuotas.from_api_response
-            # in the reference KaggleQuotaProvider): the GPU quota fields
-            # are nested under a top-level "gpuQuota" object, not at the
-            # response's top level.
+            # Real Kaggle response shape:
+            # GPU quota fields nested under top-level "gpuQuota" object
             gpu_quota = quota["gpuQuota"]
             total = self._parse_seconds(gpu_quota["totalTimeAllowed"])
             used = self._parse_seconds(gpu_quota["timeUsed"])
@@ -3037,19 +3168,31 @@ class Orchestrator:
             logger.error(f"Failed to parse config: {e}")
             raise HTTPException(status_code=500, detail="Config parse failed")
 
-    async def refresh_quotas(self, force_login: bool = False):
+    async def refresh_quotas(
+        self,
+        force_login: bool = False,
+        manual_refresh: bool = False,
+    ) -> Dict[str, bool]:
         """
         Refresh GPU quotas for all accounts concurrently using stored Playwright
         sessions (KaggleSessionManager) rather than logging into Kaggle sequentially.
+        Returns a dict mapping account_id -> bool (success).
         """
+        results_map: Dict[str, bool] = {}
+
         async def _refresh_single(account: AccountState):
+            account_id = account.account_id
             try:
-                result = await self.kaggle.refresh_quota(account, force_login=force_login)
+                result = await self.kaggle.refresh_quota(
+                    account,
+                    force_login=force_login,
+                    manual_refresh=manual_refresh,
+                )
 
                 # Mirror the session manager's current view of this
                 # account into AccountState, purely for /api/accounts
                 # visibility and operator debugging.
-                snapshot = self.sessions.get_status_snapshot(account.account_id)
+                snapshot = self.sessions.get_status_snapshot(account_id)
                 account.session_status = snapshot["status"]
                 account.session_last_verified = snapshot["last_verified"]
                 account.session_next_reauth_after = snapshot["next_reauth_after"]
@@ -3057,9 +3200,10 @@ class Orchestrator:
 
                 if result is None:
                     logger.info(
-                        f"Skipping quota update for {account.account_id} this cycle "
+                        f"Skipping quota update for {account_id} this cycle "
                         f"(session unavailable/expired; status={account.session_status})."
                     )
+                    results_map[account_id] = False
                     return
 
                 total, used, remaining, refresh_time = result
@@ -3070,30 +3214,38 @@ class Orchestrator:
                 account.last_quota_update = time.time()
 
                 if self.sessions.redis is not None:
-                    self.sessions.redis.save_quota(account.account_id, {
-                        "gpu_quota_total_seconds": total,
-                        "gpu_quota_used_seconds": used,
-                        "gpu_quota_remaining_seconds": remaining,
-                        "gpu_quota_refresh_time": refresh_time,
-                        "last_quota_update": time.time(),
-                    })
+                    try:
+                        self.sessions.redis.save_quota(account_id, {
+                            "gpu_quota_total_seconds": total,
+                            "gpu_quota_used_seconds": used,
+                            "gpu_quota_remaining_seconds": remaining,
+                            "gpu_quota_refresh_time": refresh_time,
+                            "last_quota_update": time.time(),
+                        })
+                        logger.info(f"[QUOTA_PERSIST] account={account_id} result=success")
+                    except Exception as e:
+                        logger.error(f"[QUOTA_PERSIST] account={account_id} result=failure: {e}")
 
-                logger.info(f"Updated quota for {account.account_id}: {remaining}s remaining")
+                logger.info(f"Updated quota for {account_id}: {remaining}s remaining")
 
                 await self.websocket.broadcast({
                     "event": "quota_update",
-                    "account_id": account.account_id,
+                    "account_id": account_id,
                     "gpu_quota_remaining_seconds": remaining,
                     "gpu_quota_total_seconds": total,
                     "gpu_quota_used_seconds": used,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
+                results_map[account_id] = True
 
             except Exception as e:
-                logger.warning(f"Failed to refresh quota for {account.account_id}: {e}")
+                logger.warning(f"Failed to refresh quota for {account_id}: {e}")
+                results_map[account_id] = False
 
         if self.accounts:
             await asyncio.gather(*[_refresh_single(acc) for acc in self.accounts.values()])
+
+        return results_map
 
     async def _lazy_refresh_quotas(self):
         """Background task: refresh quotas lazily after startup without blocking server start."""
@@ -3689,69 +3841,89 @@ async def list_accounts():
 
 
 
-async def _refresh_all_accounts_bg():
-    try:
-        await orch.refresh_quotas(force_login=True)
-        orch.state.save(orch.accounts, orch.deployments)
-    except Exception as e:
-        logger.error(f"Failed to refresh all accounts in background: {e}")
-
 @app.post("/api/accounts/refresh", dependencies=[Depends(require_shared_secret)])
 async def refresh_all_accounts():
-    """Force refresh all accounts, including offline/expired ones, by logging in."""
-    asyncio.create_task(_refresh_all_accounts_bg())
-    return {"status": "refreshing_started"}
-
-async def _refresh_account_bg(account_id: str):
-    try:
-        account = orch.accounts[account_id]
-        result = await orch.kaggle.refresh_quota(account, force_login=True)
-
-        # Mirror the session manager's current view
-        snapshot = orch.sessions.get_status_snapshot(account.account_id)
-        account.session_status = snapshot["status"]
-        account.session_last_verified = snapshot["last_verified"]
-        account.session_next_reauth_after = snapshot["next_reauth_after"]
-        account.session_last_auth_failure = snapshot["last_auth_failure"]
-
-        if result is not None:
-            total, used, remaining, refresh_time = result
-            account.gpu_quota_total_seconds = total
-            account.gpu_quota_used_seconds = used
-            account.gpu_quota_remaining_seconds = remaining
-            account.gpu_quota_refresh_time = refresh_time
-            account.last_quota_update = time.time()
-
-            if orch.sessions.redis is not None:
-                orch.sessions.redis.save_quota(account.account_id, {
-                    "gpu_quota_total_seconds": total,
-                    "gpu_quota_used_seconds": used,
-                    "gpu_quota_remaining_seconds": remaining,
-                    "gpu_quota_refresh_time": refresh_time,
-                    "last_quota_update": time.time(),
-                })
-
-            await orch.websocket.broadcast({
-                "event": "quota_update",
-                "account_id": account.account_id,
-                "gpu_quota_remaining_seconds": remaining,
-                "gpu_quota_total_seconds": total,
-                "gpu_quota_used_seconds": used,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
-
-        orch.state.save(orch.accounts, orch.deployments)
-    except Exception as e:
-        logger.error(f"Failed to refresh account {account_id} in background: {e}")
+    """Refresh quotas and sessions for all accounts (recovering from SESSION_EXPIRED when fresh sessions exist)."""
+    results_map = await orch.refresh_quotas(manual_refresh=True)
+    orch.state.save(orch.accounts, orch.deployments)
+    succeeded = [acc for acc, ok in results_map.items() if ok]
+    failed = [acc for acc, ok in results_map.items() if not ok]
+    logger.info(f"[REFRESH_COMPLETE] all_accounts succeeded={len(succeeded)} failed={len(failed)}")
+    return {
+        "status": "completed",
+        "succeeded": succeeded,
+        "failed": failed,
+    }
 
 @app.post("/api/accounts/{account_id}/refresh", dependencies=[Depends(require_shared_secret)])
 async def refresh_account(account_id: str):
-    """Force refresh a single account, including offline/expired ones, by logging in."""
+    """
+    Refresh quota and session for a single account.
+    Follows the recovery hierarchy (session test -> reload fallback/Redis -> reauth fallback).
+    Raises HTTPException 502 if refresh fails, avoiding false success reporting.
+    """
     if account_id not in orch.accounts:
         raise HTTPException(status_code=404, detail="Account not found")
 
-    asyncio.create_task(_refresh_account_bg(account_id))
-    return {"status": "refreshing_started"}
+    account = orch.accounts[account_id]
+    result = await orch.kaggle.refresh_quota(account, manual_refresh=True)
+
+    # Mirror current session state into AccountState
+    snapshot = orch.sessions.get_status_snapshot(account.account_id)
+    account.session_status = snapshot["status"]
+    account.session_last_verified = snapshot["last_verified"]
+    account.session_next_reauth_after = snapshot["next_reauth_after"]
+    account.session_last_auth_failure = snapshot["last_auth_failure"]
+
+    if result is None:
+        orch.state.save(orch.accounts, orch.deployments)
+        logger.error(f"[REFRESH_COMPLETE] account={account_id} result=failure status={account.session_status}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to refresh quota for account {account_id}: session expired or reauthentication failed (status={account.session_status})"
+        )
+
+    total, used, remaining, refresh_time = result
+    account.gpu_quota_total_seconds = total
+    account.gpu_quota_used_seconds = used
+    account.gpu_quota_remaining_seconds = remaining
+    account.gpu_quota_refresh_time = refresh_time
+    account.last_quota_update = time.time()
+
+    if orch.sessions.redis is not None:
+        try:
+            orch.sessions.redis.save_quota(account.account_id, {
+                "gpu_quota_total_seconds": total,
+                "gpu_quota_used_seconds": used,
+                "gpu_quota_remaining_seconds": remaining,
+                "gpu_quota_refresh_time": refresh_time,
+                "last_quota_update": time.time(),
+            })
+            logger.info(f"[QUOTA_PERSIST] account={account_id} result=success")
+        except Exception as e:
+            logger.error(f"[QUOTA_PERSIST] account={account_id} result=failure: {e}")
+
+    logger.info(f"Updated quota for {account.account_id}: {remaining}s remaining")
+
+    await orch.websocket.broadcast({
+        "event": "quota_update",
+        "account_id": account.account_id,
+        "gpu_quota_remaining_seconds": remaining,
+        "gpu_quota_total_seconds": total,
+        "gpu_quota_used_seconds": used,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+    orch.state.save(orch.accounts, orch.deployments)
+    logger.info(f"[REFRESH_COMPLETE] account={account_id} result=success remaining={remaining}s")
+
+    return {
+        "status": "success",
+        "account_id": account.account_id,
+        "gpu_quota_remaining_seconds": remaining,
+        "gpu_quota_total_seconds": total,
+        "gpu_quota_used_seconds": used,
+    }
 
 ###############################################################################
 # Deployments Endpoints

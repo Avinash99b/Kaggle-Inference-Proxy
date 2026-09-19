@@ -1,0 +1,398 @@
+"""
+tests/test_kaggle_session_recovery.py
+================================================================================
+Comprehensive regression test suite for Kaggle session and quota recovery:
+1. Valid session: storage_state valid -> quota succeeds -> quota persisted
+2. Expired session with fresh Redis session: 401 -> reload Redis -> quota succeeds -> recovered
+3. Expired session with fresh fallback file session: 401 -> reload fallback -> quota succeeds -> recovered
+4. Expired session and no replacement session: 401 -> reauth fails -> account SESSION_EXPIRED
+5. Reauthentication succeeds: 401 -> reauth succeeds -> quota succeeds -> session persisted -> healthy
+6. Manual refresh of SESSION_EXPIRED account: recovery hierarchy recovers account without hang
+7. Manual refresh failure: API returns explicit error / 502 (no false HTTP 200 success)
+8. Healthy manual refresh: uses storage_state fast path without forcing login
+9. Stale in-memory session: dynamically reloaded from persistent sources
+10. State transition: SESSION_EXPIRED -> recovered -> ACTIVE/ok (no stale SESSION_EXPIRED in Redis)
+"""
+
+import asyncio
+import base64
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+# Add paths
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../Orchestrator")))
+
+# Set dummy env vars to allow importing orchestrator without full live config
+os.environ.setdefault("PROXY_SHARED_SECRET", "dummy_secret")
+os.environ.setdefault("ORCHESTRATOR_CONFIG", base64.b64encode(json.dumps({
+    "proxy_url": "http://localhost:8000",
+    "proxy_shared_secret": "dummy_secret",
+    "orchestrator_port": 5000,
+    "orchestrator_api_shared_secret": "test_shared_secret",
+    "accounts": [
+        {
+            "username": "user1@example.com",
+            "password": "pass1_password",
+            "kaggle_username": "user1",
+            "kaggle_api_token": "KGAT_test1"
+        },
+        {
+            "username": "user2@example.com",
+            "password": "pass2_password",
+            "kaggle_username": "user3",
+            "kaggle_api_token": "KGAT_test2"
+        },
+        {
+            "username": "user3@example.com",
+            "password": "pass3_password",
+            "kaggle_username": "user2",
+            "kaggle_api_token": "KGAT_test3"
+        }
+    ]
+}).encode("utf-8")).decode("utf-8"))
+
+from fastapi import HTTPException
+from Orchestrator.orchestrator import (
+    AccountState,
+    KaggleService,
+    KaggleSessionError,
+    KaggleSessionManager,
+    Orchestrator,
+    refresh_account,
+    orch,
+)
+
+
+class TestKaggleSessionRecovery(unittest.TestCase):
+    """Regression test cases covering the entire Kaggle session and quota lifecycle."""
+
+    def setUp(self):
+        self.mgr = KaggleSessionManager()
+        self.account_healthy = AccountState(
+            account_id="user2",
+            username="user3@example.com",
+            password="pass3_password",
+            kaggle_username="user2",
+            kaggle_api_token="KGAT_test3",
+            gpu_quota_total_seconds=108000,
+            gpu_quota_used_seconds=0,
+            gpu_quota_remaining_seconds=108000,
+            gpu_quota_refresh_time="",
+            last_quota_update=0,
+        )
+        self.account_expired = AccountState(
+            account_id="user1",
+            username="user1@example.com",
+            password="pass1_password",
+            kaggle_username="user1",
+            kaggle_api_token="KGAT_test1",
+            gpu_quota_total_seconds=0,
+            gpu_quota_used_seconds=0,
+            gpu_quota_remaining_seconds=0,
+            gpu_quota_refresh_time="",
+            last_quota_update=0,
+        )
+
+    def tearDown(self):
+        self.mgr.close()
+
+    def test_1_valid_session_fast_path(self):
+        """Test 1: storage_state is valid -> quota succeeds on attempt 1 -> no reauth or reload."""
+        valid_storage = {"cookies": [{"name": "ka_sessionid", "value": "valid_token"}]}
+        self.mgr._sessions["user2"] = {
+            "storage_state": valid_storage,
+            "generated_at": "2026-09-18T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-25T00:00:00+00:00",
+            "last_auth_failure": None,
+            "status": "ok",
+        }
+        mock_quota_response = {
+            "gpuQuota": {"totalTimeAllowed": "108000s", "timeUsed": "1800s"},
+            "quotaRefreshTime": "2026-09-20T00:00:00Z"
+        }
+
+        with patch.object(self.mgr, "_try_quota_with_storage_state", return_value=mock_quota_response) as mock_try, \
+             patch.object(self.mgr, "_login_and_capture_storage_state") as mock_login, \
+             patch.object(self.mgr, "reload_session_from_sources") as mock_reload:
+            res = self.mgr._run_on_playwright_thread(self.mgr.get_quota, self.account_healthy)
+            self.assertEqual(res, mock_quota_response)
+            mock_try.assert_called_once_with(valid_storage)
+            mock_login.assert_not_called()
+            mock_reload.assert_not_called()
+            snap = self.mgr.get_status_snapshot("user2")
+            self.assertEqual(snap["status"], "ok")
+            self.assertIsNotNone(snap["last_verified"])
+
+    def test_2_expired_session_recovered_from_redis(self):
+        """Test 2: in-memory session returns 401 -> reload from Redis succeeds -> account recovered."""
+        old_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale_token"}]}
+        new_storage = {"cookies": [{"name": "ka_sessionid", "value": "fresh_redis_token"}]}
+        self.mgr._sessions["user1"] = {
+            "storage_state": old_storage,
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-25T00:00:00+00:00",
+            "last_auth_failure": None,
+            "status": "SESSION_EXPIRED",
+        }
+
+        # Mock Redis
+        mock_redis = MagicMock()
+        mock_redis.available = True
+        mock_redis.load_session.return_value = {
+            "storage_state": new_storage,
+            "generated_at": "2026-09-19T01:00:00+00:00",
+            "status": "ok",
+        }
+        self.mgr.redis = mock_redis
+
+        def side_effect_try(storage):
+            if storage == old_storage:
+                raise KaggleSessionError("HTTP 401: Unauthenticated")
+            return {
+                "gpuQuota": {"totalTimeAllowed": "108000s", "timeUsed": "0s"},
+                "quotaRefreshTime": "2026-09-20T00:00:00Z"
+            }
+
+        with patch.object(self.mgr, "_try_quota_with_storage_state", side_effect=side_effect_try), \
+             patch.object(self.mgr, "_login_and_capture_storage_state") as mock_login:
+            res = self.mgr._run_on_playwright_thread(self.mgr.get_quota, self.account_expired, manual_refresh=True)
+            self.assertIn("gpuQuota", res)
+            mock_login.assert_not_called()
+            snap = self.mgr.get_status_snapshot("user1")
+            self.assertEqual(snap["status"], "ok")
+
+    def test_3_expired_session_recovered_from_fallback_file(self):
+        """Test 3: in-memory session returns 401 -> reload from fallback file -> quota succeeds."""
+        old_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale_token"}]}
+        fresh_storage = {"cookies": [{"name": "ka_sessionid", "value": "fresh_file_token"}]}
+        self.mgr._sessions["user3"] = {
+            "storage_state": old_storage,
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-25T00:00:00+00:00",
+            "last_auth_failure": None,
+            "status": "SESSION_EXPIRED",
+        }
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
+            json.dump({
+                "version": 1,
+                "accounts": {
+                    "user3": {
+                        "storage_state": fresh_storage,
+                        "generated_at": "2026-09-19T02:00:00+00:00",
+                    }
+                }
+            }, tf)
+            fallback_path = tf.name
+
+        try:
+            with patch.dict(os.environ, {"KAGGLE_SESSIONS_PATH": fallback_path}):
+                def side_effect_try(storage):
+                    if storage == old_storage:
+                        raise KaggleSessionError("HTTP 401: Unauthenticated")
+                    return {
+                        "gpuQuota": {"totalTimeAllowed": "108000s", "timeUsed": "100s"},
+                        "quotaRefreshTime": "2026-09-20T00:00:00Z"
+                    }
+
+                with patch.object(self.mgr, "_try_quota_with_storage_state", side_effect=side_effect_try), \
+                     patch.object(self.mgr, "_login_and_capture_storage_state") as mock_login:
+                    res = self.mgr._run_on_playwright_thread(self.mgr.get_quota, AccountState(
+                        account_id="user3",
+                        username="user2@example.com",
+                        password="pass2_password",
+                        kaggle_username="user3",
+                        kaggle_api_token="KGAT_test2",
+                        gpu_quota_total_seconds=0,
+                        gpu_quota_used_seconds=0,
+                        gpu_quota_remaining_seconds=0,
+                        gpu_quota_refresh_time="",
+                        last_quota_update=0,
+                    ), manual_refresh=True)
+                    self.assertIn("gpuQuota", res)
+                    mock_login.assert_not_called()
+                    snap = self.mgr.get_status_snapshot("user3")
+                    self.assertEqual(snap["status"], "ok")
+        finally:
+            if os.path.exists(fallback_path):
+                os.remove(fallback_path)
+
+    def test_4_expired_session_and_no_replacement_reauth_failure(self):
+        """Test 4: 401 -> no replacement session -> reauth fails -> SESSION_EXPIRED set."""
+        old_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale_token"}]}
+        self.mgr._sessions["user1"] = {
+            "storage_state": old_storage,
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-11T00:00:00+00:00",  # window open
+            "last_auth_failure": None,
+            "status": "ok",
+        }
+
+        with patch.object(self.mgr, "_try_quota_with_storage_state", side_effect=KaggleSessionError("HTTP 401")), \
+             patch.object(self.mgr, "reload_session_from_sources", return_value=False), \
+             patch.object(self.mgr, "_login_and_capture_storage_state", side_effect=KaggleSessionError("Bot challenge / CAPTCHA")):
+            with self.assertRaises(KaggleSessionError) as ctx:
+                self.mgr._run_on_playwright_thread(self.mgr.get_quota, self.account_expired)
+            self.assertIn("Reauthentication failed", str(ctx.exception))
+            snap = self.mgr.get_status_snapshot("user1")
+            self.assertEqual(snap["status"], "SESSION_EXPIRED")
+
+    def test_5_reauthentication_succeeds_and_persists(self):
+        """Test 5: 401 -> reauth succeeds -> quota succeeds -> session persisted -> status ok."""
+        old_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale_token"}]}
+        new_storage = {"cookies": [{"name": "ka_sessionid", "value": "newly_logged_in_token"}]}
+        self.mgr._sessions["user1"] = {
+            "storage_state": old_storage,
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-11T00:00:00+00:00",  # window open
+            "last_auth_failure": None,
+            "status": "SESSION_EXPIRED",
+        }
+
+        mock_redis = MagicMock()
+        mock_redis.available = True
+        self.mgr.redis = mock_redis
+
+        def side_effect_try(storage):
+            if storage == old_storage:
+                raise KaggleSessionError("HTTP 401")
+            return {
+                "gpuQuota": {"totalTimeAllowed": "108000s", "timeUsed": "200s"},
+                "quotaRefreshTime": "2026-09-20T00:00:00Z"
+            }
+
+        with patch.object(self.mgr, "_try_quota_with_storage_state", side_effect=side_effect_try), \
+             patch.object(self.mgr, "reload_session_from_sources", return_value=False), \
+             patch.object(self.mgr, "_login_and_capture_storage_state", return_value=new_storage):
+            res = self.mgr._run_on_playwright_thread(self.mgr.get_quota, self.account_expired)
+            self.assertIn("gpuQuota", res)
+            snap = self.mgr.get_status_snapshot("user1")
+            self.assertEqual(snap["status"], "ok")
+            mock_redis.save_session.assert_called()
+
+    def test_6_manual_refresh_of_session_expired_account(self):
+        """Test 6: manual refresh executes recovery hierarchy even if account is currently SESSION_EXPIRED."""
+        self.mgr._sessions["user1"] = {
+            "storage_state": {"cookies": []},
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-30T00:00:00+00:00",  # Window closed normally!
+            "last_auth_failure": "2026-09-18T00:00:00+00:00",
+            "status": "SESSION_EXPIRED",
+        }
+        fresh_storage = {"cookies": [{"name": "ka_sessionid", "value": "fresh_token"}]}
+
+        mock_redis = MagicMock()
+        mock_redis.available = True
+        mock_redis.load_session.return_value = {
+            "storage_state": fresh_storage,
+            "generated_at": "2026-09-19T03:00:00+00:00",
+            "status": "ok",
+        }
+        self.mgr.redis = mock_redis
+
+        quota_response = {
+            "gpuQuota": {"totalTimeAllowed": "108000s", "timeUsed": "500s"},
+            "quotaRefreshTime": "2026-09-20T00:00:00Z"
+        }
+
+        with patch.object(self.mgr, "_try_quota_with_storage_state", return_value=quota_response) as mock_try:
+            # manual_refresh=True allows recovery even though next_reauth_after was in future
+            res = self.mgr._run_on_playwright_thread(self.mgr.get_quota, self.account_expired, manual_refresh=True)
+            self.assertEqual(res, quota_response)
+            snap = self.mgr.get_status_snapshot("user1")
+            self.assertEqual(snap["status"], "ok")
+
+    def test_7_manual_refresh_failure_does_not_report_success(self):
+        """Test 7: when quota refresh fails, refresh_account raises HTTPException(502), not false success."""
+        orch.accounts["user1"] = self.account_expired
+        orch.kaggle.refresh_quota = AsyncMock(return_value=None)
+
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(refresh_account("user1"))
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("Failed to refresh quota", ctx.exception.detail)
+
+    def test_8_healthy_manual_refresh_no_forced_login(self):
+        """Test 8: manual refresh on healthy account does not force login and uses storage_state."""
+        valid_storage = {"cookies": [{"name": "ka_sessionid", "value": "valid_token"}]}
+        self.mgr._sessions["user2"] = {
+            "storage_state": valid_storage,
+            "generated_at": "2026-09-18T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-25T00:00:00+00:00",
+            "last_auth_failure": None,
+            "status": "ok",
+        }
+        quota_response = {
+            "gpuQuota": {"totalTimeAllowed": "108000s", "timeUsed": "0s"},
+            "quotaRefreshTime": "2026-09-20T00:00:00Z"
+        }
+
+        with patch.object(self.mgr, "_try_quota_with_storage_state", return_value=quota_response) as mock_try, \
+             patch.object(self.mgr, "_login_and_capture_storage_state") as mock_login:
+            res = self.mgr._run_on_playwright_thread(self.mgr.get_quota, self.account_healthy, manual_refresh=True)
+            self.assertEqual(res, quota_response)
+            mock_login.assert_not_called()
+            mock_try.assert_called_once_with(valid_storage)
+
+    def test_9_stale_in_memory_session_reloaded_from_redis(self):
+        """Test 9: stale in-memory session is replaced when Redis has a newer session."""
+        stale_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale"}]}
+        new_storage = {"cookies": [{"name": "ka_sessionid", "value": "new_from_redis"}]}
+        self.mgr._sessions["user1"] = {
+            "storage_state": stale_storage,
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "status": "ok",
+        }
+
+        mock_redis = MagicMock()
+        mock_redis.available = True
+        mock_redis.load_session.return_value = {
+            "storage_state": new_storage,
+            "generated_at": "2026-09-19T00:00:00+00:00",
+            "status": "ok",
+        }
+        self.mgr.redis = mock_redis
+
+        self.mgr.reload_session_from_sources("user1")
+        self.assertEqual(self.mgr._sessions["user1"]["storage_state"], new_storage)
+        self.assertEqual(self.mgr._sessions["user1"]["generated_at"], "2026-09-19T00:00:00+00:00")
+
+    def test_10_state_transition_session_expired_to_active(self):
+        """Test 10: SESSION_EXPIRED cleanly transitions to ok and persists ok to Redis."""
+        self.mgr._sessions["user1"] = {
+            "storage_state": {"cookies": []},
+            "generated_at": "2026-09-10T00:00:00+00:00",
+            "last_verified": None,
+            "next_reauth_after": "2026-09-25T00:00:00+00:00",
+            "last_auth_failure": "2026-09-18T00:00:00+00:00",
+            "status": "SESSION_EXPIRED",
+        }
+        mock_redis = MagicMock()
+        mock_redis.available = True
+        self.mgr.redis = mock_redis
+
+        self.mgr._mark_verified("user1")
+        snap = self.mgr.get_status_snapshot("user1")
+        self.assertEqual(snap["status"], "ok")
+        self.assertIsNone(snap["last_auth_failure"])
+        self.assertIsNotNone(snap["last_verified"])
+
+        # Verify Redis was updated with status="ok"
+        mock_redis.save_session.assert_called_with("user1", self.mgr._sessions["user1"])
+        self.assertEqual(self.mgr._sessions["user1"]["status"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()
