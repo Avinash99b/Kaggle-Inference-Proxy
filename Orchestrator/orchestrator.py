@@ -1758,10 +1758,12 @@ class NotebookGenerator:
         worker_script_source: str,
         inference_subprocess_file_source: Optional[str] = None,
         ssm_manager_file_source: Optional[str] = None,
+        model_capabilities_file_source: Optional[str] = None,
     ):
         self.worker_script_source = worker_script_source
         self.inference_subprocess_file_source = inference_subprocess_file_source
         self.ssm_manager_file_source = ssm_manager_file_source
+        self.model_capabilities_file_source = model_capabilities_file_source
 
     def generate(
         self,
@@ -1780,6 +1782,13 @@ class NotebookGenerator:
         gpu_cfg = (deployment.config or {}).get("gpu", {})
         force_cublas = "0" if (isinstance(gpu_cfg, dict) and gpu_cfg.get("force_cublas") is False) else "1"
 
+        enable_mtp_env = ""
+        if deployment.config:
+            if deployment.config.get("enable_mtp") is False:
+                enable_mtp_env = "0"
+            elif deployment.config.get("enable_mtp") is True:
+                enable_mtp_env = "1"
+
         config_cell_text = (
             "import os\n"
             f"TARGET_MODEL_REPO = \"{deployment.model_repo}\"\n"
@@ -1791,6 +1800,7 @@ class NotebookGenerator:
             f"HF_TOKEN = \"{config.hf_token or ''}\"\n"
             f"ENABLE_EMBEDDINGS = \"{enable_emb}\"\n"
             f"GGML_CUDA_FORCE_CUBLAS = \"{force_cublas}\"\n"
+            f"ENABLE_MTP = \"{enable_mtp_env}\"\n"
             "os.environ.update({\n"
             "    \"TARGET_MODEL_REPO\": TARGET_MODEL_REPO,\n"
             "    \"PROXY_URL\": PROXY_URL,\n"
@@ -1801,6 +1811,7 @@ class NotebookGenerator:
             "    \"HUGGINGFACE_TOKEN\": HF_TOKEN,\n"
             "    \"ENABLE_EMBEDDINGS\": ENABLE_EMBEDDINGS,\n"
             "    \"GGML_CUDA_FORCE_CUBLAS\": GGML_CUDA_FORCE_CUBLAS,\n"
+            "    \"ENABLE_MTP\": ENABLE_MTP,\n"
             "})"
         )
 
@@ -1856,6 +1867,20 @@ class NotebookGenerator:
                 ),
             }
         )
+
+        if self.model_capabilities_file_source:
+            cells.append(
+                {
+                    "cell_type": "code",
+                    "execution_count": None,
+                    "id": "write-model-capabilities-cell",
+                    "metadata": {},
+                    "outputs": [],
+                    "source": _lines_with_newlines(
+                        f"%%writefile model_capabilities.py\n{self.model_capabilities_file_source}"
+                    ),
+                }
+            )
 
         if self.ssm_manager_file_source:
             cells.append(
@@ -3061,11 +3086,15 @@ class Orchestrator:
                 self.config.inference_subprocess_file, "inference subprocess script"
             )
         _orchestrator_dir = Path(__file__).resolve().parent
+        caps_file = str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
+        caps_source = None
+        if os.path.exists(caps_file):
+            caps_source = self._load_source_file(caps_file, "model capabilities script")
         ssm_file = str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
         ssm_source = None
         if os.path.exists(ssm_file):
             ssm_source = self._load_source_file(ssm_file, "ssm checkpoint manager script")
-        return NotebookGenerator(worker_source, subprocess_source, ssm_source)
+        return NotebookGenerator(worker_source, subprocess_source, ssm_source, caps_source)
 
     def _load_quotas_from_redis(self) -> None:
         """
@@ -3582,6 +3611,24 @@ class Orchestrator:
         failed_account_ids: Optional[List[str]] = None,
     ) -> DeploymentState:
         """Create and deploy a new inference server."""
+
+        # Early validation: Prevent combining vision projector (--mmproj) with MTP speculative decoding
+        if mmproj_file:
+            cfg = config or {}
+            mtp_explicit = (
+                cfg.get("enable_mtp") in (True, "1", "true", "True") or
+                str(cfg.get("spec_type", "")).lower() in ("mtp", "draft-mtp")
+            )
+            if mtp_explicit:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This model provides MTP/speculative decoding capabilities, which are incompatible with the configured vision projector (--mmproj). Disable MTP or deploy without --mmproj."
+                )
+            # In auto mode, if mmproj is provided and MTP is not explicitly forced True,
+            # automatically disable MTP in deployment config so the vision model runs cleanly without crashing.
+            if config is None:
+                config = {}
+            config["enable_mtp"] = False
 
         if account_id not in self.accounts:
             raise HTTPException(status_code=404, detail="Account not found")

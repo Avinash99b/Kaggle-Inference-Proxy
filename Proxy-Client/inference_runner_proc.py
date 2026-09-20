@@ -411,6 +411,9 @@ logging.basicConfig(
     format="[runner] %(levelname)s %(message)s",
 )
 
+# Global active MtpDraftModel instance when MTP speculative decoding is enabled
+CURRENT_MTP_DRAFT = None
+
 
 # --------------------------------------------------------------------------- #
 # Protect the stdout line-protocol from llama.cpp's native (C-level) logging.
@@ -655,6 +658,37 @@ def _coerce_scalar_value(raw_value: str, schema: dict | None = None):
         except Exception:
             pass
     return raw_value.strip()
+
+
+def _emit_tool_call_streaming(job_id: str, tc: dict, index: int) -> None:
+    """Emit a fully-assembled tool call as two properly-indexed OpenAI
+    streaming delta fragments:
+      - Fragment 1: id + type + name (no arguments)
+      - Fragment 2: arguments content only (no id/type/name)
+    This matches the OpenAI streaming spec which clients use to reconstruct
+    parallel tool calls keyed by `index`."""
+    _emit({
+        "type": "token",
+        "job_id": job_id,
+        "delta": "",
+        "finish_reason": None,
+        "tool_calls": [{
+            "index": index,
+            "id": tc["id"],
+            "type": "function",
+            "function": {"name": tc["function"]["name"], "arguments": ""},
+        }],
+    })
+    _emit({
+        "type": "token",
+        "job_id": job_id,
+        "delta": "",
+        "finish_reason": None,
+        "tool_calls": [{
+            "index": index,
+            "function": {"arguments": tc["function"]["arguments"]},
+        }],
+    })
 
 
 def _make_tool_call(name: str, arguments: dict, job_id: str, idx: int) -> dict:
@@ -986,14 +1020,32 @@ class StreamingToolCallParser:
                         self.emitted_tool_calls.append(tc)
 
                 if new_calls:
-                    # Trim buffer to keep only content after the last parsed tool call
-                    # This prevents buffer from growing indefinitely
-                    if result.content is not None:
-                        # Find position of last tool call in buffer and trim
-                        last_call_end = self.buffer.rfind(result.tool_calls[-1]["function"]["name"])
-                        if last_call_end >= 0:
-                            tool_name_len = len(result.tool_calls[-1]["function"]["name"])
-                            self.buffer = self.buffer[last_call_end + tool_name_len:]
+                    # Trim the buffer to start just after the end of the last matched
+                    # call block. We do this by finding the last occurrence of the
+                    # closing tag sequence we know each parser format uses, rather
+                    # than the tool name (which appears at the opening, not closing).
+                    # Fall back to clearing the buffer entirely if we can't locate a
+                    # known closing marker — better to discard than to re-emit.
+                    trimmed = False
+                    for closing_marker in ("</tool_call>", "</function>"):
+                        pos = self.buffer.rfind(closing_marker)
+                        if pos >= 0:
+                            self.buffer = self.buffer[pos + len(closing_marker):]
+                            trimmed = True
+                            break
+                    if not trimmed:
+                        # GenericJSONParser / OpenAIJSONParser: no tag markers.
+                        # Find the last complete JSON object boundary in the buffer.
+                        # Safest fallback: clear everything up to and including the
+                        # last known fully-emitted call's argument string.
+                        last_args = new_calls[-1]["function"]["arguments"]
+                        if last_args:
+                            pos = self.buffer.rfind(last_args)
+                            if pos >= 0:
+                                self.buffer = self.buffer[pos + len(last_args):]
+                                trimmed = True
+                    if not trimmed:
+                        self.buffer = ""
 
         return new_calls
 
@@ -1471,6 +1523,13 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                     job_id, conv_id, match_pos, reused, len(prompt_tokens) - reused
                 )
 
+    global CURRENT_MTP_DRAFT
+    if CURRENT_MTP_DRAFT is not None:
+        try:
+            CURRENT_MTP_DRAFT.reset_for_job()
+        except Exception:
+            pass
+
     # Streaming is now enabled for tool calls as well. We use incremental parsing
     # to detect tool calls as they stream in, emitting them as soon as they're
     # complete. For models that emit tool calls in tagged formats (Qwen, Hermes),
@@ -1544,6 +1603,16 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                 "finish_reason": finish_reason,
                 "usage": out.get("usage", {}),
             }
+        if CURRENT_MTP_DRAFT is not None:
+            try:
+                stats = CURRENT_MTP_DRAFT.get_stats()
+                result["speculative_stats"] = stats
+                logger.info(
+                    "job %s: MTP speculative stats — proposed: %d, accepted: %d, rejected: %d, acceptance_rate: %.1f%%",
+                    job_id, stats["proposed"], stats["accepted"], stats["rejected"], stats["acceptance_rate_percent"],
+                )
+            except Exception as e:
+                logger.debug("Failed collecting MTP stats: %s", e)
         _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id)
         _emit({"type": "done", "job_id": job_id, "result": result})
         return
@@ -1564,9 +1633,15 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
         else:
             gen = llm.create_chat_completion(stream=True, **chat_kwargs)
 
-        # Initialize streaming tool call parser if tool calling is requested
+        # Initialize streaming tool call parser if tool calling is requested.
+        # When tool_choice forces a specific function (dict value), llama-cpp-python
+        # uses grammar-constrained generation and emits the call via delta.tool_calls
+        # (structured path). Running the text parser in parallel risks double-emission
+        # if the handler also echoes generated tokens to delta.content.
         streaming_parser = None
-        if tool_calling_requested:
+        _tool_choice = job.get("tool_choice")
+        _forced_structured = isinstance(_tool_choice, dict)
+        if tool_calling_requested and not _forced_structured:
             streaming_parser = StreamingToolCallParser(tools, job_id)
 
         # Accumulates llama-cpp-python's structured streamed tool_calls
@@ -1620,17 +1695,8 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
             # If tool calling is requested, feed text to streaming parser
             if streaming_parser is not None and text:
                 new_tool_calls = streaming_parser.feed(text)
-                for tc in new_tool_calls:
-                    # Emit tool call as a special token event
-                    _emit(
-                        {
-                            "type": "token",
-                            "job_id": job_id,
-                            "delta": "",
-                            "tool_calls": [tc],
-                            "finish_reason": None,
-                        }
-                    )
+                for tc_idx, tc in enumerate(new_tool_calls):
+                    _emit_tool_call_streaming(job_id, tc, tc_idx)
 
             if text or finish_reason:
                 _emit(
@@ -1655,34 +1721,21 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                         "arguments": entry["arguments"],
                     },
                 }
-                _emit(
-                    {
-                        "type": "token",
-                        "job_id": job_id,
-                        "delta": "",
-                        "tool_calls": [tc],
-                        "finish_reason": None,
-                    }
-                )
+                _emit_tool_call_streaming(job_id, tc, idx)
 
         # Finalize tool calls at end of stream
         all_tool_calls = []
         if streaming_parser is not None:
             final_content, final_tool_calls = streaming_parser.finalize()
-            all_tool_calls = final_tool_calls
-            # Emit any remaining tool calls that weren't caught during streaming
+            # Only include calls not already emitted during streaming, to avoid
+            # re-delivering via stream_done calls the client already received
+            # as stream_chunk token events.
             emitted_ids = {tc["id"] for tc in streaming_parser.emitted_tool_calls}
-            for tc in final_tool_calls:
-                if tc["id"] not in emitted_ids:
-                    _emit(
-                        {
-                            "type": "token",
-                            "job_id": job_id,
-                            "delta": "",
-                            "tool_calls": [tc],
-                            "finish_reason": None,
-                        }
-                    )
+            truly_new = [tc for tc in final_tool_calls if tc["id"] not in emitted_ids]
+            for tc_idx, tc in enumerate(truly_new):
+                _emit_tool_call_streaming(job_id, tc, tc_idx)
+            # done_result carries the complete canonical list: already-emitted + truly-new
+            all_tool_calls = list(streaming_parser.emitted_tool_calls) + truly_new
     else:
         gen = llm(prompt=job["prompt"], stream=True, **gen_kwargs)
         for chunk in gen:
@@ -1706,22 +1759,41 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
     )
 
     # Merge in any fully-collected structured (forced) tool calls so the
-    # done result mirrors the non-streaming path.
+    # done result mirrors the non-streaming path. Dedup against calls already
+    # in all_tool_calls (from the text-parser path) by function name+arguments
+    # identity to prevent the same call appearing twice when both paths fired.
     if structured_streamed_tc:
+        existing_signatures = {
+            (tc["function"]["name"], tc["function"]["arguments"])
+            for tc in all_tool_calls
+            if isinstance(tc.get("function"), dict)
+        }
         for idx in sorted(structured_streamed_tc.keys()):
             entry = structured_streamed_tc[idx]
-            all_tool_calls.append(
-                {
-                    "id": entry.get("id") or f"call_{job_id}_{idx}",
-                    "type": "function",
-                    "function": {
-                        "name": entry.get("name") or "unknown",
-                        "arguments": entry["arguments"],
-                    },
-                }
-            )
+            tc = {
+                "id": entry.get("id") or f"call_{job_id}_{idx}",
+                "type": "function",
+                "function": {
+                    "name": entry.get("name") or "unknown",
+                    "arguments": entry["arguments"],
+                },
+            }
+            sig = (tc["function"]["name"], tc["function"]["arguments"])
+            if sig not in existing_signatures:
+                all_tool_calls.append(tc)
+                existing_signatures.add(sig)
 
     done_result = {"usage": {"completion_tokens": completion_tokens}}
+    if CURRENT_MTP_DRAFT is not None:
+        try:
+            stats = CURRENT_MTP_DRAFT.get_stats()
+            done_result["speculative_stats"] = stats
+            logger.info(
+                "job %s: MTP speculative stats — proposed: %d, accepted: %d, rejected: %d, acceptance_rate: %.1f%%",
+                job_id, stats["proposed"], stats["accepted"], stats["rejected"], stats["acceptance_rate_percent"],
+            )
+        except Exception as e:
+            logger.debug("Failed collecting MTP stats: %s", e)
     if all_tool_calls:
         done_result["tool_calls"] = all_tool_calls
         done_result["finish_reason"] = "tool_calls"
@@ -1851,6 +1923,7 @@ def create_vision_chat_handler(
     model_path: Optional[str] = None,
     chat_format: Optional[str] = None,
     verbose: bool = False,
+    enable_mtp_config: Optional[bool] = None,
 ):
     """Instantiate the appropriate multimodal vision chat handler for llama-cpp-python.
 
@@ -1869,12 +1942,41 @@ def create_vision_chat_handler(
     if not clip_model_path or not os.path.exists(clip_model_path):
         raise FileNotFoundError(f"Multimodal projector file not found on disk: {clip_model_path}")
 
-    # Inspect MTP configuration if present in model or environment
-    if os.environ.get("SPEC_TYPE", "").lower() in ("mtp", "draft-mtp") or os.environ.get("ENABLE_MTP", "").lower() in ("1", "true", "yes"):
+    # If enable_mtp_config is not explicitly provided, resolve from environment
+    if enable_mtp_config is None:
+        try:
+            from model_capabilities import resolve_enable_mtp_from_env
+            enable_mtp_config = resolve_enable_mtp_from_env()
+        except ImportError:
+            pass
+
+    # If MTP is explicitly disabled (e.g. for vision deployment), allow vision to proceed
+    if enable_mtp_config is False:
+        pass
+    elif (
+        os.environ.get("SPEC_TYPE", "").lower() in ("mtp", "draft-mtp")
+        or os.environ.get("ENABLE_MTP", "").lower() in ("1", "true", "yes")
+        or enable_mtp_config is True
+    ):
         raise RuntimeError(
             "llama.cpp multimodal vision (--mmproj) is currently incompatible with MTP speculative decoding. "
             "Please disable MTP to run vision models with an mmproj projector."
         )
+    elif model_path and os.path.exists(model_path):
+        try:
+            from model_capabilities import (
+                detect_model_capabilities,
+                validate_deployment_compatibility,
+            )
+            caps = detect_model_capabilities(model_path)
+            validate_deployment_compatibility(
+                capabilities=caps,
+                clip_model_path=clip_model_path,
+                enable_mtp_config=enable_mtp_config,
+            )
+        except (ImportError, RuntimeError, ValueError) as e:
+            if isinstance(e, (RuntimeError, ValueError)):
+                raise
 
     try:
         from llama_cpp import llama_chat_format
@@ -1995,6 +2097,45 @@ def main() -> None:
         return
 
     clip_model_path = load_req.get("clip_model_path")
+
+    # Capability detection & MTP compatibility validation
+    mtp_enabled = False
+    mtp_mech = "standard"
+    enable_mtp_env = None
+    try:
+        from model_capabilities import (
+            detect_model_capabilities,
+            validate_deployment_compatibility,
+            resolve_enable_mtp_from_env,
+            patch_llama_for_mtp_if_needed,
+        )
+        caps = detect_model_capabilities(model_path) if os.path.exists(model_path) else None
+        enable_mtp_env = resolve_enable_mtp_from_env()
+        req_mtp = load_req.get("enable_mtp") if "enable_mtp" in load_req else load_req.get("mtp_enabled")
+        if req_mtp is not None:
+            enable_mtp_env = bool(req_mtp)
+
+        if caps is not None:
+            mtp_enabled, mtp_mech = validate_deployment_compatibility(
+                capabilities=caps,
+                clip_model_path=clip_model_path,
+                enable_mtp_config=enable_mtp_env,
+            )
+            logger.info(
+                "Model capabilities: MTP detected=%s (layers=%d), vision=%s, recurrent=%s",
+                caps.supports_mtp, caps.n_mtp_layers, caps.supports_vision, caps.is_recurrent,
+            )
+            logger.info(
+                "Deployment configuration: MTP enabled=%s, mechanism=%s, clip_projector=%s",
+                mtp_enabled, mtp_mech, bool(clip_model_path),
+            )
+            if mtp_enabled:
+                patch_llama_for_mtp_if_needed(load_mtp=True, n_rs_seq=8)
+    except Exception as e:
+        logger.error("Capability validation failed: %s", e)
+        _emit({"type": "load_error", "error": str(e)})
+        return
+
     chat_handler = None
     if clip_model_path:
         try:
@@ -2003,6 +2144,7 @@ def main() -> None:
                 model_path=model_path,
                 chat_format=chat_format,
                 verbose=False,
+                enable_mtp_config=enable_mtp_env,
             )
         except Exception as e:
             _emit({"type": "load_error", "error": f"Failed to initialize multimodal vision projector: {e}"})
@@ -2071,6 +2213,16 @@ def main() -> None:
                 kwargs["type_v"] = cache_type_v
             if chat_handler is not None:
                 kwargs["chat_handler"] = chat_handler
+            # When MTP speculative decoding is enabled, the draft model's __call__
+            # runs llama_decode on the MTP context (ctx_other=target ctx) which can
+            # invalidate the target context's logit buffer between decode and sample.
+            # Passing logits_all=True forces llama-cpp-python to allocate a full-batch
+            # logit tensor in the target context (sets n_outputs_max at C level), so
+            # llama_sampler_sample never sees logits=nullptr regardless of draft decode
+            # interleaving.  Without this, GGML_ASSERT(logits != nullptr) fires on the
+            # first sampling step of any job that follows an MTP draft call.
+            if mtp_enabled:
+                kwargs["logits_all"] = True
             logger.debug(
                 "Loading llama.cpp with config:\n%s",
                 json.dumps(
@@ -2102,6 +2254,19 @@ def main() -> None:
                 llm = Llama(split_mode=split_mode or 1, tensor_split=tensor_split, **kwargs)
             else:
                 llm = Llama(**kwargs)
+
+            global CURRENT_MTP_DRAFT
+            CURRENT_MTP_DRAFT = None
+            if mtp_enabled:
+                try:
+                    from model_capabilities import attach_mtp_draft_model
+                    CURRENT_MTP_DRAFT = attach_mtp_draft_model(llm)
+                    if CURRENT_MTP_DRAFT:
+                        logger.info("Runtime: MTP speculative decoding successfully attached (mechanism=%s)", mtp_mech)
+                    else:
+                        logger.warning("Runtime: MTP draft model attachment failed; falling back to standard autoregressive generation")
+                except Exception as e:
+                    logger.warning("Could not attach MTP draft model: %s", e)
             # Llama(verbose=True) installs its own llama_log_set callback that
             # forwards ALL native llama.cpp output (CUDA graph warmup spam
             # included) into Python logging. Re-apply our level filter AFTER
@@ -2126,14 +2291,11 @@ def main() -> None:
             )
             cur_ctx = new_ctx
 
+    mtp_attached = CURRENT_MTP_DRAFT is not None
+    loaded_msg = {"type": "loaded", "mtp_attached": mtp_attached}
     if cur_ctx != n_ctx:
-        # Tell the parent what we actually ended up loading with, so its
-        # dashboard/state (MODELS.n_ctx) doesn't keep reporting a context
-        # size that no longer matches what's actually loaded -- otherwise
-        # the next respawn will just repeat this same failed attempt.
-        _emit({"type": "loaded", "n_ctx": cur_ctx})
-    else:
-        _emit({"type": "loaded"})
+        loaded_msg["n_ctx"] = cur_ctx
+    _emit(loaded_msg)
 
     # Main job loop: block waiting for the next job, run it, emit results,
     # repeat. Exits cleanly on EOF (parent closed stdin, e.g. during a

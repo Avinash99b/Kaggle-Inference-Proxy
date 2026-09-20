@@ -12,6 +12,17 @@ import base64
 import unittest
 from unittest.mock import patch, MagicMock
 
+# Ensure paths are set
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "Proxy-Client"))
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "Orchestrator"))
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "Proxy-Server"))
+os.environ.setdefault("TARGET_MODEL_REPO", "test/model-repo")
+os.environ.setdefault("FILE_NAME", "test-model.gguf")
+os.environ.setdefault("PROXY_SERVER_CONFIG", base64.b64encode(b"{}").decode("ascii"))
+os.environ.setdefault("SKIP_BACKEND_INSTALL", "1")
+
 # Import worker and orchestrator modules
 from inference_runner_proc import create_vision_chat_handler
 from inferece_client import (
@@ -292,14 +303,18 @@ class TestMultimodalVisionEndToEnd(unittest.TestCase):
     @patch("os.path.exists", return_value=True)
     def test_10_projector_load_failure(self, mock_exists):
         print("\n[Test 10] Verifying corrupted projector load failure handling...")
-        with patch("llama_cpp.llama_chat_format.Qwen25VLChatHandler", side_effect=RuntimeError("Corrupted GGUF tensor")):
-            with patch("llama_cpp.llama_chat_format.MTMDChatHandler", side_effect=RuntimeError("Corrupted GGUF tensor")):
-                with self.assertRaises(RuntimeError) as ctx:
-                    create_vision_chat_handler(
-                        clip_model_path="/path/to/corrupted-mmproj.gguf",
-                        model_path="models/qwen2.5-vl.gguf",
-                    )
-                self.assertIn("Vision projector initialization failed", str(ctx.exception))
+        mock_chat_format = MagicMock()
+        mock_parent = MagicMock()
+        mock_parent.llama_chat_format = mock_chat_format
+        with patch.dict("sys.modules", {"llama_cpp": mock_parent, "llama_cpp.llama_chat_format": mock_chat_format}):
+            with patch("llama_cpp.llama_chat_format.Qwen25VLChatHandler", side_effect=RuntimeError("Corrupted GGUF tensor")):
+                with patch("llama_cpp.llama_chat_format.MTMDChatHandler", side_effect=RuntimeError("Corrupted GGUF tensor")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        create_vision_chat_handler(
+                            clip_model_path="/path/to/corrupted-mmproj.gguf",
+                            model_path="models/qwen2.5-vl.gguf",
+                        )
+                    self.assertIn("Vision projector initialization failed", str(ctx.exception))
         print("✓ Corrupted projector load raises clean RuntimeError")
 
     # -------------------------------------------------------------------------

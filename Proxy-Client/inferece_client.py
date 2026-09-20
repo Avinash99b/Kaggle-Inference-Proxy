@@ -847,16 +847,47 @@ def create_vision_chat_handler(
     model_path: Optional[str] = None,
     chat_format: Optional[str] = None,
     verbose: bool = False,
+    enable_mtp_config: Optional[bool] = None,
 ):
     """Instantiate the appropriate multimodal vision chat handler for llama-cpp-python."""
     if not clip_model_path or not os.path.exists(clip_model_path):
         raise FileNotFoundError(f"Multimodal projector file not found on disk: {clip_model_path}")
 
-    if os.environ.get("SPEC_TYPE", "").lower() in ("mtp", "draft-mtp") or os.environ.get("ENABLE_MTP", "").lower() in ("1", "true", "yes"):
+    # If enable_mtp_config is not explicitly provided, resolve from environment
+    if enable_mtp_config is None:
+        try:
+            from model_capabilities import resolve_enable_mtp_from_env
+            enable_mtp_config = resolve_enable_mtp_from_env()
+        except ImportError:
+            pass
+
+    # If MTP is explicitly disabled (e.g. for vision deployment), allow vision to proceed
+    if enable_mtp_config is False:
+        pass
+    elif (
+        os.environ.get("SPEC_TYPE", "").lower() in ("mtp", "draft-mtp")
+        or os.environ.get("ENABLE_MTP", "").lower() in ("1", "true", "yes")
+        or enable_mtp_config is True
+    ):
         raise RuntimeError(
             "llama.cpp multimodal vision (--mmproj) is currently incompatible with MTP speculative decoding. "
             "Please disable MTP to run vision models with an mmproj projector."
         )
+    elif model_path and os.path.exists(model_path):
+        try:
+            from model_capabilities import (
+                detect_model_capabilities,
+                validate_deployment_compatibility,
+            )
+            caps = detect_model_capabilities(model_path)
+            validate_deployment_compatibility(
+                capabilities=caps,
+                clip_model_path=clip_model_path,
+                enable_mtp_config=enable_mtp_config,
+            )
+        except (ImportError, RuntimeError, ValueError) as e:
+            if isinstance(e, (RuntimeError, ValueError)):
+                raise
 
     try:
         from llama_cpp import llama_chat_format
@@ -1071,9 +1102,19 @@ class ModelManager:
                 clip_model_path=clip_model_path,
                 model_path=self.current_local_path,
                 verbose=False,
+                enable_mtp_config=getattr(self, "mtp_enabled", False),
             )
             kwargs["chat_handler"] = chat_handler
+
+        if getattr(self, "mtp_enabled", False):
+            try:
+                from model_capabilities import patch_llama_for_mtp_if_needed
+                patch_llama_for_mtp_if_needed(load_mtp=True, n_rs_seq=8)
+            except Exception as e:
+                logger.debug("Could not patch llama for MTP in probe: %s", e)
+
         llm = None
+        draft_probe = None
         try:
             if attempt_dual:
                 split = tensor_split or ([1.0 / GPU_COUNT] * GPU_COUNT)
@@ -1084,6 +1125,9 @@ class ModelManager:
                 for mode in modes:
                     try:
                         llm = Llama(split_mode=mode, tensor_split=split, **kwargs)
+                        if getattr(self, "mtp_enabled", False):
+                            from model_capabilities import attach_mtp_draft_model
+                            draft_probe = attach_mtp_draft_model(llm)
                         self.tensor_split = split
                         self.split_mode = mode
                         break
@@ -1094,19 +1138,31 @@ class ModelManager:
                             "Dual-GPU split mode %s failed/did not help (%s); "
                             "trying next split mode.",
                             mode, e)
+                        if draft_probe is not None:
+                            del draft_probe
+                            draft_probe = None
                         if llm is not None:
                             del llm
                             llm = None
                 else:
                     logger.warning("All dual-GPU split modes failed; falling back to single-GPU.")
                     llm = Llama(**kwargs)
+                    if getattr(self, "mtp_enabled", False):
+                        from model_capabilities import attach_mtp_draft_model
+                        draft_probe = attach_mtp_draft_model(llm)
                     self.tensor_split = None
                     self.split_mode = None
             else:
                 llm = Llama(**kwargs)
+                if getattr(self, "mtp_enabled", False):
+                    from model_capabilities import attach_mtp_draft_model
+                    draft_probe = attach_mtp_draft_model(llm)
                 self.tensor_split = None
                 self.split_mode = None
         finally:
+            if draft_probe is not None:
+                del draft_probe
+                draft_probe = None
             if llm is not None:
                 del llm
                 gc.collect()
@@ -1139,6 +1195,40 @@ class ModelManager:
                 mmproj_path = self._resolve_mmproj_path()
                 self.current_mmproj_path = mmproj_path
                 logger.info("Multimodal projector resolved at %s", mmproj_path)
+
+            from model_capabilities import (
+                detect_model_capabilities,
+                validate_deployment_compatibility,
+                resolve_enable_mtp_from_env,
+                patch_llama_for_mtp_if_needed,
+            )
+
+            capabilities = detect_model_capabilities(model_path)
+            enable_mtp_cfg = self.config.get("enable_mtp")
+            if enable_mtp_cfg is not None:
+                enable_mtp_env = bool(enable_mtp_cfg)
+            else:
+                enable_mtp_env = resolve_enable_mtp_from_env()
+
+            mtp_enabled, mtp_mech = validate_deployment_compatibility(
+                capabilities=capabilities,
+                clip_model_path=mmproj_path,
+                enable_mtp_config=enable_mtp_env,
+            )
+            self.supports_mtp = capabilities.supports_mtp
+            self.mtp_enabled = mtp_enabled
+            self.mtp_mechanism = mtp_mech
+
+            logger.info(
+                "Model capabilities: MTP detected=%s (layers=%d), vision=%s, recurrent=%s",
+                capabilities.supports_mtp, capabilities.n_mtp_layers, capabilities.supports_vision, capabilities.is_recurrent,
+            )
+            logger.info(
+                "Deployment configuration: MTP enabled=%s, mechanism=%s, clip_projector=%s",
+                mtp_enabled, mtp_mech, bool(mmproj_path),
+            )
+            if mtp_enabled:
+                patch_llama_for_mtp_if_needed(load_mtp=True, n_rs_seq=8)
 
             gpu_cfg = self.config.get("gpu", {})
             configured_n_ctx = gpu_cfg.get("n_ctx", "max")
@@ -1431,6 +1521,8 @@ class PersistentRunner:
             "cache_type_k": getattr(MODELS, "cache_type_k", None),
             "cache_type_v": getattr(MODELS, "cache_type_v", None),
             "embedding": ENABLE_EMBEDDINGS,
+            "enable_mtp": getattr(MODELS, "mtp_enabled", False),
+            "mtp_enabled": getattr(MODELS, "mtp_enabled", False),
             # The startup probe's n_ctx can go stale by the time a per-job
             # runner actually allocates its own llama_context (VRAM
             # fragmentation, other processes claiming memory between probe
@@ -1506,7 +1598,9 @@ class PersistentRunner:
                 "n_ctx=%d; adopting the smaller value for future respawns.",
                 actual_n_ctx, MODELS.n_ctx)
             MODELS.n_ctx = actual_n_ctx
-        logger.info("Persistent runner subprocess loaded and ready (pid=%s).", proc.pid)
+        if "mtp_attached" in event:
+            MODELS.mtp_enabled = bool(event["mtp_attached"])
+        logger.info("Persistent runner subprocess loaded and ready (pid=%s, mtp_enabled=%s).", proc.pid, getattr(MODELS, "mtp_enabled", False))
 
     def _teardown(self, reason: str) -> None:
         """Hard-kill the current subprocess (SIGTERM then SIGKILL). Safe to
@@ -2413,6 +2507,8 @@ class ProxyClient:
             "mmproj_file": self.mmproj_file,
             "supports_vision": bool(getattr(MODELS, "current_mmproj_path", None)),
             "supports_embeddings": ENABLE_EMBEDDINGS,
+            "supports_mtp": bool(getattr(MODELS, "supports_mtp", False)),
+            "mtp_enabled": bool(getattr(MODELS, "mtp_enabled", False)),
         }
 
     async def _heartbeat_payload(self) -> dict:
@@ -2558,9 +2654,10 @@ class ProxyClient:
                     return
                 has_delta = bool(item.get("delta"))
                 has_tool_calls = "tool_calls" in item
+                has_finish_reason = bool(item.get("finish_reason"))
                 if has_delta:
                     completion_tokens += 1
-                if has_delta or has_tool_calls:
+                if has_delta or has_tool_calls or has_finish_reason:
                     chunk = {
                         "type": "stream_chunk", "job_id": job_id,
                         "delta": item.get("delta", ""), "finish_reason": item.get("finish_reason"),

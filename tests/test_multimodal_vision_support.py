@@ -9,6 +9,7 @@ worker download, runner initialization, and OpenAI multimodal chat completions.
 import os
 import sys
 import json
+import base64
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +22,8 @@ sys.path.insert(0, os.path.join(PROJECT_ROOT, "Proxy-Server"))
 
 os.environ["TARGET_MODEL_REPO"] = "test/model-repo"
 os.environ["FILE_NAME"] = "test-model.gguf"
-os.environ["PROXY_SERVER_CONFIG"] = "{}"
+os.environ["PROXY_SERVER_CONFIG"] = base64.b64encode(b"{}").decode("ascii")
+os.environ["SKIP_BACKEND_INSTALL"] = "1"
 
 from inference_runner_proc import create_vision_chat_handler
 from inferece_client import (
@@ -300,12 +302,14 @@ class TestMultimodalVisionSupport(unittest.TestCase):
     # -------------------------------------------------------------------------
     @patch("os.path.exists", return_value=True)
     def test_10_projector_load_failure(self, mock_exists):
-        mock_format = MagicMock()
+        mock_format = MagicMock(spec=["Qwen25VLChatHandler"])
         mock_handler_cls = MagicMock(side_effect=RuntimeError("Corrupted GGUF projector tensor"))
         mock_handler_cls.__name__ = "Qwen25VLChatHandler"
         mock_format.Qwen25VLChatHandler = mock_handler_cls
 
-        with patch.dict("sys.modules", {"llama_cpp.llama_chat_format": mock_format}):
+        mock_parent = MagicMock()
+        mock_parent.llama_chat_format = mock_format
+        with patch.dict("sys.modules", {"llama_cpp": mock_parent, "llama_cpp.llama_chat_format": mock_format}):
             with self.assertRaises(RuntimeError) as ctx:
                 create_vision_chat_handler(
                     clip_model_path="/path/to/mmproj.gguf",
