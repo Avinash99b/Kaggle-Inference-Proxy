@@ -459,6 +459,26 @@ except ImportError:
         pass
 
 
+class BoundedBootstrapDraftModel(LlamaDraftModel):
+    """No-op speculative draft model used only during Llama constructor bootstrap.
+
+    Passing this during Llama(...) initialization triggers llama-cpp-python's
+    speculative decode init paths without requiring logits_all=True (which would
+    allocate a massive (n_ctx, n_vocab) Python score array). After initialization,
+    it is replaced with MtpDraftModel.
+    """
+
+    def __call__(self, input_ids: Any = None, **kwargs: Any) -> Any:
+        if np is not None:
+            return np.array([], dtype=np.intc)
+        return []
+
+
+def create_bootstrap_draft_model() -> BoundedBootstrapDraftModel:
+    """Creates a no-op LlamaDraftModel instance for bounded Llama constructor bootstrap."""
+    return BoundedBootstrapDraftModel()
+
+
 class MtpDraftModel(LlamaDraftModel):
     """Speculative draft model driver using native in-model MTP heads.
     

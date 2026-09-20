@@ -404,6 +404,8 @@ class OrchestratorConfig:
     # the notebook alongside the main inference script. Defaults to
     # <repo>/Proxy-Client/inference_runner_proc.py relative to this file.
     inference_subprocess_file: Optional[str] = None
+    ssm_checkpoint_manager_file: Optional[str] = None
+    model_capabilities_file: Optional[str] = None
     # Shared secret required to call any /api/* endpoint (as
     # `Authorization: Bearer <secret>`) or open the /ws WebSocket (as
     # `?secret=<secret>`, since browsers can't set custom headers on
@@ -1754,10 +1756,11 @@ class NotebookGenerator:
     directly into the notebook via `%%writefile` cell magics -- nothing
     is fetched from a URL at run time:
       cell 0: config / env-var setup
-      cell 1: `%%writefile inference_server_kaggle.py` + worker source
-      cell 2: `%%writefile inference_runner_proc.py` + runner source
-              (only when a subprocess source is configured)
-      cell 3: `!python inference_server_kaggle.py`
+      cell 1: `%%writefile model_capabilities.py` (if present)
+      cell 2: `%%writefile ssm_checkpoint_manager.py` (if present)
+      cell 3: `%%writefile inference_runner_proc.py` (if present)
+      cell 4: `%%writefile inference_server_kaggle.py` + worker source
+      cell 5: `!python inference_server_kaggle.py`
     """
 
     def __init__(
@@ -1769,7 +1772,26 @@ class NotebookGenerator:
     ):
         self.worker_script_source = worker_script_source
         self.inference_subprocess_file_source = inference_subprocess_file_source
+
+        _orchestrator_dir = Path(__file__).resolve().parent
+        if ssm_manager_file_source is None:
+            _default_ssm = _orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py"
+            if _default_ssm.exists():
+                try:
+                    with open(_default_ssm, "r", encoding="utf-8") as f:
+                        ssm_manager_file_source = f.read()
+                except Exception:
+                    pass
         self.ssm_manager_file_source = ssm_manager_file_source
+
+        if model_capabilities_file_source is None:
+            _default_caps = _orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py"
+            if _default_caps.exists():
+                try:
+                    with open(_default_caps, "r", encoding="utf-8") as f:
+                        model_capabilities_file_source = f.read()
+                except Exception:
+                    pass
         self.model_capabilities_file_source = model_capabilities_file_source
 
     def generate(
@@ -1859,22 +1881,6 @@ class NotebookGenerator:
                 }
             )
 
-        cells.append(
-            {
-                "cell_type": "code",
-                "execution_count": None,
-                "id": "write-worker-cell",
-                "metadata": {},
-                "outputs": [],
-                # %%writefile persists the whole cell body (everything
-                # after the first line) verbatim to inference_server_kaggle.py,
-                # so the worker never needs to be downloaded from a URL.
-                "source": _lines_with_newlines(
-                    f"%%writefile inference_server_kaggle.py\n{self.worker_script_source}"
-                ),
-            }
-        )
-
         if self.model_capabilities_file_source:
             cells.append(
                 {
@@ -1916,6 +1922,22 @@ class NotebookGenerator:
                     ),
                 }
             )
+
+        cells.append(
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": "write-worker-cell",
+                "metadata": {},
+                "outputs": [],
+                # %%writefile persists the whole cell body (everything
+                # after the first line) verbatim to inference_server_kaggle.py,
+                # so the worker never needs to be downloaded from a URL.
+                "source": _lines_with_newlines(
+                    f"%%writefile inference_server_kaggle.py\n{self.worker_script_source}"
+                ),
+            }
+        )
 
         # Run the worker as an in-cell shell command (not subprocess.Popen,
         # which backgrounds the process and returns immediately -- the
@@ -3093,13 +3115,13 @@ class Orchestrator:
                 self.config.inference_subprocess_file, "inference subprocess script"
             )
         _orchestrator_dir = Path(__file__).resolve().parent
-        caps_file = str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
+        caps_file = self.config.model_capabilities_file or str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
         caps_source = None
-        if os.path.exists(caps_file):
+        if caps_file and os.path.exists(caps_file):
             caps_source = self._load_source_file(caps_file, "model capabilities script")
-        ssm_file = str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
+        ssm_file = self.config.ssm_checkpoint_manager_file or str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
         ssm_source = None
-        if os.path.exists(ssm_file):
+        if ssm_file and os.path.exists(ssm_file):
             ssm_source = self._load_source_file(ssm_file, "ssm checkpoint manager script")
         return NotebookGenerator(worker_source, subprocess_source, ssm_source, caps_source)
 
@@ -3178,6 +3200,8 @@ class Orchestrator:
             _orchestrator_dir = Path(__file__).resolve().parent
             _default_client_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inferece_client.py")
             _default_subprocess_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inference_runner_proc.py")
+            _default_ssm_file = str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
+            _default_caps_file = str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
 
             return OrchestratorConfig(
                 proxy_url=config_dict.get("proxy_url", ""),
@@ -3193,6 +3217,8 @@ class Orchestrator:
                 machine_shape=machine_shape,
                 enable_tpu=config_dict.get("enable_tpu", False),
                 inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
+                ssm_checkpoint_manager_file=config_dict.get("ssm_checkpoint_manager_file") or _default_ssm_file,
+                model_capabilities_file=config_dict.get("model_capabilities_file") or _default_caps_file,
                 max_deployment_age_hours=config_dict.get("max_deployment_age_hours", 24.0),
                 completed_deployment_retention_days=config_dict.get("completed_deployment_retention_days", 10.0),
                 deployment_reconcile_interval_seconds=config_dict.get(

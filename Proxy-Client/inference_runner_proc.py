@@ -168,6 +168,8 @@ that's deliberately out of scope for now.
 
 from __future__ import annotations
 
+import base64
+import collections
 import json
 import logging
 import os
@@ -194,6 +196,7 @@ try:
         is_recurrent_model,
         get_recurrent_state_bytes,
         set_recurrent_state_bytes,
+        reset_recurrent_state,
         apply_checkpoint_to_llm,
     )
 except ImportError:
@@ -208,45 +211,268 @@ except ImportError:
         valid: bool
         state_bytes: bytes
         created_at: float
+        state_kind: str = "recurrent_partial"
         size_bytes: int = field(init=False)
 
         def __post_init__(self):
+            if self.state_kind not in ("recurrent_partial", "sequence_full"):
+                raise ValueError(f"Invalid state_kind '{self.state_kind}', must be 'recurrent_partial' or 'sequence_full'")
             self.size_bytes = len(self.state_bytes)
 
     class SSMCheckpointStore:
-        def __init__(self, rolling_limit: int = 10):
+        def __init__(
+            self,
+            rolling_limit: int = 10,
+            storage_dir: Optional[str] = None,
+            max_conversations: int = 50,
+            max_disk_bytes: Optional[int] = None,
+        ):
             self.rolling_limit = max(1, rolling_limit)
-            self.max_conversations: int = 50
+            self.max_conversations = max(1, max_conversations)
+            self.max_disk_bytes = (
+                max_disk_bytes
+                if max_disk_bytes is not None
+                else int(os.environ.get("SSM_CHECKPOINT_MAX_DISK_BYTES", 2 * 1024 * 1024 * 1024))
+            )
+            self.storage_dir = (
+                storage_dir
+                if storage_dir is not None
+                else os.environ.get("SSM_CHECKPOINT_DIR", "/tmp/kaggle_proxy_ssm_checkpoints")
+            )
             self._lock = threading.Lock()
-            self.store: Dict[str, List[SSMCheckpoint]] = {}
-            self.metrics = {"created": 0, "evicted": 0, "lookups": 0, "hits": 0, "misses": 0, "restores_success": 0, "restores_failed": 0, "rejections": 0, "tokens_reevaluated_saved": 0}
+            self.store: Dict[str, List[SSMCheckpoint]] = collections.defaultdict(list)
+            self.metrics = {
+                "created": 0,
+                "evicted": 0,
+                "lookups": 0,
+                "hits": 0,
+                "misses": 0,
+                "restores_success": 0,
+                "restores_failed": 0,
+                "rejections": 0,
+                "tokens_reevaluated_saved": 0,
+            }
+            if self.storage_dir:
+                try:
+                    os.makedirs(self.storage_dir, exist_ok=True)
+                    self._load_from_disk_unlocked()
+                except Exception:
+                    pass
+
+        def _get_conv_file_path(self, conversation_id: str) -> str:
+            safe_key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
+            return os.path.join(self.storage_dir, f"conv_{safe_key}.json")
+
+        def _load_from_disk_unlocked(self) -> None:
+            if not self.storage_dir or not os.path.isdir(self.storage_dir):
+                return
+            try:
+                files = [
+                    f for f in os.listdir(self.storage_dir)
+                    if f.startswith("conv_") and f.endswith(".json")
+                ]
+            except Exception:
+                return
+
+            for fname in sorted(files):
+                fpath = os.path.join(self.storage_dir, fname)
+                try:
+                    with open(fpath, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict):
+                        continue
+                    conv_id = data.get("conversation_id")
+                    raw_ckpts = data.get("checkpoints", [])
+                    if not conv_id or not isinstance(raw_ckpts, list):
+                        continue
+                    expected_fname = f"conv_{hashlib.sha256(conv_id.encode('utf-8')).hexdigest()[:24]}.json"
+                    if fname != expected_fname:
+                        continue
+
+                    valid_ckpts = []
+                    for item in raw_ckpts:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            pos = int(item["pos"])
+                            if pos <= 0:
+                                continue
+                            prefix_tokens = tuple(int(x) for x in item["prefix_tokens"])
+                            if len(prefix_tokens) < pos:
+                                continue
+                            model_id = str(item.get("model_id", "")).strip()
+                            if not model_id:
+                                continue
+                            b64_str = item.get("state_bytes_b64", "")
+                            state_bytes = base64.b64decode(b64_str.encode("ascii"), validate=True)
+                            if not state_bytes:
+                                continue
+                            prefix_hash = str(item.get("prefix_hash", ""))
+                            valid = bool(item.get("valid", True))
+                            created_at = float(item.get("created_at", time.time()))
+                            state_kind = str(item.get("state_kind", "recurrent_partial")).strip()
+                            if state_kind not in ("recurrent_partial", "sequence_full"):
+                                continue
+                            valid_ckpts.append(
+                                SSMCheckpoint(
+                                    conversation_id=conv_id,
+                                    pos=pos,
+                                    prefix_tokens=prefix_tokens,
+                                    prefix_hash=prefix_hash,
+                                    model_id=model_id,
+                                    valid=valid,
+                                    state_bytes=state_bytes,
+                                    created_at=created_at,
+                                    state_kind=state_kind,
+                                )
+                            )
+                        except Exception:
+                            continue
+                    if valid_ckpts:
+                        valid_ckpts.sort(key=lambda c: c.pos)
+                        if len(valid_ckpts) > self.rolling_limit:
+                            valid_ckpts = valid_ckpts[-self.rolling_limit:]
+                        self.store[conv_id] = valid_ckpts
+                except Exception:
+                    continue
+            self._enforce_max_conversations_unlocked()
+            self._enforce_disk_byte_cap_unlocked()
+
+        def _write_conversation_to_disk_unlocked(self, conversation_id: str) -> None:
+            if not self.storage_dir:
+                return
+            file_path = self._get_conv_file_path(conversation_id)
+            checkpoints = self.store.get(conversation_id, [])
+            if not checkpoints:
+                if os.path.exists(file_path):
+                    try:
+                        os.remove(file_path)
+                    except Exception:
+                        pass
+                return
+            tmp_path = f"{file_path}.tmp.{os.getpid()}_{time.time()}"
+            try:
+                data = {
+                    "conversation_id": str(conversation_id),
+                    "checkpoints": [
+                        {
+                            "pos": int(c.pos),
+                            "prefix_tokens": [int(token) for token in c.prefix_tokens],
+                            "prefix_hash": str(c.prefix_hash),
+                            "model_id": str(c.model_id),
+                            "valid": bool(c.valid),
+                            "created_at": float(c.created_at),
+                            "state_kind": str(c.state_kind),
+                            "state_bytes_b64": base64.b64encode(c.state_bytes).decode("ascii"),
+                        }
+                        for c in checkpoints
+                    ],
+                }
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                os.replace(tmp_path, file_path)
+            except Exception:
+                pass
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+        def _remove_conversation_from_disk_unlocked(self, conversation_id: str) -> None:
+            if not self.storage_dir:
+                return
+            file_path = self._get_conv_file_path(conversation_id)
+            if os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+
+        def _enforce_max_conversations_unlocked(self) -> None:
+            while len(self.store) > self.max_conversations:
+                oldest_conv = min(
+                    self.store.keys(),
+                    key=lambda cid: min((c.created_at for c in self.store[cid]), default=0.0)
+                )
+                del self.store[oldest_conv]
+                self._remove_conversation_from_disk_unlocked(oldest_conv)
+
+        def _enforce_disk_byte_cap_unlocked(self) -> None:
+            if self.max_disk_bytes <= 0:
+                return
+            while self.store:
+                total_bytes = sum(
+                    sum(c.size_bytes for c in ckpts)
+                    for ckpts in self.store.values()
+                )
+                if total_bytes <= self.max_disk_bytes:
+                    break
+                oldest_conv = min(
+                    self.store.keys(),
+                    key=lambda cid: min((c.created_at for c in self.store[cid]), default=0.0)
+                )
+                if self.store[oldest_conv]:
+                    self.store[oldest_conv].pop(0)
+                    self.metrics["evicted"] += 1
+                    if not self.store[oldest_conv]:
+                        del self.store[oldest_conv]
+                        self._remove_conversation_from_disk_unlocked(oldest_conv)
+                    else:
+                        self._write_conversation_to_disk_unlocked(oldest_conv)
+                else:
+                    del self.store[oldest_conv]
+                    self._remove_conversation_from_disk_unlocked(oldest_conv)
 
         def set_rolling_limit(self, limit: int) -> None:
             with self._lock:
                 self.rolling_limit = max(1, limit)
 
-        def save_checkpoint(self, conversation_id: str, pos: int, tokens: Sequence[int], model_id: str, state_bytes: bytes) -> SSMCheckpoint:
+        def save_checkpoint(
+            self,
+            conversation_id: str,
+            pos: int,
+            tokens: Sequence[int],
+            model_id: str,
+            state_bytes: bytes,
+            state_kind: str = "recurrent_partial",
+        ) -> SSMCheckpoint:
             if pos <= 0 or not state_bytes:
                 raise ValueError("Invalid checkpoint pos or empty state_bytes")
-            prefix_tuple = tuple(tokens[:pos])
-            prefix_hash = hashlib.sha256(f"{model_id}:{pos}:".encode() + str(prefix_tuple).encode()).hexdigest()[:16]
-            ckpt = SSMCheckpoint(conversation_id, pos, prefix_tuple, prefix_hash, model_id, True, state_bytes, time.time())
+            if len(tokens) < pos:
+                raise ValueError("tokens length is less than checkpoint pos")
+            if not model_id or not str(model_id).strip():
+                raise ValueError("model_id must be non-empty")
+            if state_kind not in ("recurrent_partial", "sequence_full"):
+                raise ValueError(f"Invalid state_kind '{state_kind}', must be 'recurrent_partial' or 'sequence_full'")
+            prefix_tuple = tuple(int(x) for x in tokens[:pos])
+            prefix_hash = hashlib.sha256(
+                f"{model_id}:{pos}:".encode() + str(prefix_tuple).encode()
+            ).hexdigest()[:16]
+            ckpt = SSMCheckpoint(
+                conversation_id, pos, prefix_tuple, prefix_hash, model_id, True, state_bytes, time.time(), state_kind
+            )
             with self._lock:
-                if conversation_id not in self.store:
-                    self.store[conversation_id] = []
-                    while len(self.store) > self.max_conversations:
-                        oldest_conv = next(iter(self.store))
-                        del self.store[oldest_conv]
-                self.store[conversation_id] = [c for c in self.store[conversation_id] if c.pos != pos]
+                checkpoints = self.store[conversation_id]
+                self.store[conversation_id] = [c for c in checkpoints if c.pos != pos]
                 self.store[conversation_id].append(ckpt)
                 self.store[conversation_id].sort(key=lambda c: c.pos)
                 self.metrics["created"] += 1
                 while len(self.store[conversation_id]) > self.rolling_limit:
                     self.store[conversation_id].pop(0)
                     self.metrics["evicted"] += 1
+                self._enforce_max_conversations_unlocked()
+                self._enforce_disk_byte_cap_unlocked()
+                self._write_conversation_to_disk_unlocked(conversation_id)
                 return ckpt
 
-        def get_newest_compatible_checkpoint(self, conversation_id: str, tokens: Sequence[int], model_id: str) -> Tuple[Optional[SSMCheckpoint], int]:
+        def get_newest_compatible_checkpoint(
+            self,
+            conversation_id: str,
+            tokens: Sequence[int],
+            model_id: str,
+        ) -> Tuple[Optional[SSMCheckpoint], int]:
             with self._lock:
                 self.metrics["lookups"] += 1
                 checkpoints = self.store.get(conversation_id, [])
@@ -256,8 +482,27 @@ except ImportError:
                     if tuple(tokens[:ckpt.pos]) == ckpt.prefix_tokens:
                         self.metrics["hits"] += 1
                         return ckpt, ckpt.pos
+                    else:
+                        debug_env = os.environ.get("SSM_CHECKPOINT_DEBUG", "0").strip().lower() in ("1", "true", "yes")
+                        if debug_env:
+                            lcp = 0
+                            for a, b in zip(tokens, ckpt.prefix_tokens):
+                                if a == b:
+                                    lcp += 1
+                                else:
+                                    break
+                            logger.info(
+                                "[ssm_checkpoint_debug] conv=%s candidate_pos=%d requested_len=%d lcp=%d mismatch_at=%d",
+                                conversation_id, ckpt.pos, len(tokens), lcp, lcp
+                            )
                 self.metrics["misses"] += 1
                 return None, 0
+
+        def clear_conversation(self, conversation_id: str) -> int:
+            with self._lock:
+                ckpts = self.store.pop(conversation_id, [])
+                self._remove_conversation_from_disk_unlocked(conversation_id)
+                return len(ckpts)
 
         def get_memory_usage(self) -> Dict[str, Any]:
             with self._lock:
@@ -267,12 +512,15 @@ except ImportError:
     GLOBAL_CHECKPOINT_STORE = SSMCheckpointStore(10)
 
     def is_recurrent_model(llm: Any) -> bool:
-        if getattr(llm, "_is_recurrent", None) is not None:
-            return bool(llm._is_recurrent)
+        if getattr(llm, "_is_recurrent", False) or getattr(llm, "_is_hybrid", False):
+            return True
         try:
             import llama_cpp.llama_cpp as lc
             model_ptr = getattr(getattr(llm, "_model", None), "model", None) or getattr(llm, "model", None)
-            if model_ptr and (getattr(lc, "llama_model_is_recurrent", lambda m: False)(model_ptr) or getattr(lc, "llama_model_is_hybrid", lambda m: False)(model_ptr)):
+            if model_ptr and (
+                getattr(lc, "llama_model_is_recurrent", lambda m: False)(model_ptr)
+                or getattr(lc, "llama_model_is_hybrid", lambda m: False)(model_ptr)
+            ):
                 return True
             ctx_ptr = getattr(getattr(llm, "_ctx", None), "ctx", None) or getattr(llm, "ctx", None)
             if ctx_ptr and hasattr(lc, "llama_state_seq_get_size_ext"):
@@ -282,25 +530,33 @@ except ImportError:
             pass
         return False
 
-    def get_recurrent_state_bytes(llm: Any) -> Optional[bytes]:
+    def get_recurrent_state_bytes(llm: Any, full_sequence: bool = False) -> Optional[bytes]:
         if hasattr(llm, "recurrent_state"):
             return getattr(llm, "recurrent_state")
         try:
             import llama_cpp.llama_cpp as lc
             import ctypes
             ctx_ptr = getattr(getattr(llm, "_ctx", None), "ctx", None) or getattr(llm, "ctx", None)
+            flags = 0 if full_sequence else getattr(lc, "LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY", 1)
             if ctx_ptr and hasattr(lc, "llama_state_seq_get_size_ext"):
-                sz = lc.llama_state_seq_get_size_ext(ctx_ptr, 0, 1)
+                sz = lc.llama_state_seq_get_size_ext(ctx_ptr, 0, flags)
                 if sz > 0:
                     buf = (ctypes.c_ubyte * sz)()
-                    written = lc.llama_state_seq_get_data_ext(ctx_ptr, buf, sz, 0, 1)
+                    written = lc.llama_state_seq_get_data_ext(ctx_ptr, buf, sz, 0, flags)
+                    if written > 0:
+                        return bytes(buf[:written])
+            elif ctx_ptr and hasattr(lc, "llama_state_seq_get_size"):
+                sz = lc.llama_state_seq_get_size(ctx_ptr, 0)
+                if sz > 0:
+                    buf = (ctypes.c_ubyte * sz)()
+                    written = lc.llama_state_seq_get_data(ctx_ptr, buf, sz, 0)
                     if written > 0:
                         return bytes(buf[:written])
         except Exception:
             pass
         return None
 
-    def set_recurrent_state_bytes(llm: Any, state_bytes: bytes) -> bool:
+    def set_recurrent_state_bytes(llm: Any, state_bytes: bytes, full_sequence: bool = False) -> bool:
         if hasattr(llm, "recurrent_state"):
             llm.recurrent_state = state_bytes
             return True
@@ -308,10 +564,15 @@ except ImportError:
             import llama_cpp.llama_cpp as lc
             import ctypes
             ctx_ptr = getattr(getattr(llm, "_ctx", None), "ctx", None) or getattr(llm, "ctx", None)
+            flags = 0 if full_sequence else getattr(lc, "LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY", 1)
             if ctx_ptr and hasattr(lc, "llama_state_seq_set_data_ext"):
                 sz = len(state_bytes)
                 buf = (ctypes.c_ubyte * sz).from_buffer_copy(state_bytes)
-                return lc.llama_state_seq_set_data_ext(ctx_ptr, buf, sz, 0, 1) > 0
+                return lc.llama_state_seq_set_data_ext(ctx_ptr, buf, sz, 0, flags) > 0
+            elif ctx_ptr and hasattr(lc, "llama_state_seq_set_data"):
+                sz = len(state_bytes)
+                buf = (ctypes.c_ubyte * sz).from_buffer_copy(state_bytes)
+                return lc.llama_state_seq_set_data(ctx_ptr, buf, sz, 0) > 0
         except Exception:
             pass
         return False
@@ -356,44 +617,96 @@ except ImportError:
                 pass
 
         if not same_conversation:
-            try:
-                ctx_obj = getattr(llm, "_ctx", None)
-                if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
-                    ctx_obj.kv_cache_seq_rm(-1, 0, -1)
-            except Exception:
-                pass
-            llm.n_tokens = 0
-            setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
-            if not model_is_hybrid and set_recurrent_state_bytes(llm, checkpoint.state_bytes):
-                llm.n_tokens = pos
-                prefix_slice = list(full_prompt_tokens[:pos])
-                if hasattr(llm, "_input_ids"):
-                    for i, t in enumerate(prefix_slice):
-                        llm._input_ids[i] = t
-                llm._requires_eval = True
-                setattr(llm, "_ssm_restored_pos", pos)
-                return pos
+            if model_is_hybrid:
+                if checkpoint.state_kind == "sequence_full":
+                    if set_recurrent_state_bytes(llm, checkpoint.state_bytes, full_sequence=True):
+                        llm.n_tokens = pos
+                        prefix_slice = list(full_prompt_tokens[:pos])
+                        if hasattr(llm, "_input_ids"):
+                            for i, t in enumerate(prefix_slice):
+                                llm._input_ids[i] = t
+                        setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+                        llm._requires_eval = True
+                        setattr(llm, "_ssm_restored_pos", pos)
+                        return pos
+                    else:
+                        reset_recurrent_state(llm)
+                        llm.n_tokens = 0
+                        return 0
+                else:
+                    try:
+                        ctx_obj = getattr(llm, "_ctx", None)
+                        if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
+                            ctx_obj.kv_cache_seq_rm(-1, 0, -1)
+                    except Exception:
+                        pass
+                    reset_recurrent_state(llm)
+                    llm.n_tokens = 0
+                    setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+                    return 0
             else:
-                reset_recurrent_state(llm)
-                return 0
+                try:
+                    ctx_obj = getattr(llm, "_ctx", None)
+                    if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
+                        ctx_obj.kv_cache_seq_rm(-1, 0, -1)
+                except Exception:
+                    pass
+                llm.n_tokens = 0
+                setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+                if set_recurrent_state_bytes(llm, checkpoint.state_bytes, full_sequence=False):
+                    llm.n_tokens = pos
+                    prefix_slice = list(full_prompt_tokens[:pos])
+                    if hasattr(llm, "_input_ids"):
+                        for i, t in enumerate(prefix_slice):
+                            llm._input_ids[i] = t
+                    llm._requires_eval = True
+                    setattr(llm, "_ssm_restored_pos", pos)
+                    return pos
+                else:
+                    reset_recurrent_state(llm)
+                    return 0
 
-        if not set_recurrent_state_bytes(llm, checkpoint.state_bytes):
+        is_full = (checkpoint.state_kind == "sequence_full")
+        if not set_recurrent_state_bytes(llm, checkpoint.state_bytes, full_sequence=is_full):
+            reset_recurrent_state(llm)
+            llm.n_tokens = 0
             return 0
+
+        rm_ok = False
         try:
             ctx_obj = getattr(llm, "_ctx", None)
             if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
-                ctx_obj.kv_cache_seq_rm(-1, pos, -1)
-            llm.n_tokens = pos
-            prefix_slice = list(full_prompt_tokens[:pos])
-            if hasattr(llm, "_input_ids"):
-                for i, t in enumerate(prefix_slice):
-                    llm._input_ids[i] = t
-            setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
-            llm._requires_eval = True
-            setattr(llm, "_ssm_restored_pos", pos)
-            return pos
+                res = ctx_obj.kv_cache_seq_rm(-1, pos, -1)
+                if res is True or (isinstance(res, int) and not isinstance(res, bool) and res > 0):
+                    rm_ok = True
+            else:
+                import llama_cpp.llama_cpp as lc
+                ctx_ptr = getattr(getattr(llm, "_ctx", None), "ctx", None) or getattr(llm, "ctx", None)
+                if ctx_ptr and hasattr(lc, "llama_memory_seq_rm"):
+                    res = lc.llama_memory_seq_rm(ctx_ptr, 0, pos, -1)
+                    if res is True or (isinstance(res, int) and not isinstance(res, bool) and res > 0):
+                        rm_ok = True
+                elif ctx_ptr and hasattr(lc, "llama_kv_cache_seq_rm"):
+                    res = lc.llama_kv_cache_seq_rm(ctx_ptr, -1, pos, -1)
+                    if res is True or (isinstance(res, int) and not isinstance(res, bool) and res > 0):
+                        rm_ok = True
         except Exception:
+            rm_ok = False
+
+        if not rm_ok:
+            reset_recurrent_state(llm)
+            llm.n_tokens = 0
             return 0
+
+        llm.n_tokens = pos
+        prefix_slice = list(full_prompt_tokens[:pos])
+        if hasattr(llm, "_input_ids"):
+            for i, t in enumerate(prefix_slice):
+                llm._input_ids[i] = t
+        setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+        llm._requires_eval = True
+        setattr(llm, "_ssm_restored_pos", pos)
+        return pos
 
 _LLM_LOCK = threading.Lock()
 
@@ -1416,41 +1729,273 @@ def _extract_conversation_id(job: dict) -> Optional[str]:
     cid = job.get("conversation_id") or job.get("session_id") or job.get("user")
     if cid and str(cid).strip():
         return str(cid).strip()
+
+    messages = job.get("messages")
+    if isinstance(messages, list):
+        sys_text = ""
+        user_text = ""
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            content = m.get("content")
+            text = ""
+            if isinstance(content, str):
+                text = content.strip()
+            elif isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        parts.append(str(part.get("text", "")))
+                    elif isinstance(part, str):
+                        parts.append(part)
+                text = "".join(parts).strip()
+
+            if role in ("system", "developer") and not sys_text and text:
+                sys_text = text
+            elif role == "user" and not user_text and text:
+                user_text = text
+
+        if user_text:
+            model_id = str(job.get("model") or "").strip()
+            payload = f"model:{model_id}|sys:{sys_text}|user:{user_text}"
+            h = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+            return f"auto_{h}"
+
     return None
 
 
-def _get_prompt_tokens_for_job(llm, kind: str, chat_kwargs: dict | None, prompt_str: str | None, tools=None) -> list[int]:
+def _extract_chat_formatter_from_closure(handler: Any) -> Optional[Any]:
+    """Safely extracts the chat_formatter callable from a completion handler closure
+    without executing the completion handler itself."""
+    if handler is None or not hasattr(handler, "__closure__") or not handler.__closure__:
+        return None
+    if not hasattr(handler, "__code__") or not hasattr(handler.__code__, "co_freevars"):
+        return None
+    try:
+        freevars = handler.__code__.co_freevars
+        for var_name in ("chat_formatter", "formatter"):
+            if var_name in freevars:
+                idx = freevars.index(var_name)
+                cell = handler.__closure__[idx]
+                val = cell.cell_contents
+                if callable(val):
+                    return val
+    except Exception as e:
+        logger.debug("[_extract_chat_formatter_from_closure] Failed: %s", e)
+    return None
+
+
+def _tokenize_formatted_prompt(llm: Any, res: Any) -> list[int]:
+    """Tokenizes prompt result returned by a verified formatter."""
+    if hasattr(res, "prompt_tokens") and res.prompt_tokens is not None:
+        return [int(x) for x in list(res.prompt_tokens)]
+    prompt_text = getattr(res, "prompt", None) if hasattr(res, "prompt") else (res if isinstance(res, str) else None)
+    if isinstance(prompt_text, str) and prompt_text:
+        added_special = bool(getattr(res, "added_special", False))
+        add_bos = not added_special
+        try:
+            tokens = llm.tokenize(prompt_text.encode("utf-8"), add_bos=add_bos, special=True)
+        except TypeError:
+            tokens = llm.tokenize(prompt_text.encode("utf-8"), add_bos=add_bos)
+        return [int(x) for x in list(tokens)]
+    return []
+
+
+def _call_chat_formatter_safely(
+    formatter: Any,
+    messages: list,
+    fmt_kwargs: dict,
+    add_generation_prompt: bool,
+) -> Any:
+    """Calls a llama_cpp ChatFormatter object safely, cloning it with requested
+    add_generation_prompt if needed, without passing add_generation_prompt as a kwarg."""
+    call_kwargs = dict(fmt_kwargs)
+    call_kwargs.pop("add_generation_prompt", None)
+
+    active_formatter = formatter
+    if hasattr(formatter, "add_generation_prompt"):
+        current_prompt_mode = getattr(formatter, "add_generation_prompt")
+        if current_prompt_mode != add_generation_prompt:
+            cls = formatter.__class__
+            template = getattr(formatter, "template", None)
+            eos_token = getattr(formatter, "eos_token", None)
+            bos_token = getattr(formatter, "bos_token", None)
+            stop_token_ids = getattr(formatter, "stop_token_ids", None)
+            if template is not None and eos_token is not None and bos_token is not None:
+                try:
+                    active_formatter = cls(
+                        template=template,
+                        eos_token=eos_token,
+                        bos_token=bos_token,
+                        add_generation_prompt=add_generation_prompt,
+                        stop_token_ids=stop_token_ids,
+                    )
+                except Exception as e:
+                    logger.debug("[_call_chat_formatter_safely] Formatter clone failed: %s", e)
+                    return None
+            else:
+                return None
+        return active_formatter(messages=messages, **call_kwargs)
+
+    # If formatter does not expose add_generation_prompt attribute (e.g. plain function/method)
+    try:
+        return active_formatter(messages=messages, add_generation_prompt=add_generation_prompt, **call_kwargs)
+    except TypeError:
+        return active_formatter(messages=messages, **call_kwargs)
+
+
+def _get_prompt_tokens_for_job(
+    llm,
+    kind: str,
+    chat_kwargs: dict | None,
+    prompt_str: str | None,
+    tools=None,
+    enable_thinking: Optional[bool] = None,
+    reasoning_effort: Optional[str] = None,
+    add_generation_prompt: bool = True,
+) -> list[int]:
+    """Obtains exact prompt tokens using the model's actual chat formatter path.
+
+    Returns token IDs directly from the verified formatter or tokenized from its
+    exact prompt string output. If no verified formatter is available, returns []
+    so checkpoint restore/save is safely skipped rather than relying on an inexact
+    Jinja approximation.
+    """
     if kind != "chat":
         if not prompt_str:
             return []
         try:
-            return list(llm.tokenize(prompt_str.encode("utf-8"), add_bos=True))
+            return [int(x) for x in list(llm.tokenize(prompt_str.encode("utf-8"), add_bos=True))]
         except Exception:
             return []
-    
-    messages = chat_kwargs.get("messages", []) if chat_kwargs else []
-    try:
-        if hasattr(llm, "metadata") and isinstance(llm.metadata, dict) and "tokenizer.chat_template" in llm.metadata:
-            import jinja2
-            template_str = llm.metadata["tokenizer.chat_template"]
-            env = jinja2.Environment()
-            template = env.from_string(template_str)
-            rendered = template.render(messages=messages, tools=tools, add_generation_prompt=True)
-            return list(llm.tokenize(rendered.encode("utf-8"), add_bos=False))
-    except Exception:
-        pass
 
-    buf = ""
-    for m in messages:
-        if isinstance(m, dict):
-            r = m.get("role", "")
-            c = m.get("content", "")
-            buf += f"<|im_start|>{r}\n{c}<|im_end|>\n"
-    buf += "<|im_start|>assistant\n"
-    try:
-        return list(llm.tokenize(buf.encode("utf-8"), add_bos=True))
-    except Exception:
+    if not chat_kwargs:
         return []
+
+    messages = chat_kwargs.get("messages", [])
+    if tools is None:
+        tools = chat_kwargs.get("tools")
+    tool_choice = chat_kwargs.get("tool_choice")
+    parallel_tool_calls = chat_kwargs.get("parallel_tool_calls")
+    if enable_thinking is None:
+        enable_thinking = chat_kwargs.get("enable_thinking")
+    if reasoning_effort is None:
+        reasoning_effort = chat_kwargs.get("reasoning_effort")
+
+    fmt_kwargs = {}
+    if tools is not None:
+        fmt_kwargs["tools"] = tools
+    if tool_choice is not None:
+        fmt_kwargs["tool_choice"] = tool_choice
+    if parallel_tool_calls is not None:
+        fmt_kwargs["parallel_tool_calls"] = parallel_tool_calls
+    if enable_thinking is not None:
+        fmt_kwargs["enable_thinking"] = enable_thinking
+    if reasoning_effort is not None:
+        fmt_kwargs["reasoning_effort"] = reasoning_effort
+
+    debug_mode = os.environ.get("SSM_CHECKPOINT_DEBUG", "0").strip().lower() in ("1", "true", "yes")
+
+    # 1. Primary path: Extract chat_formatter closure from llm._chat_handlers mapping
+    chat_handlers = getattr(llm, "_chat_handlers", None)
+    chat_format = getattr(llm, "chat_format", None)
+    handler = None
+    if isinstance(chat_handlers, dict):
+        if chat_format is not None and chat_format in chat_handlers:
+            handler = chat_handlers[chat_format]
+        elif "chat_template.default" in chat_handlers:
+            handler = chat_handlers["chat_template.default"]
+        elif len(chat_handlers) == 1:
+            handler = next(iter(chat_handlers.values()))
+    elif hasattr(llm, "chat_handler") and getattr(llm, "chat_handler") is not None:
+        handler = getattr(llm, "chat_handler")
+
+    if handler is not None:
+        formatter_fn = _extract_chat_formatter_from_closure(handler)
+        if formatter_fn is not None:
+            try:
+                res = _call_chat_formatter_safely(
+                    formatter_fn, messages, fmt_kwargs, add_generation_prompt
+                )
+                if res is not None:
+                    toks = _tokenize_formatted_prompt(llm, res)
+                    if toks:
+                        if debug_mode:
+                            logger.info("[ssm_checkpoint_debug] selected branch=closure_chat_formatter token_count=%d", len(toks))
+                        return toks
+            except Exception as e:
+                if debug_mode:
+                    logger.info("[ssm_checkpoint_debug] branch=closure_chat_formatter error=%s: %s", type(e).__name__, e)
+                return []
+
+    # 2. Direct _chat_formatter on Llama instance
+    formatter = getattr(llm, "_chat_formatter", None)
+    if formatter is not None and callable(formatter):
+        try:
+            res = _call_chat_formatter_safely(
+                formatter, messages, fmt_kwargs, add_generation_prompt
+            )
+            if res is not None:
+                toks = _tokenize_formatted_prompt(llm, res)
+                if toks:
+                    if debug_mode:
+                        logger.info("[ssm_checkpoint_debug] selected branch=_chat_formatter token_count=%d", len(toks))
+                    return toks
+        except Exception as e:
+            if debug_mode:
+                logger.info("[ssm_checkpoint_debug] branch=_chat_formatter error=%s: %s", type(e).__name__, e)
+            return []
+
+    # 3. Model/tokenizer apply_chat_template API
+    if hasattr(llm, "apply_chat_template") and callable(getattr(llm, "apply_chat_template")):
+        try:
+            template_kwargs = dict(fmt_kwargs)
+            template_kwargs["add_generation_prompt"] = add_generation_prompt
+            prompt_text = llm.apply_chat_template(
+                messages,
+                tokenize=False,
+                **template_kwargs
+            )
+            if isinstance(prompt_text, str) and prompt_text:
+                try:
+                    tokens = llm.tokenize(prompt_text.encode("utf-8"), add_bos=False, special=True)
+                except TypeError:
+                    tokens = llm.tokenize(prompt_text.encode("utf-8"), add_bos=False)
+                toks = [int(x) for x in list(tokens)]
+                if debug_mode:
+                    logger.info("[ssm_checkpoint_debug] selected branch=apply_chat_template token_count=%d", len(toks))
+                return toks
+        except Exception as e:
+            if debug_mode:
+                logger.info("[ssm_checkpoint_debug] branch=apply_chat_template error=%s: %s", type(e).__name__, e)
+            return []
+
+    # 4. llama_chat_format module formatter getter
+    try:
+        import llama_cpp.llama_chat_format as lcf
+        cf_getter = getattr(lcf, "get_chat_formatter", None)
+        if cf_getter and callable(cf_getter):
+            cf = cf_getter(chat_format)
+            if cf and callable(cf):
+                res = _call_chat_formatter_safely(
+                    cf, messages, fmt_kwargs, add_generation_prompt
+                )
+                if res is not None:
+                    toks = _tokenize_formatted_prompt(llm, res)
+                    if toks:
+                        if debug_mode:
+                            logger.info("[ssm_checkpoint_debug] selected branch=llama_chat_format token_count=%d", len(toks))
+                        return toks
+    except Exception as e:
+        if debug_mode:
+            logger.info("[ssm_checkpoint_debug] branch=llama_chat_format error=%s: %s", type(e).__name__, e)
+        return []
+
+    # Strict fallback guard: exact formatter unavailable -> return []
+    if debug_mode:
+        logger.info("[ssm_checkpoint_debug] exact chat formatter unavailable; returning empty tokens")
+    return []
 
 
 def run_job(llm, job: dict, job_id: str) -> None:
@@ -1510,7 +2055,13 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
 
     if is_ssm:
         prompt_tokens = _get_prompt_tokens_for_job(
-            llm, kind, chat_kwargs, job.get("prompt"), tools
+            llm,
+            kind,
+            chat_kwargs,
+            job.get("prompt"),
+            tools=chat_kwargs.get("tools") if chat_kwargs else tools,
+            enable_thinking=enable_thinking,
+            reasoning_effort=reasoning_effort,
         )
         if prompt_tokens:
             ckpt, match_pos = GLOBAL_CHECKPOINT_STORE.get_newest_compatible_checkpoint(
@@ -1613,13 +2164,19 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                 )
             except Exception as e:
                 logger.debug("Failed collecting MTP stats: %s", e)
-        _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id)
+        asst_msg = None
+        if kind == "chat":
+            asst_msg = {"role": "assistant", "content": normalized["content"]}
+            if normalized.get("tool_calls"):
+                asst_msg["tool_calls"] = normalized["tool_calls"]
+        _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id, chat_kwargs=chat_kwargs, asst_msg=asst_msg)
         _emit({"type": "done", "job_id": job_id, "result": result})
         return
 
     completion_tokens = 0
     all_tool_calls = []
     structured_streamed_tc = {}
+    streamed_text_parts = []
     if kind == "chat":
         if enable_thinking is not None:
             chat_kwargs["enable_thinking"] = enable_thinking
@@ -1659,6 +2216,7 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
 
             if text:
                 completion_tokens += 1
+                streamed_text_parts.append(text)
                 if not emitted_think_prefix:
                     emitted_think_prefix = True
                     if model_uses_think and enable_thinking and not text.lstrip().startswith("<think>"):
@@ -1798,7 +2356,15 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
         done_result["tool_calls"] = all_tool_calls
         done_result["finish_reason"] = "tool_calls"
 
-    _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id)
+    asst_msg = None
+    if kind == "chat":
+        asst_content = "".join(streamed_text_parts)
+        if all_tool_calls:
+            asst_msg = {"role": "assistant", "content": asst_content, "tool_calls": all_tool_calls}
+        else:
+            asst_msg = {"role": "assistant", "content": asst_content}
+
+    _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id, chat_kwargs=chat_kwargs, asst_msg=asst_msg)
     _emit(
         {
             "type": "done",
@@ -1808,21 +2374,102 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
     )
 
 
-def _maybe_save_ssm_checkpoint(llm, is_ssm: bool, conv_id: str, model_id: str, job_id: str) -> None:
+def _maybe_save_ssm_checkpoint(
+    llm,
+    is_ssm: bool,
+    conv_id: str,
+    model_id: str,
+    job_id: str,
+    chat_kwargs: Optional[dict] = None,
+    asst_msg: Optional[dict] = None,
+) -> None:
     if not is_ssm or not hasattr(llm, "n_tokens") or llm.n_tokens <= 0:
         return
     try:
-        state_bytes = get_recurrent_state_bytes(llm)
-        if state_bytes:
-            full_tokens = list(llm._input_ids[:llm.n_tokens]) if hasattr(llm, "_input_ids") else []
-            if full_tokens:
-                ckpt = GLOBAL_CHECKPOINT_STORE.save_checkpoint(
-                    conv_id, llm.n_tokens, full_tokens, model_id, state_bytes
-                )
+        evaluated_tokens = [int(x) for x in list(llm._input_ids[:llm.n_tokens])] if hasattr(llm, "_input_ids") else []
+        if not evaluated_tokens:
+            logger.info("job %s: no evaluated tokens in context; skipping checkpoint save", job_id)
+            return
+
+        debug_mode = os.environ.get("SSM_CHECKPOINT_DEBUG", "0").strip().lower() in ("1", "true", "yes")
+
+        checkpoint_tokens = evaluated_tokens
+        save_pos = len(evaluated_tokens)
+
+        if chat_kwargs is not None:
+            if not asst_msg or not chat_kwargs.get("messages"):
+                logger.info("job %s: missing assistant message for chat history; skipping checkpoint save", job_id)
+                return
+
+            post_chat_kwargs = dict(chat_kwargs)
+            post_chat_kwargs["messages"] = list(chat_kwargs["messages"]) + [asst_msg]
+            canonical_tokens = _get_prompt_tokens_for_job(
+                llm, "chat", post_chat_kwargs, None, add_generation_prompt=False
+            )
+            if not canonical_tokens:
+                logger.info("job %s: skipping checkpoint save: exact continuation formatter unavailable", job_id)
+                return
+
+            # Compute longest common prefix between evaluated tokens and canonical continuation tokens
+            lcp = 0
+            for a, b in zip(evaluated_tokens, canonical_tokens):
+                if a == b:
+                    lcp += 1
+                else:
+                    break
+
+            if debug_mode:
                 logger.info(
-                    "job %s: saved turn-boundary SSM checkpoint conv=%s pos=%d size_bytes=%d",
-                    job_id, conv_id, ckpt.pos, ckpt.size_bytes
+                    "[ssm_checkpoint_debug] job=%s evaluated_len=%d canonical_len=%d lcp=%d",
+                    job_id, len(evaluated_tokens), len(canonical_tokens), lcp
                 )
+
+            # Save ONLY if evaluated tokens are an exact prefix of canonical continuation tokens
+            if lcp != len(evaluated_tokens) or len(evaluated_tokens) > len(canonical_tokens):
+                logger.info(
+                    "job %s: evaluated tokens (%d) do not align with canonical continuation prefix (%d, lcp=%d); skipping checkpoint save",
+                    job_id, len(evaluated_tokens), len(canonical_tokens), lcp
+                )
+                return
+
+            save_pos = len(evaluated_tokens)
+            checkpoint_tokens = canonical_tokens[:save_pos]
+
+        model_is_hybrid = False
+        if getattr(llm, "_is_hybrid", None) is not None:
+            model_is_hybrid = bool(llm._is_hybrid)
+        else:
+            try:
+                import llama_cpp.llama_cpp as lc
+                model_ptr = getattr(getattr(llm, "_model", None), "model", None) or getattr(llm, "model", None)
+                if model_ptr and hasattr(lc, "llama_model_is_hybrid"):
+                    model_is_hybrid = bool(lc.llama_model_is_hybrid(model_ptr))
+            except Exception:
+                pass
+
+        state_bytes = None
+        state_kind = "recurrent_partial"
+        if model_is_hybrid:
+            # Attempt to extract full sequence state for restart-restorable hybrid checkpoint
+            state_bytes = get_recurrent_state_bytes(llm, full_sequence=True)
+            if state_bytes:
+                state_kind = "sequence_full"
+            else:
+                logger.info("job %s: full sequence state not available for hybrid model; extracting partial recurrent state", job_id)
+                state_bytes = get_recurrent_state_bytes(llm, full_sequence=False)
+                state_kind = "recurrent_partial"
+        else:
+            state_bytes = get_recurrent_state_bytes(llm, full_sequence=False)
+            state_kind = "recurrent_partial"
+
+        if state_bytes:
+            ckpt = GLOBAL_CHECKPOINT_STORE.save_checkpoint(
+                conv_id, save_pos, checkpoint_tokens, model_id, state_bytes, state_kind=state_kind
+            )
+            logger.info(
+                "job %s: saved turn-boundary SSM checkpoint conv=%s pos=%d size_bytes=%d kind=%s",
+                job_id, conv_id, ckpt.pos, ckpt.size_bytes, ckpt.state_kind
+            )
     except Exception as e:
         logger.warning("job %s: failed to save SSM checkpoint: %s", job_id, e)
 
@@ -2213,16 +2860,17 @@ def main() -> None:
                 kwargs["type_v"] = cache_type_v
             if chat_handler is not None:
                 kwargs["chat_handler"] = chat_handler
-            # When MTP speculative decoding is enabled, the draft model's __call__
-            # runs llama_decode on the MTP context (ctx_other=target ctx) which can
-            # invalidate the target context's logit buffer between decode and sample.
-            # Passing logits_all=True forces llama-cpp-python to allocate a full-batch
-            # logit tensor in the target context (sets n_outputs_max at C level), so
-            # llama_sampler_sample never sees logits=nullptr regardless of draft decode
-            # interleaving.  Without this, GGML_ASSERT(logits != nullptr) fires on the
-            # first sampling step of any job that follows an MTP draft call.
+            # When MTP speculative decoding is enabled, passing a bootstrap draft model
+            # triggers llama-cpp-python's speculative decode init path (setting _logits_all=True
+            # on the context) while keeping explicit logits_all=False in kwargs. This keeps
+            # Python score allocation at zero or bounded by (n_batch, n_vocab), rather than (n_ctx, n_vocab),
+            # preventing host-RAM OOM / SIGKILL on large context windows.
             if mtp_enabled:
-                kwargs["logits_all"] = True
+                try:
+                    from model_capabilities import create_bootstrap_draft_model
+                    kwargs["draft_model"] = create_bootstrap_draft_model()
+                except Exception as e:
+                    logger.warning("Could not create bootstrap draft model: %s", e)
             logger.debug(
                 "Loading llama.cpp with config:\n%s",
                 json.dumps(

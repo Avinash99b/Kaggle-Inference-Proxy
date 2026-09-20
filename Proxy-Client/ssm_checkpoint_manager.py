@@ -10,10 +10,13 @@ and structured metrics logging.
 
 from __future__ import annotations
 
+import base64
 import collections
 import ctypes
 import hashlib
+import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -29,7 +32,7 @@ except ImportError:
 
 @dataclass
 class SSMCheckpoint:
-    """Metadata and raw recurrent state bytes for a single conversation checkpoint."""
+    """Metadata and raw recurrent or full-sequence state bytes for a single conversation checkpoint."""
     conversation_id: str
     pos: int
     prefix_tokens: Tuple[int, ...]
@@ -38,17 +41,37 @@ class SSMCheckpoint:
     valid: bool
     state_bytes: bytes
     created_at: float
+    state_kind: str = "recurrent_partial"  # "recurrent_partial" or "sequence_full"
     size_bytes: int = field(init=False)
 
     def __post_init__(self):
+        if self.state_kind not in ("recurrent_partial", "sequence_full"):
+            raise ValueError(f"Invalid state_kind '{self.state_kind}', must be 'recurrent_partial' or 'sequence_full'")
         self.size_bytes = len(self.state_bytes)
 
 
 class SSMCheckpointStore:
     """Configurable rolling store of recurrent SSM checkpoints grouped by conversation_id."""
 
-    def __init__(self, rolling_limit: int = 10):
+    def __init__(
+        self,
+        rolling_limit: int = 10,
+        storage_dir: Optional[str] = None,
+        max_conversations: int = 50,
+        max_disk_bytes: Optional[int] = None,
+    ):
         self.rolling_limit = max(1, rolling_limit)
+        self.max_conversations = max(1, max_conversations)
+        self.max_disk_bytes = (
+            max_disk_bytes
+            if max_disk_bytes is not None
+            else int(os.environ.get("SSM_CHECKPOINT_MAX_DISK_BYTES", 2 * 1024 * 1024 * 1024))
+        )
+        self.storage_dir = (
+            storage_dir
+            if storage_dir is not None
+            else os.environ.get("SSM_CHECKPOINT_DIR", "/tmp/kaggle_proxy_ssm_checkpoints")
+        )
         self._lock = threading.Lock()
         # conversation_id -> list of SSMCheckpoint sorted by pos ascending
         self.store: Dict[str, List[SSMCheckpoint]] = collections.defaultdict(list)
@@ -65,24 +88,227 @@ class SSMCheckpointStore:
             "tokens_reevaluated_saved": 0,
         }
 
+        if self.storage_dir:
+            try:
+                os.makedirs(self.storage_dir, exist_ok=True)
+                self._load_from_disk_unlocked()
+            except Exception as e:
+                logger.warning("[ssm_checkpoint] Could not initialize storage_dir %s: %s", self.storage_dir, e)
+
+    def _get_conv_file_path(self, conversation_id: str) -> str:
+        safe_key = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
+        return os.path.join(self.storage_dir, f"conv_{safe_key}.json")
+
+    def _load_from_disk_unlocked(self) -> None:
+        if not self.storage_dir or not os.path.isdir(self.storage_dir):
+            return
+        try:
+            files = [
+                f for f in os.listdir(self.storage_dir)
+                if f.startswith("conv_") and f.endswith(".json")
+            ]
+        except Exception as e:
+            logger.warning("[ssm_checkpoint] Failed to list storage directory %s: %s", self.storage_dir, e)
+            return
+
+        loaded_convs = 0
+        for fname in sorted(files):
+            fpath = os.path.join(self.storage_dir, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    logger.warning("[ssm_checkpoint] Ignoring corrupt checkpoint file %s (not a dict)", fpath)
+                    continue
+                conv_id = data.get("conversation_id")
+                raw_ckpts = data.get("checkpoints", [])
+                if not conv_id or not isinstance(raw_ckpts, list):
+                    logger.warning("[ssm_checkpoint] Ignoring corrupt checkpoint file %s (missing fields)", fpath)
+                    continue
+
+                # Validate filename hash matches conversation ID
+                expected_fname = f"conv_{hashlib.sha256(conv_id.encode('utf-8')).hexdigest()[:24]}.json"
+                if fname != expected_fname:
+                    logger.warning("[ssm_checkpoint] Ignoring corrupt file %s (filename hash mismatch with conv_id %s)", fpath, conv_id)
+                    continue
+
+                valid_ckpts = []
+                for item in raw_ckpts:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        pos = int(item["pos"])
+                        if pos <= 0:
+                            continue
+                        prefix_tokens = tuple(int(x) for x in item["prefix_tokens"])
+                        if len(prefix_tokens) < pos:
+                            continue
+                        model_id = str(item.get("model_id", "")).strip()
+                        if not model_id:
+                            continue
+
+                        b64_str = item.get("state_bytes_b64", "")
+                        state_bytes = base64.b64decode(b64_str.encode("ascii"), validate=True)
+                        if not state_bytes:
+                            continue
+
+                        prefix_hash = str(item.get("prefix_hash", ""))
+                        valid = bool(item.get("valid", True))
+                        created_at = float(item.get("created_at", time.time()))
+                        state_kind = str(item.get("state_kind", "recurrent_partial")).strip()
+                        if state_kind not in ("recurrent_partial", "sequence_full"):
+                            logger.warning("[ssm_checkpoint] Skipping checkpoint item with invalid state_kind '%s' in %s", state_kind, fpath)
+                            continue
+
+                        ckpt = SSMCheckpoint(
+                            conversation_id=conv_id,
+                            pos=pos,
+                            prefix_tokens=prefix_tokens,
+                            prefix_hash=prefix_hash,
+                            model_id=model_id,
+                            valid=valid,
+                            state_bytes=state_bytes,
+                            created_at=created_at,
+                            state_kind=state_kind,
+                        )
+                        valid_ckpts.append(ckpt)
+                    except Exception as item_err:
+                        logger.warning("[ssm_checkpoint] Skipping corrupt checkpoint item in %s: %s", fpath, item_err)
+
+                if valid_ckpts:
+                    valid_ckpts.sort(key=lambda c: c.pos)
+                    # Enforce rolling limit
+                    if len(valid_ckpts) > self.rolling_limit:
+                        valid_ckpts = valid_ckpts[-self.rolling_limit:]
+                    self.store[conv_id] = valid_ckpts
+                    loaded_convs += 1
+            except Exception as file_err:
+                logger.warning("[ssm_checkpoint] Failed to read checkpoint file %s: %s", fpath, file_err)
+
+        self._enforce_max_conversations_unlocked()
+        self._enforce_disk_byte_cap_unlocked()
+        if loaded_convs > 0:
+            logger.info("[ssm_checkpoint] Restored %d conversation(s) from disk store %s", loaded_convs, self.storage_dir)
+
+    def _write_conversation_to_disk_unlocked(self, conversation_id: str) -> None:
+        if not self.storage_dir:
+            return
+        file_path = self._get_conv_file_path(conversation_id)
+        checkpoints = self.store.get(conversation_id, [])
+        if not checkpoints:
+            if os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+            return
+
+        tmp_path = f"{file_path}.tmp.{os.getpid()}_{threading.get_ident()}_{time.time()}"
+        try:
+            data = {
+                "conversation_id": str(conversation_id),
+                "checkpoints": [
+                    {
+                        "pos": int(c.pos),
+                        "prefix_tokens": [int(token) for token in c.prefix_tokens],
+                        "prefix_hash": str(c.prefix_hash),
+                        "model_id": str(c.model_id),
+                        "valid": bool(c.valid),
+                        "created_at": float(c.created_at),
+                        "state_kind": str(c.state_kind),
+                        "state_bytes_b64": base64.b64encode(c.state_bytes).decode("ascii"),
+                    }
+                    for c in checkpoints
+                ],
+            }
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp_path, file_path)
+        except Exception as e:
+            logger.warning("[ssm_checkpoint] Failed to write conversation %s to disk: %s", conversation_id, e)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+
+    def _remove_conversation_from_disk_unlocked(self, conversation_id: str) -> None:
+        if not self.storage_dir:
+            return
+        file_path = self._get_conv_file_path(conversation_id)
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception as e:
+                logger.warning("[ssm_checkpoint] Failed to remove conversation file %s: %s", file_path, e)
+
+    def _enforce_max_conversations_unlocked(self) -> None:
+        while len(self.store) > self.max_conversations:
+            # Evict conversation with the oldest latest-checkpoint created_at
+            oldest_conv = min(
+                self.store.keys(),
+                key=lambda cid: min((c.created_at for c in self.store[cid]), default=0.0)
+            )
+            del self.store[oldest_conv]
+            self._remove_conversation_from_disk_unlocked(oldest_conv)
+
+    def _enforce_disk_byte_cap_unlocked(self) -> None:
+        if self.max_disk_bytes <= 0:
+            return
+        while self.store:
+            total_bytes = sum(
+                sum(c.size_bytes for c in ckpts)
+                for ckpts in self.store.values()
+            )
+            if total_bytes <= self.max_disk_bytes:
+                break
+            # Find the conversation with the oldest checkpoint
+            oldest_conv = min(
+                self.store.keys(),
+                key=lambda cid: min((c.created_at for c in self.store[cid]), default=0.0)
+            )
+            if self.store[oldest_conv]:
+                evicted = self.store[oldest_conv].pop(0)
+                self.metrics["evicted"] += 1
+                logger.info(
+                    "[ssm_checkpoint] evicted conv=%s pos=%d reason=disk_cap_exceeded",
+                    oldest_conv, evicted.pos
+                )
+                if not self.store[oldest_conv]:
+                    del self.store[oldest_conv]
+                    self._remove_conversation_from_disk_unlocked(oldest_conv)
+                else:
+                    self._write_conversation_to_disk_unlocked(oldest_conv)
+            else:
+                del self.store[oldest_conv]
+                self._remove_conversation_from_disk_unlocked(oldest_conv)
+
     def set_rolling_limit(self, limit: int) -> None:
         with self._lock:
             self.rolling_limit = max(1, limit)
             self._enforce_all_limits_unlocked()
+            for conv_id in list(self.store.keys()):
+                self._write_conversation_to_disk_unlocked(conv_id)
 
     def _enforce_all_limits_unlocked(self) -> None:
         for conv_id in list(self.store.keys()):
             self._evict_excess_unlocked(conv_id)
+        self._enforce_disk_byte_cap_unlocked()
 
     def _evict_excess_unlocked(self, conversation_id: str) -> None:
         checkpoints = self.store.get(conversation_id, [])
+        evicted_any = False
         while len(checkpoints) > self.rolling_limit:
             evicted = checkpoints.pop(0)
             self.metrics["evicted"] += 1
+            evicted_any = True
             logger.info(
                 "[ssm_checkpoint] evicted conv=%s pos=%d reason=rolling_limit_exceeded total_conv_checkpoints=%d",
                 conversation_id, evicted.pos, len(checkpoints)
             )
+        if evicted_any:
+            self._write_conversation_to_disk_unlocked(conversation_id)
 
     def save_checkpoint(
         self,
@@ -91,11 +317,18 @@ class SSMCheckpointStore:
         tokens: Sequence[int],
         model_id: str,
         state_bytes: bytes,
+        state_kind: str = "recurrent_partial",
     ) -> SSMCheckpoint:
         if pos <= 0 or not state_bytes:
             raise ValueError("Invalid checkpoint pos or empty state_bytes")
+        if len(tokens) < pos:
+            raise ValueError("tokens length is less than checkpoint pos")
+        if not model_id or not str(model_id).strip():
+            raise ValueError("model_id must be non-empty")
+        if state_kind not in ("recurrent_partial", "sequence_full"):
+            raise ValueError(f"Invalid state_kind '{state_kind}', must be 'recurrent_partial' or 'sequence_full'")
 
-        prefix_tuple = tuple(tokens[:pos])
+        prefix_tuple = tuple(int(x) for x in tokens[:pos])
         prefix_hash = hashlib.sha256(
             f"{model_id}:{pos}:".encode() + str(prefix_tuple).encode()
         ).hexdigest()[:16]
@@ -109,6 +342,7 @@ class SSMCheckpointStore:
             valid=True,
             state_bytes=state_bytes,
             created_at=time.time(),
+            state_kind=state_kind,
         )
 
         with self._lock:
@@ -120,11 +354,14 @@ class SSMCheckpointStore:
 
             self.metrics["created"] += 1
             logger.info(
-                "[ssm_checkpoint] created conv=%s pos=%d size_bytes=%d prefix_hash=%s total_conv_checkpoints=%d",
-                conversation_id, pos, ckpt.size_bytes, prefix_hash, len(self.store[conversation_id])
+                "[ssm_checkpoint] created conv=%s pos=%d size_bytes=%d prefix_hash=%s kind=%s total_conv_checkpoints=%d",
+                conversation_id, pos, ckpt.size_bytes, prefix_hash, state_kind, len(self.store[conversation_id])
             )
 
             self._evict_excess_unlocked(conversation_id)
+            self._enforce_max_conversations_unlocked()
+            self._enforce_disk_byte_cap_unlocked()
+            self._write_conversation_to_disk_unlocked(conversation_id)
             return ckpt
 
     def get_newest_compatible_checkpoint(
@@ -186,6 +423,18 @@ class SSMCheckpointStore:
                     break
                 else:
                     self.metrics["rejections"] += 1
+                    debug_env = os.environ.get("SSM_CHECKPOINT_DEBUG", "0").strip().lower() in ("1", "true", "yes")
+                    if debug_env:
+                        lcp = 0
+                        for a, b in zip(tokens, ckpt.prefix_tokens):
+                            if a == b:
+                                lcp += 1
+                            else:
+                                break
+                        logger.info(
+                            "[ssm_checkpoint_debug] conv=%s candidate_pos=%d requested_len=%d lcp=%d mismatch_at=%d",
+                            conversation_id, ckpt.pos, len(tokens), lcp, lcp
+                        )
                     logger.info(
                         "[ssm_checkpoint] compatibility conv=%s pos=%d result=rejected_prefix_mismatch",
                         conversation_id, ckpt.pos
@@ -206,6 +455,7 @@ class SSMCheckpointStore:
     def clear_conversation(self, conversation_id: str) -> int:
         with self._lock:
             ckpts = self.store.pop(conversation_id, [])
+            self._remove_conversation_from_disk_unlocked(conversation_id)
             return len(ckpts)
 
     def get_memory_usage(self) -> Dict[str, Any]:
@@ -235,8 +485,8 @@ GLOBAL_CHECKPOINT_STORE = SSMCheckpointStore(rolling_limit=10)
 
 def is_recurrent_model(llm: Any) -> bool:
     """Check whether the loaded llama-cpp model is recurrent or hybrid."""
-    if getattr(llm, "_is_recurrent", None) is not None:
-        return bool(llm._is_recurrent)
+    if getattr(llm, "_is_recurrent", False) or getattr(llm, "_is_hybrid", False):
+        return True
     try:
         import llama_cpp.llama_cpp as lc
         model_ptr = None
@@ -244,7 +494,7 @@ def is_recurrent_model(llm: Any) -> bool:
             model_ptr = llm._model.model
         elif hasattr(llm, "model"):
             model_ptr = llm.model
-        
+
         if model_ptr:
             if hasattr(lc, "llama_model_is_recurrent") and lc.llama_model_is_recurrent(model_ptr):
                 return True
@@ -267,8 +517,8 @@ def is_recurrent_model(llm: Any) -> bool:
     return False
 
 
-def get_recurrent_state_bytes(llm: Any) -> Optional[bytes]:
-    """Extract llama.cpp recurrent SSM state bytes for sequence 0."""
+def get_recurrent_state_bytes(llm: Any, full_sequence: bool = False) -> Optional[bytes]:
+    """Extract llama.cpp state bytes for sequence 0 (full sequence or partial recurrent)."""
     if hasattr(llm, "recurrent_state"):
         return getattr(llm, "recurrent_state")
     try:
@@ -282,7 +532,7 @@ def get_recurrent_state_bytes(llm: Any) -> Optional[bytes]:
         if not ctx_ptr:
             return None
 
-        flags = getattr(lc, "LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY", 1)
+        flags = 0 if full_sequence else getattr(lc, "LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY", 1)
         if hasattr(lc, "llama_state_seq_get_size_ext") and hasattr(lc, "llama_state_seq_get_data_ext"):
             sz = lc.llama_state_seq_get_size_ext(ctx_ptr, 0, flags)
             if sz > 0:
@@ -298,12 +548,12 @@ def get_recurrent_state_bytes(llm: Any) -> Optional[bytes]:
                 if written > 0:
                     return bytes(buf[:written])
     except Exception as e:
-        logger.warning("[ssm_checkpoint] Failed to extract recurrent state: %s", e)
+        logger.warning("[ssm_checkpoint] Failed to extract state bytes (full=%s): %s", full_sequence, e)
     return None
 
 
-def set_recurrent_state_bytes(llm: Any, state_bytes: bytes) -> bool:
-    """Restore llama.cpp recurrent SSM state bytes into sequence 0."""
+def set_recurrent_state_bytes(llm: Any, state_bytes: bytes, full_sequence: bool = False) -> bool:
+    """Restore llama.cpp state bytes into sequence 0."""
     if hasattr(llm, "recurrent_state"):
         llm.recurrent_state = state_bytes
         return True
@@ -318,7 +568,7 @@ def set_recurrent_state_bytes(llm: Any, state_bytes: bytes) -> bool:
         if not ctx_ptr or not state_bytes:
             return False
 
-        flags = getattr(lc, "LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY", 1)
+        flags = 0 if full_sequence else getattr(lc, "LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY", 1)
         sz = len(state_bytes)
         buf = (ctypes.c_ubyte * sz).from_buffer_copy(state_bytes)
 
@@ -329,7 +579,7 @@ def set_recurrent_state_bytes(llm: Any, state_bytes: bytes) -> bool:
             read = lc.llama_state_seq_set_data(ctx_ptr, buf, sz, 0)
             return read > 0
     except Exception as e:
-        logger.warning("[ssm_checkpoint] Failed to restore recurrent state: %s", e)
+        logger.warning("[ssm_checkpoint] Failed to restore state bytes (full=%s): %s", full_sequence, e)
     return False
 
 
@@ -417,90 +667,150 @@ def apply_checkpoint_to_llm(llm: Any, checkpoint: SSMCheckpoint, full_prompt_tok
             pass
 
     if not same_conversation:
-        # Conversation switch: Attention KV cache for this conversation is missing in sequence 0.
-        try:
-            ctx_obj = getattr(llm, "_ctx", None)
-            if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
-                ctx_obj.kv_cache_seq_rm(-1, 0, -1)
-            else:
-                import llama_cpp.llama_cpp as lc
-                ctx_ptr = getattr(getattr(llm, "_ctx", None), "ctx", None) or getattr(llm, "ctx", None)
-                if ctx_ptr and hasattr(lc, "llama_memory_seq_rm"):
-                    lc.llama_memory_seq_rm(ctx_ptr, 0, 0, -1)
-        except Exception:
-            pass
-
-        llm.n_tokens = 0
-        setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
-
-        if not model_is_hybrid and set_recurrent_state_bytes(llm, checkpoint.state_bytes):
-            llm.n_tokens = pos
-            prefix_slice = list(full_prompt_tokens[:pos])
-            if hasattr(llm, "_input_ids"):
-                if np is not None:
-                    llm._input_ids[:pos] = np.array(prefix_slice, dtype=np.intc)
+        # Cross-conversation / fresh process restore
+        if model_is_hybrid:
+            if checkpoint.state_kind == "sequence_full":
+                if set_recurrent_state_bytes(llm, checkpoint.state_bytes, full_sequence=True):
+                    llm.n_tokens = pos
+                    prefix_slice = list(full_prompt_tokens[:pos])
+                    if hasattr(llm, "_input_ids"):
+                        if np is not None:
+                            llm._input_ids[:pos] = np.array(prefix_slice, dtype=np.intc)
+                        else:
+                            for i, t in enumerate(prefix_slice):
+                                llm._input_ids[i] = t
+                    if hasattr(llm, "input_ids"):
+                        for i, t in enumerate(prefix_slice):
+                            llm.input_ids[i] = t
+                    setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+                    llm._requires_eval = True
+                    setattr(llm, "_ssm_restored_pos", pos)
+                    GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
+                    logger.info(
+                        "[ssm_checkpoint] restore conv=%s pos=%d status=success hybrid_full_sequence=True kv_reuse_tokens=%d",
+                        checkpoint.conversation_id, pos, pos
+                    )
+                    return pos
                 else:
-                    for i, t in enumerate(prefix_slice):
-                        llm._input_ids[i] = t
-            if hasattr(llm, "input_ids"):
-                for i, t in enumerate(prefix_slice):
-                    llm.input_ids[i] = t
-            llm._requires_eval = True
-            setattr(llm, "_ssm_restored_pos", pos)
-            GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
-            logger.info(
-                "[ssm_checkpoint] restore conv=%s pos=%d status=success pure_recurrent=True kv_reuse_tokens=%d",
-                checkpoint.conversation_id, pos, pos
-            )
-            return pos
+                    reset_recurrent_state(llm)
+                    llm.n_tokens = 0
+                    GLOBAL_CHECKPOINT_STORE.metrics["restores_failed"] += 1
+                    logger.error("[ssm_checkpoint] restore conv=%s pos=%d status=failed reason=hybrid_full_sequence_restore_failed", checkpoint.conversation_id, pos)
+                    return 0
+            else:
+                # Partial recurrent state cannot restore attention KV across process restart / conversation switch
+                try:
+                    ctx_obj = getattr(llm, "_ctx", None)
+                    if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
+                        ctx_obj.kv_cache_seq_rm(-1, 0, -1)
+                except Exception:
+                    pass
+                reset_recurrent_state(llm)
+                llm.n_tokens = 0
+                setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+                GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
+                logger.info(
+                    "[ssm_checkpoint] restore conv=%s pos=%d status=reset_for_conv_switch reason=hybrid_requires_sequence_full kv_reuse_tokens=0",
+                    checkpoint.conversation_id, pos
+                )
+                return 0
         else:
-            reset_recurrent_state(llm)
-            GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
-            logger.info(
-                "[ssm_checkpoint] restore conv=%s pos=%d status=reset_for_conv_switch kv_reuse_tokens=0",
-                checkpoint.conversation_id, pos
-            )
-            return 0
+            # Pure recurrent model (e.g. Mamba) has no attention KV cache
+            try:
+                ctx_obj = getattr(llm, "_ctx", None)
+                if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
+                    ctx_obj.kv_cache_seq_rm(-1, 0, -1)
+            except Exception:
+                pass
+            llm.n_tokens = 0
+            setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
 
-    # Same conversation continuation: restore SSM state and reuse Attention KV cache up to pos
-    if not set_recurrent_state_bytes(llm, checkpoint.state_bytes):
+            if set_recurrent_state_bytes(llm, checkpoint.state_bytes, full_sequence=False):
+                llm.n_tokens = pos
+                prefix_slice = list(full_prompt_tokens[:pos])
+                if hasattr(llm, "_input_ids"):
+                    if np is not None:
+                        llm._input_ids[:pos] = np.array(prefix_slice, dtype=np.intc)
+                    else:
+                        for i, t in enumerate(prefix_slice):
+                            llm._input_ids[i] = t
+                if hasattr(llm, "input_ids"):
+                    for i, t in enumerate(prefix_slice):
+                        llm.input_ids[i] = t
+                llm._requires_eval = True
+                setattr(llm, "_ssm_restored_pos", pos)
+                GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
+                logger.info(
+                    "[ssm_checkpoint] restore conv=%s pos=%d status=success pure_recurrent=True kv_reuse_tokens=%d",
+                    checkpoint.conversation_id, pos, pos
+                )
+                return pos
+            else:
+                reset_recurrent_state(llm)
+                GLOBAL_CHECKPOINT_STORE.metrics["restores_failed"] += 1
+                logger.error("[ssm_checkpoint] restore conv=%s pos=%d status=failed reason=pure_recurrent_restore_failed", checkpoint.conversation_id, pos)
+                return 0
+
+    # Same conversation continuation: restore state and verify KV removal
+    is_full = (checkpoint.state_kind == "sequence_full")
+    if not set_recurrent_state_bytes(llm, checkpoint.state_bytes, full_sequence=is_full):
         GLOBAL_CHECKPOINT_STORE.metrics["restores_failed"] += 1
-        logger.error("[ssm_checkpoint] restore conv=%s pos=%d status=failed", checkpoint.conversation_id, pos)
+        logger.error("[ssm_checkpoint] restore conv=%s pos=%d status=failed reason=set_recurrent_state_failed", checkpoint.conversation_id, pos)
+        reset_recurrent_state(llm)
+        llm.n_tokens = 0
         return 0
 
+    rm_ok = False
     try:
         ctx_obj = getattr(llm, "_ctx", None)
         if ctx_obj and hasattr(ctx_obj, "kv_cache_seq_rm"):
-            ctx_obj.kv_cache_seq_rm(-1, pos, -1)
+            res = ctx_obj.kv_cache_seq_rm(-1, pos, -1)
+            if res is True or (isinstance(res, int) and not isinstance(res, bool) and res > 0):
+                rm_ok = True
         else:
             import llama_cpp.llama_cpp as lc
             ctx_ptr = getattr(getattr(llm, "_ctx", None), "ctx", None) or getattr(llm, "ctx", None)
             if ctx_ptr and hasattr(lc, "llama_memory_seq_rm"):
-                lc.llama_memory_seq_rm(ctx_ptr, 0, pos, -1)
-
-        llm.n_tokens = pos
-        prefix_slice = list(full_prompt_tokens[:pos])
-        if hasattr(llm, "_input_ids"):
-            if np is not None:
-                llm._input_ids[:pos] = np.array(prefix_slice, dtype=np.intc)
-            else:
-                for i, t in enumerate(prefix_slice):
-                    llm._input_ids[i] = t
-        if hasattr(llm, "input_ids"):
-            for i, t in enumerate(prefix_slice):
-                llm.input_ids[i] = t
-
-        setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
-        llm._requires_eval = True
-        setattr(llm, "_ssm_restored_pos", pos)
-        GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
-        GLOBAL_CHECKPOINT_STORE.metrics["kv_reuse_tokens"] = GLOBAL_CHECKPOINT_STORE.metrics.get("kv_reuse_tokens", 0) + pos
-        logger.info(
-            "[ssm_checkpoint] restore conv=%s pos=%d status=success same_conv=True kv_reuse_tokens=%d",
-            checkpoint.conversation_id, pos, pos
-        )
-        return pos
+                res = lc.llama_memory_seq_rm(ctx_ptr, 0, pos, -1)
+                if res is True or (isinstance(res, int) and not isinstance(res, bool) and res > 0):
+                    rm_ok = True
+            elif ctx_ptr and hasattr(lc, "llama_kv_cache_seq_rm"):
+                res = lc.llama_kv_cache_seq_rm(ctx_ptr, -1, pos, -1)
+                if res is True or (isinstance(res, int) and not isinstance(res, bool) and res > 0):
+                    rm_ok = True
     except Exception as e:
+        logger.debug("[ssm_checkpoint] kv removal call raised: %s", e)
+        rm_ok = False
+
+    if not rm_ok:
         GLOBAL_CHECKPOINT_STORE.metrics["restores_failed"] += 1
-        logger.error("[ssm_checkpoint] restore conv=%s pos=%d status=failed error=%s", checkpoint.conversation_id, pos, e)
+        logger.warning(
+            "[ssm_checkpoint] restore conv=%s pos=%d status=failed reason=partial_kv_removal_failed kv_reuse_tokens=0",
+            checkpoint.conversation_id, pos
+        )
+        reset_recurrent_state(llm)
+        llm.n_tokens = 0
         return 0
+
+    llm.n_tokens = pos
+    prefix_slice = list(full_prompt_tokens[:pos])
+    if hasattr(llm, "_input_ids"):
+        if np is not None:
+            llm._input_ids[:pos] = np.array(prefix_slice, dtype=np.intc)
+        else:
+            for i, t in enumerate(prefix_slice):
+                llm._input_ids[i] = t
+    if hasattr(llm, "input_ids"):
+        for i, t in enumerate(prefix_slice):
+            llm.input_ids[i] = t
+
+    setattr(llm, "_active_conversation_id", checkpoint.conversation_id)
+    llm._requires_eval = True
+    setattr(llm, "_ssm_restored_pos", pos)
+    GLOBAL_CHECKPOINT_STORE.metrics["restores_success"] += 1
+    GLOBAL_CHECKPOINT_STORE.metrics["kv_reuse_tokens"] = GLOBAL_CHECKPOINT_STORE.metrics.get("kv_reuse_tokens", 0) + pos
+    logger.info(
+        "[ssm_checkpoint] restore conv=%s pos=%d status=success same_conv=True kv_reuse_tokens=%d",
+        checkpoint.conversation_id, pos, pos
+    )
+    return pos

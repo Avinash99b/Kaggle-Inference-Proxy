@@ -2276,6 +2276,8 @@ def _build_runner_job_dict(payload: dict, gen_kwargs: dict) -> dict:
         job["conversation_id"] = payload["session_id"]
     elif "user" in payload:
         job["user"] = payload["user"]
+    if "model" in payload:
+        job["model"] = payload["model"]
 
     if payload["kind"] == "chat":
         job["messages"] = build_chat_prompt_messages(payload["messages"])

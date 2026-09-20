@@ -32,6 +32,8 @@ from model_capabilities import (
     resolve_enable_mtp_from_env,
     read_gguf_metadata_and_tensors,
     MtpDraftModel,
+    BoundedBootstrapDraftModel,
+    create_bootstrap_draft_model,
     GGUF_MAGIC,
 )
 
@@ -406,6 +408,79 @@ class TestMtpDraftModelStatistics(unittest.TestCase):
                 if event.get("type") == "load_error":
                     self.assertNotIn("UnboundLocalError", event.get("error", ""))
                     self.assertNotIn("referenced before assignment", event.get("error", ""))
+
+    def test_19_bootstrap_draft_model_callable_and_empty_intc(self):
+        """Scenario 19: BoundedBootstrapDraftModel is callable and returns empty intc numpy array."""
+        bootstrap = create_bootstrap_draft_model()
+        self.assertIsInstance(bootstrap, BoundedBootstrapDraftModel)
+        res = bootstrap(np.array([1, 2, 3], dtype=np.intc))
+        self.assertIsInstance(res, np.ndarray)
+        self.assertEqual(len(res), 0)
+        self.assertEqual(res.dtype, np.intc)
+
+    def test_20_mtp_loading_uses_bootstrap_draft_and_no_logits_all(self):
+        """Scenario 20: MTP Llama kwargs use bounded bootstrap draft and do NOT pass logits_all=True."""
+        import io
+        import json
+        from inference_runner_proc import main as runner_main
+
+        with tempfile.NamedTemporaryFile(suffix=".gguf") as tmp_model:
+            write_test_gguf(tmp_model.name, arch="qwen35", nextn_predict_layers=1, tensor_names=["blk.32.nextn.eh_proj.weight"])
+
+            load_req = {
+                "type": "load",
+                "model_path": tmp_model.name,
+                "clip_model_path": None,
+                "n_ctx": 512,
+                "n_batch": 512,
+                "chat_format": None,
+                "enable_mtp": True,
+            }
+            stdin_data = json.dumps(load_req) + "\n"
+
+            mock_llama_cls = MagicMock()
+            mock_llama_instance = MagicMock()
+            mock_llama_cls.return_value = mock_llama_instance
+
+            with patch("sys.stdin", io.StringIO(stdin_data)), \
+                 patch("sys.stdout", io.StringIO()), \
+                 patch("inference_runner_proc._emit"), \
+                 patch.dict("sys.modules", {"llama_cpp": MagicMock(Llama=mock_llama_cls)}):
+
+                runner_main()
+                self.assertTrue(mock_llama_cls.called)
+                _, kwargs = mock_llama_cls.call_args
+                # Must NOT pass logits_all=True
+                self.assertNotIn("logits_all", kwargs)
+                # Must pass draft_model
+                self.assertIn("draft_model", kwargs)
+                self.assertIsInstance(kwargs["draft_model"], BoundedBootstrapDraftModel)
+
+    def test_21_bootstrap_draft_constructor_semantics_and_score_bounds(self):
+        """Scenario 21: Bootstrap draft enables speculation without n_ctx-sized scores."""
+        # Simulated llama-cpp-python constructor logic
+        class SimulatedLlama:
+            def __init__(self, n_ctx=102400, n_batch=512, n_vocab=248000, draft_model=None, logits_all=False, **kwargs):
+                self.draft_model = draft_model
+                # llama-cpp-python draft_model path sets internal _logits_all
+                if draft_model is not None:
+                    self._logits_all = True
+                else:
+                    self._logits_all = logits_all
+
+                # Score array allocation: uses n_ctx ONLY when explicit logits_all argument is True; otherwise n_batch
+                score_rows = n_ctx if logits_all is True else n_batch
+                self._scores_shape = (score_rows, n_vocab)
+
+        bootstrap = create_bootstrap_draft_model()
+        llm = SimulatedLlama(n_ctx=102400, n_batch=512, n_vocab=248000, draft_model=bootstrap, logits_all=False)
+
+        # Verified: internal speculative init is active
+        self.assertTrue(llm._logits_all)
+        # The installed runtime may initially allocate either zero rows or up
+        # to n_batch rows, but never the n_ctx rows caused by logits_all=True.
+        self.assertLessEqual(llm._scores_shape[0], 512)
+        self.assertNotEqual(llm._scores_shape[0], 102400)
 
 
 if __name__ == "__main__":
