@@ -421,6 +421,13 @@ class OrchestratorConfig:
     # cleared) by deployment_status_loop's periodic sweep. Default is one
     # day. Set to 0 or a negative value to disable the sweep entirely.
     max_deployment_age_hours: float = 24.0
+    # Finished deployment records (notebook_status in stopped/completed/error)
+    # older than this many days are evicted from self.deployments (and from
+    # account.deployment if they still point at the same record) to prevent
+    # the state DB growing unboundedly over time. No Kaggle API calls are
+    # made — this is pure local history cleanup. Default is 10 days.
+    # Set to 0 or a negative value to disable.
+    completed_deployment_retention_days: float = 10.0
     # How often (seconds) the deployment_reconcile_loop re-checks every
     # account against Kaggle's live kernel list. Kaggle is the source of
     # truth: if an orchestrator-owned kernel has disappeared out-of-band
@@ -3187,6 +3194,7 @@ class Orchestrator:
                 enable_tpu=config_dict.get("enable_tpu", False),
                 inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
                 max_deployment_age_hours=config_dict.get("max_deployment_age_hours", 24.0),
+                completed_deployment_retention_days=config_dict.get("completed_deployment_retention_days", 10.0),
                 deployment_reconcile_interval_seconds=config_dict.get(
                     "deployment_reconcile_interval_seconds", 300
                 ),
@@ -3354,6 +3362,63 @@ class Orchestrator:
             except Exception as e:
                 logger.error(f"Deployment reconcile loop error: {e}")
 
+    def _purge_stale_deployment_records(self) -> None:
+        """Remove finished deployment records from self.deployments that are
+        older than config.completed_deployment_retention_days (default 10 days).
+
+        Only evicts records whose notebook_status is already one of
+        stopped / completed / error — active deployments are never touched here
+        (the live-kernel teardown path is _cleanup_expired_deployments).
+
+        Also clears account.deployment for any account that still points at an
+        evicted record, so has_deployment flips back to False cleanly.
+
+        No Kaggle API calls are made. Never raises.
+        """
+        retention_days = (
+            self.config.completed_deployment_retention_days
+            if self.config else 10.0
+        )
+        if retention_days is None or retention_days <= 0:
+            return
+
+        cutoff = time.time() - retention_days * 86400
+        finished_statuses = {"stopped", "completed", "error"}
+
+        stale_ids = [
+            dep_id
+            for dep_id, d in self.deployments.items()
+            if d.notebook_status in finished_statuses
+            and d.created_at is not None
+            and d.created_at < cutoff
+        ]
+
+        if not stale_ids:
+            return
+
+        for dep_id in stale_ids:
+            deployment = self.deployments.pop(dep_id, None)
+            if deployment is None:
+                continue
+            age_days = (time.time() - deployment.created_at) / 86400
+            logger.info(
+                "Purging stale deployment record %s (status=%s, age=%.1fd > retention=%.1fd)",
+                dep_id, deployment.notebook_status, age_days, retention_days,
+            )
+            # Also clear account.deployment if it still references this record
+            account = self.accounts.get(deployment.account_id)
+            if (
+                account is not None
+                and account.deployment is not None
+                and account.deployment.deployment_id == dep_id
+            ):
+                account.deployment = None
+
+        logger.info(
+            "Stale deployment record purge complete: removed %d record(s) older than %.1f days.",
+            len(stale_ids), retention_days,
+        )
+
     async def _cleanup_expired_deployments(self):
         """
         Auto-clears any deployment older than
@@ -3468,6 +3533,7 @@ class Orchestrator:
                         deployment.idle_since = None
 
                 await self._cleanup_expired_deployments()
+                self._purge_stale_deployment_records()
                 await self._check_scheduled_auto_kill()
 
                 self.save_state()
