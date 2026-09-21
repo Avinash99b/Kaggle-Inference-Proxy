@@ -14,7 +14,11 @@ Orchestrator/
 ├── deployment.py        # Notebook generation (NotebookGenerator) & HuggingFace integration
 ├── kaggle_auth.py       # Kaggle API (KaggleService) & Playwright session management (KaggleSessionManager)
 ├── worker_pool.py       # Orchestrator core engine, worker pool management, lifecycle & failover loops
-├── server.py            # FastAPI application factory, REST endpoints, WebSocket routing, auth middleware
+├── server.py            # FastAPI application factory, REST endpoints, WebSocket routing, auth middleware, and SPA UI serving
+├── ui/                  # Native dashboard frontend workspace (React/Vite pnpm workspace)
+│   ├── build.py         # Programmatic/CLI build trigger (`python -m Orchestrator.ui.build`)
+│   ├── artifacts/dashboard/ # React/Vite dashboard app
+│   └── lib/             # Shared TypeScript API client and Zod schemas
 ├── orchestrator.py      # Thin bootstrap entrypoint (re-exports symbols for backwards compatibility)
 └── README.md            # Architecture documentation
 ```

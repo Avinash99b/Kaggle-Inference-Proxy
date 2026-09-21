@@ -8,13 +8,13 @@ WORKDIR /workspace
 # Install pnpm
 RUN corepack enable && corepack prepare pnpm@latest --activate
 
-# Copy Orchestrator-UI workspace files
-COPY Orchestrator-UI/package.json Orchestrator-UI/pnpm-workspace.yaml Orchestrator-UI/pnpm-lock.yaml ./
-COPY Orchestrator-UI/tsconfig.base.json Orchestrator-UI/tsconfig.json ./
+# Copy Orchestrator UI workspace files
+COPY Orchestrator/ui/package.json Orchestrator/ui/pnpm-workspace.yaml Orchestrator/ui/pnpm-lock.yaml ./
+COPY Orchestrator/ui/tsconfig.base.json Orchestrator/ui/tsconfig.json ./
 
 # Copy packages required for the dashboard build
-COPY Orchestrator-UI/lib/ lib/
-COPY Orchestrator-UI/artifacts/dashboard/ artifacts/dashboard/
+COPY Orchestrator/ui/lib/ lib/
+COPY Orchestrator/ui/artifacts/dashboard/ artifacts/dashboard/
 
 # Install dependencies and build
 RUN pnpm install --frozen-lockfile
