@@ -1,0 +1,458 @@
+"""
+proxy_jobs.py
+================================================================================
+Job dataclass, OpenAI response formatters, stream chunking, SSE stream generators,
+and request parameter parsing utilities.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import json
+import time
+from typing import Any, Dict, List, Optional
+
+from fastapi import Request
+
+from proxy_config import CONFIG, logger, openai_error
+
+
+# --------------------------------------------------------------------------- #
+# Job dataclass
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Job:
+    id: str
+    kind: str                                  # "chat", "completions", "embeddings"
+    payload: dict                              # normalized job payload sent to worker
+    worker_id: Optional[str] = None            # which worker this job was routed to
+    created_at: float = field(default_factory=time.time)
+    timeout: float = 300.0
+    done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    result: Optional[dict] = None
+    error: Optional[Exception] = None
+    delivered: bool = False
+    delivered_at: Optional[float] = None
+    last_activity_at: Optional[float] = None   # refreshed on every streamed token
+    retries: int = 0
+    stream: bool = False
+    stream_queue: Optional[asyncio.Queue] = None  # only set for true (WS) streaming jobs
+    cancel_requested: bool = False             # True once we've asked the worker to abort this job
+
+    # -- Return-path liveness -------------------------------------------- #
+    abandoned: bool = False
+    liveness_task: Optional[asyncio.Task] = None
+    stream_response_active: bool = False
+
+    # -- Stream diagnostics, for the dashboard's per-worker detail dialog - #
+    stream_ping_sent_count: int = 0
+    stream_ping_ok_count: int = 0
+    stream_ping_failed_count: int = 0
+    last_ping_sent_at: Optional[float] = None
+    last_ping_ok_at: Optional[float] = None
+    last_ping_failed_at: Optional[float] = None
+    generator_exit_at: Optional[float] = None
+    last_is_disconnected_check_at: Optional[float] = None
+    last_is_disconnected_result: Optional[bool] = None
+    last_client_write_at: Optional[float] = None
+
+    def diagnostic_snapshot(self) -> dict:
+        """Everything the dashboard's per-worker detail dialog shows about
+        this job's stream-receiver / disconnect-detection state. Purely
+        informational -- read-only view onto the fields above."""
+        now = time.time()
+
+        def age(ts: Optional[float]) -> Optional[float]:
+            return round(now - ts, 1) if ts is not None else None
+
+        return {
+            "job_id": self.id,
+            "kind": self.kind,
+            "stream": self.stream,
+            "created_at": self.created_at,
+            "age_seconds": age(self.created_at),
+            "delivered": self.delivered,
+            "delivered_at": self.delivered_at,
+            "delivered_age_seconds": age(self.delivered_at),
+            "last_activity_at": self.last_activity_at,
+            "last_activity_age_seconds": age(self.last_activity_at),
+            "done": self.done_event.is_set(),
+            "abandoned": self.abandoned,
+            "cancel_requested": self.cancel_requested,
+            "stream_response_active": self.stream_response_active,
+            "stream_ping_sent_count": self.stream_ping_sent_count,
+            "stream_ping_ok_count": self.stream_ping_ok_count,
+            "stream_ping_failed_count": self.stream_ping_failed_count,
+            "last_ping_sent_at": self.last_ping_sent_at,
+            "last_ping_sent_age_seconds": age(self.last_ping_sent_at),
+            "last_ping_ok_at": self.last_ping_ok_at,
+            "last_ping_ok_age_seconds": age(self.last_ping_ok_at),
+            "last_ping_failed_at": self.last_ping_failed_at,
+            "generator_exit_at": self.generator_exit_at,
+            "generator_exit_age_seconds": age(self.generator_exit_at),
+            "last_client_write_at": self.last_client_write_at,
+            "last_client_write_age_seconds": age(self.last_client_write_at),
+            "last_is_disconnected_check_at": self.last_is_disconnected_check_at,
+            "last_is_disconnected_check_age_seconds": age(self.last_is_disconnected_check_at),
+            "last_is_disconnected_result": self.last_is_disconnected_result,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# OpenAI Response Formatting Helpers
+# --------------------------------------------------------------------------- #
+
+def format_chat_completion(job_id: str, model: str, result: dict) -> dict:
+    tool_calls = result.get("tool_calls")
+    msg = {"role": "assistant", "content": None if tool_calls else result.get("text", "")}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    return {
+        "id": f"chatcmpl-{job_id}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": result.get("finish_reason", "stop"),
+        }],
+        "usage": result.get("usage", {
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0
+        }),
+    }
+
+
+def format_text_completion(job_id: str, model: str, result: dict) -> dict:
+    return {
+        "id": f"cmpl-{job_id}",
+        "object": "text_completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "text": result.get("text", ""),
+            "logprobs": None,
+            "finish_reason": result.get("finish_reason", "stop"),
+        }],
+        "usage": result.get("usage", {
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0
+        }),
+    }
+
+
+def format_embeddings_response(model: str, result: dict) -> dict:
+    """Build an OpenAI-compatible /v1/embeddings response from a worker result."""
+    vectors = result.get("embeddings")
+    if vectors is None:
+        single = result.get("embedding")
+        vectors = [single] if single is not None else []
+    data = [
+        {"object": "embedding", "index": i, "embedding": vec}
+        for i, vec in enumerate(vectors)
+    ]
+    usage = result.get("usage") or {
+        "prompt_tokens": result.get("prompt_tokens", 0),
+        "total_tokens": result.get("total_tokens", result.get("prompt_tokens", 0)),
+    }
+    return {
+        "object": "list",
+        "data": data,
+        "model": model,
+        "usage": usage,
+    }
+
+
+async def fake_sse_stream(final_chunk_builder):
+    """Used only when the winning worker is on the long-poll fallback transport."""
+    payload = final_chunk_builder()
+    yield f"data: {json.dumps(payload)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
+def to_stream_chat_chunk(job_id: str, model: str, result: dict) -> dict:
+    tool_calls = result.get("tool_calls")
+    delta = {"role": "assistant", "content": None if tool_calls else result.get("text", "")}
+    if tool_calls:
+        delta["tool_calls"] = tool_calls
+    return {
+        "id": f"chatcmpl-{job_id}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": result.get("finish_reason", "stop"),
+        }],
+    }
+
+
+def to_stream_text_chunk(job_id: str, model: str, result: dict) -> dict:
+    return {
+        "id": f"cmpl-{job_id}",
+        "object": "text_completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "text": result.get("text", ""),
+            "logprobs": None,
+            "finish_reason": result.get("finish_reason", "stop"),
+        }],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# True token streaming generator
+# --------------------------------------------------------------------------- #
+
+async def real_stream_generator(job: Job, model: str, kind: str, request: Request,
+                                 worker: Any, registry: Optional[Any] = None):
+    """True token-by-token SSE stream for jobs delivered over a worker's WebSocket."""
+    role_sent = False
+    exiting_via_generator_exit = False
+    had_fatal_write_error = False
+    ping_interval = CONFIG.get("stream_ping_interval_seconds", 1.0)
+    last_ping_at = time.time()
+    _PING_DUE = object()
+
+    job.stream_response_active = True
+
+    async def abandon(reason: str) -> None:
+        if job.done_event.is_set():
+            return
+        job.abandoned = True
+        logger.info("No live return path for job %s (%s); marking abandoned and "
+                    "halting on worker '%s'.", job.id, reason, worker.worker_id)
+        if registry is not None:
+            await registry.cancel_job_on_worker(worker, job, f"no return path: {reason}")
+        else:
+            if not job.cancel_requested:
+                await worker.request_cancel(job.id, f"no return path: {reason}")
+        worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
+        job.error = RuntimeError(f"client disconnected: {reason}")
+        job.done_event.set()
+
+    try:
+        while True:
+            wait_budget = max(0.01, ping_interval - (time.time() - last_ping_at))
+            try:
+                item = await asyncio.wait_for(job.stream_queue.get(), timeout=wait_budget)
+            except asyncio.TimeoutError:
+                item = _PING_DUE
+
+            if item is _PING_DUE:
+                if job.last_activity_at is not None:
+                    stalled_for = time.time() - job.last_activity_at
+                else:
+                    stalled_for = time.time() - (job.delivered_at or job.created_at)
+                if stalled_for > job.timeout:
+                    err = openai_error(
+                        "Timed out waiting for streamed tokens from the worker.",
+                        "server_error")
+                    yield f"data: {json.dumps(err)}\n\n"
+                    if registry is not None:
+                        await registry.cancel_job_on_worker(worker, job, "stream token timeout")
+                    else:
+                        if not job.cancel_requested:
+                            await worker.request_cancel(job.id, "stream token timeout")
+                    break
+                job.stream_ping_sent_count += 1
+                job.last_ping_sent_at = time.time()
+                try:
+                    yield ": ping\n\n"
+                    last_ping_at = time.time()
+                    job.last_ping_ok_at = last_ping_at
+                    job.last_client_write_at = last_ping_at
+                    job.stream_ping_ok_count += 1
+                except Exception:
+                    job.last_ping_failed_at = time.time()
+                    job.stream_ping_failed_count += 1
+                    had_fatal_write_error = True
+                    await abandon("keepalive write failed")
+                    raise
+                continue
+
+            if item is None:
+                break
+
+            if "error" in item:
+                err = openai_error(f"Worker streaming error: {item['error']}", "server_error")
+                yield f"data: {json.dumps(err)}\n\n"
+                break
+
+            delta_text = item.get("delta", "") or ""
+            finish_reason = item.get("finish_reason")
+
+            if kind == "chat":
+                if not role_sent:
+                    first = {
+                        "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
+                        "created": int(time.time()), "model": model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                else:
+                    first = None
+                delta_obj = {"content": delta_text} if delta_text else {}
+                if "tool_calls" in item:
+                    delta_obj["tool_calls"] = item["tool_calls"]
+                chunk = {
+                    "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
+                    "created": int(time.time()), "model": model,
+                    "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish_reason}],
+                }
+            else:
+                first = None
+                chunk = {
+                    "id": f"cmpl-{job.id}", "object": "text_completion",
+                    "created": int(time.time()), "model": model,
+                    "choices": [{"index": 0, "text": delta_text, "logprobs": None,
+                                 "finish_reason": finish_reason}],
+                }
+
+            try:
+                if first is not None:
+                    yield f"data: {json.dumps(first)}\n\n"
+                    role_sent = True
+                yield f"data: {json.dumps(chunk)}\n\n"
+                job.last_client_write_at = time.time()
+            except Exception:
+                had_fatal_write_error = True
+                await abandon("content write failed")
+                raise
+    except GeneratorExit:
+        exiting_via_generator_exit = True
+        job.generator_exit_at = time.time()
+        if not job.done_event.is_set():
+            _abandon_task = asyncio.create_task(abandon("generator closed"))
+            _abandon_task.add_done_callback(lambda task: task.exception() if not task.cancelled() else None)
+        raise
+    finally:
+        if job.liveness_task is not None and not job.liveness_task.done():
+            job.liveness_task.cancel()
+        if not exiting_via_generator_exit and not had_fatal_write_error:
+            yield "data: [DONE]\n\n"
+
+
+# --------------------------------------------------------------------------- #
+# Request Parameter Parsing Helpers
+# --------------------------------------------------------------------------- #
+
+def extract_tool_call_fields(body: dict) -> dict:
+    fields = {}
+    for key in ("tools", "tool_choice", "parallel_tool_calls"):
+        if key in body:
+            fields[key] = body[key]
+    return fields
+
+
+def normalize_generation_params(body: dict) -> dict:
+    max_tokens = None
+    for key in ("max_tokens", "max_completion_tokens", "max_new_tokens", "max_output_tokens"):
+        if key in body:
+            value = body.get(key)
+            if value is not None:
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    value = None
+                if value is not None and value <= 0:
+                    value = None
+            max_tokens = value
+            break
+
+    reasoning_effort = str(body.get("reasoning_effort", "none")).lower().strip()
+    if reasoning_effort in ("none", "disabled", "off", "false"):
+        reasoning_effort = "none"
+        enable_thinking = False
+    elif reasoning_effort == "low":
+        enable_thinking = True
+        if max_tokens is None:
+            max_tokens = 1024
+    elif reasoning_effort == "medium":
+        enable_thinking = True
+        if max_tokens is None:
+            max_tokens = 4096
+    elif reasoning_effort in ("high", "on", "true", "enabled"):
+        reasoning_effort = "high"
+        enable_thinking = True
+    else:
+        reasoning_effort = "none"
+        enable_thinking = False
+
+    res = {
+        "temperature": body.get("temperature", 0.8),
+        "top_p": body.get("top_p", 0.95),
+        "max_tokens": max_tokens,
+        "stop": body.get("stop"),
+        "presence_penalty": body.get("presence_penalty", 0.0),
+        "frequency_penalty": body.get("frequency_penalty", 0.0),
+        "seed": body.get("seed"),
+        "reasoning_effort": reasoning_effort,
+        "enable_thinking": enable_thinking,
+    }
+    if "tools" in body:
+        res["tools"] = body["tools"]
+    if "tool_choice" in body:
+        res["tool_choice"] = body["tool_choice"]
+    return res
+
+
+def affinity_worker_id(request: Request) -> Optional[str]:
+    header = CONFIG["routing"].get("affinity_header", "X-Worker-Id")
+    value = (
+        request.headers.get(header)
+        or request.headers.get("x-worker-id")
+        or request.headers.get("X-Worker-Id")
+    )
+    if not value:
+        return None
+    value = value.strip()
+    return value or None
+
+
+_VALID_CONTENT_BLOCK_TYPES = {"text", "image_url", "input_audio", "file"}
+
+
+def validate_chat_messages(messages: Any) -> Optional[str]:
+    """Shape-check `messages` for the standard OpenAI multimodal content form."""
+    if not isinstance(messages, list) or not messages:
+        return "'messages' must be a non-empty array."
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            return f"messages[{i}] must be an object."
+        if "role" not in msg:
+            return f"messages[{i}] is missing 'role'."
+        content = msg.get("content")
+        if content is None:
+            continue
+        if isinstance(content, str):
+            continue
+        if isinstance(content, list):
+            for j, block in enumerate(content):
+                if not isinstance(block, dict) or "type" not in block:
+                    return f"messages[{i}].content[{j}] must be an object with a 'type'."
+                block_type = block["type"]
+                if block_type == "image_url":
+                    image_url = block.get("image_url")
+                    url = image_url.get("url") if isinstance(image_url, dict) else None
+                    if not url:
+                        return (f"messages[{i}].content[{j}] is an image_url block "
+                                f"missing image_url.url.")
+            continue
+        return f"messages[{i}].content must be a string or an array of content blocks."
+    return None
+
+
+def extract_conversation_id(request: Request, body: dict) -> Optional[str]:
+    cid = (
+        body.get("conversation_id")
+        or body.get("session_id")
+        or body.get("user")
+        or request.headers.get("x-conversation-id")
+        or request.headers.get("x-session-id")
+    )
+    return str(cid).strip() if cid else None
