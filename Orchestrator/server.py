@@ -13,6 +13,7 @@ import hmac
 import json
 import logging
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Any, Dict, List, Optional
@@ -20,7 +21,9 @@ import urllib.parse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
 from fastapi.security.utils import get_authorization_scheme_param
+from fastapi.staticfiles import StaticFiles
 import httpx
 
 # Alias in sys.modules for dual-import compatibility
@@ -730,4 +733,49 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     # WebSocket
     app.add_api_websocket_route("/ws", websocket_endpoint)
 
+    # Mount UI static files / SPA fallback if available
+    _mount_ui_if_available(app)
+
     return app
+
+
+def _mount_ui_if_available(app: FastAPI) -> None:
+    """Mounts static UI files or SPA routing if built dashboard assets exist."""
+    candidates = [
+        os.environ.get("DASHBOARD_PATH"),
+        str(Path(__file__).resolve().parent / "ui" / "artifacts" / "dashboard" / "dist" / "public"),
+        str(Path(__file__).resolve().parent / "ui" / "dist" / "public"),
+        "/app/dashboard/dist/public",
+    ]
+    ui_dist: Optional[Path] = None
+    for cand in candidates:
+        if cand:
+            p = Path(cand)
+            if p.is_dir() and (p / "index.html").exists():
+                ui_dist = p
+                break
+
+    if not ui_dist:
+        logger.info("No built UI dist directory found; skipping static UI mount.")
+        return
+
+    logger.info(f"Mounting Orchestrator UI static files from {ui_dist}")
+    index_html_path = ui_dist / "index.html"
+
+    # Serve assets directory directly if it exists
+    assets_dir = ui_dist / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    # Serve other static files (favicon, manifest, etc.) or SPA fallback for all GET routes not handled by /api
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str):
+        # Do not intercept /api, /ws, /dashboard (handled by explicit routes)
+        if full_path.startswith("api/") or full_path == "ws" or full_path == "dashboard":
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        file_path = ui_dist / full_path
+        if full_path and file_path.is_file():
+            return FileResponse(str(file_path))
+        return FileResponse(str(index_html_path))
+

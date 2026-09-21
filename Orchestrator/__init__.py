@@ -88,6 +88,11 @@ from .server import (
     websocket_endpoint,
 )
 
+from .ui import (
+    get_ui_dist_path,
+    build_ui,
+)
+
 __all__ = [
     "CONFIG_ENV_VAR",
     "SESSIONS_ENV_VAR",
@@ -149,4 +154,6 @@ __all__ = [
     "dashboard_json",
     "get_proxy_logs",
     "websocket_endpoint",
+    "get_ui_dist_path",
+    "build_ui",
 ]
