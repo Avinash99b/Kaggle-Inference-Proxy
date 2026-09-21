@@ -18,7 +18,6 @@ import {
 } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
 import { getListDeploymentsQueryKey } from '@workspace/api-client-react';
-import { useQueryClient } from '@tanstack/react-query';
 
 const FILTER_COLORS: Record<string, string> = {
   all:       'border-border text-foreground bg-muted/40 hover:bg-muted',
@@ -52,11 +51,10 @@ function isDefaultVisible(dep: { notebook_status?: string | null; status?: strin
 }
 
 export function DeploymentsTab() {
-  const { data, isLoading, isFetching } = useListDeployments({ query: { refetchInterval: 10000, queryKey: getListDeploymentsQueryKey() } });
+  const { data, isLoading, isFetching } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const stopDeployment = useStopDeployment();
-  const { invalidateAll } = useQueryInvalidation();
+  const { invalidateAll, invalidateDeployments } = useQueryInvalidation();
   const { toast } = useToast();
-  const queryClient = useQueryClient();
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [showAll, setShowAll] = useState(false);
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
@@ -79,7 +77,7 @@ export function DeploymentsTab() {
   };
 
   const handleRefresh = () => {
-    queryClient.invalidateQueries({ queryKey: getListDeploymentsQueryKey() });
+    invalidateDeployments();
   };
 
   const handleStop = (id: string) => {

@@ -15,7 +15,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { getListAccountsQueryKey, getListDeploymentsQueryKey } from '@workspace/api-client-react';
 import { cn } from '@/lib/utils';
 import { useLiveClock } from '@/hooks/useLiveClock';
@@ -90,10 +90,10 @@ function SessionCell({ deployment }: SessionCellProps) {
 // ---------------------------------------------------------------------------
 
 export function AccountsTab() {
-  const { data, isLoading, isFetching } = useListAccounts({ query: { refetchInterval: 10000, queryKey: getListAccountsQueryKey() } });
-  const { data: deploymentsData } = useListDeployments({ query: { refetchInterval: 10000, queryKey: getListDeploymentsQueryKey() } });
+  const { data, isLoading, isFetching } = useListAccounts({ query: { refetchInterval: 5000, queryKey: getListAccountsQueryKey() } });
+  const { data: deploymentsData } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
-  const queryClient = useQueryClient();
+  const { invalidateAccounts } = useQueryInvalidation();
 
   const refreshAllAccounts = useRefreshAllAccounts();
   const refreshAccount = useRefreshAccount();
@@ -104,7 +104,7 @@ export function AccountsTab() {
     setRefreshingAll(true);
     try {
       await refreshAllAccounts.mutateAsync();
-      queryClient.invalidateQueries({ queryKey: getListAccountsQueryKey() });
+      invalidateAccounts();
     } finally {
       setRefreshingAll(false);
     }
@@ -114,6 +114,7 @@ export function AccountsTab() {
     setRefreshingAccount(accountId);
     try {
       await refreshAccount.mutateAsync({ accountId });
+      invalidateAccounts();
     } finally {
       setRefreshingAccount(null);
     }

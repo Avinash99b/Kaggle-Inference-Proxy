@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider, QueryCache, MutationCache } from '@ta
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
-import { Terminal, Wifi, WifiOff, Loader2, LogOut, Settings, Activity } from 'lucide-react';
+import { Terminal, LogOut, Settings, Activity } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
 
@@ -12,7 +12,6 @@ import { DeploymentsTab } from './components/DeploymentsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ProxyDashboardTab } from './components/ProxyDashboardTab';
 import { RunningDeploymentsPanel } from './components/RunningDeploymentsPanel';
-import { useWebSocket } from './hooks/useWebSocket';
 import { LoginPage } from './pages/LoginPage';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SettingsProvider } from './context/SettingsContext';
@@ -49,12 +48,7 @@ const queryClient = new QueryClient({
 // Dashboard — shown when authenticated
 // ---------------------------------------------------------------------------
 function Dashboard() {
-  const { secret, orchestratorUrl, logout } = useAuth();
-  const { status } = useWebSocket({
-    secret,
-    orchestratorUrl,
-    onAuthError: () => logout('expired'),
-  });
+  const { logout } = useAuth();
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-background text-foreground selection:bg-primary/30">
@@ -70,19 +64,6 @@ function Dashboard() {
           </div>
 
           <div className="flex items-center gap-2">
-            {/* WS status */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-background border border-border/60 text-xs font-mono shadow-inner shadow-black/5">
-              {status === 'connected' && (
-                <><Wifi className="w-3 h-3 text-green-500" /><span className="text-muted-foreground font-medium">Live</span></>
-              )}
-              {status === 'connecting' && (
-                <><Loader2 className="w-3 h-3 text-amber-500 animate-spin" /><span className="text-muted-foreground font-medium">Connecting…</span></>
-              )}
-              {status === 'disconnected' && (
-                <><WifiOff className="w-3 h-3 text-red-500" /><span className="text-muted-foreground font-medium">Offline</span></>
-              )}
-            </div>
-
             {/* Running deployments panel */}
             <RunningDeploymentsPanel />
 

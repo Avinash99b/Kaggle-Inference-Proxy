@@ -178,7 +178,7 @@ TriggerButton.displayName = 'TriggerButton';
 // ---------------------------------------------------------------------------
 
 export function RunningDeploymentsPanel() {
-  const { data } = useListDeployments({ query: { refetchInterval: 10000, queryKey: getListDeploymentsQueryKey() } });
+  const { data } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const now = useLiveClock(10_000); // coarse clock for urgency classification
   const { sessionLimitSeconds } = useSettings();
 
