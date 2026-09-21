@@ -1,0 +1,284 @@
+"""
+config.py
+
+Configuration data models, constants, and loading utilities for Kaggle Inference Orchestrator.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import enum
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+import sys
+from typing import Any, List, Optional
+from fastapi import HTTPException
+
+# Alias in sys.modules for dual-import compatibility (Orchestrator.config vs config)
+if __name__ == "config":
+    sys.modules.setdefault("Orchestrator.config", sys.modules["config"])
+elif __name__ == "Orchestrator.config":
+    sys.modules.setdefault("config", sys.modules["Orchestrator.config"])
+
+logger = logging.getLogger(__name__)
+
+###############################################################################
+# Constants
+###############################################################################
+
+CONFIG_ENV_VAR = "ORCHESTRATOR_CONFIG"
+SESSIONS_ENV_VAR = "KAGGLE_SESSIONS_JSON"
+STATE_FILE = "orchestrator_state.json"
+KERNELS_WORKDIR = "/tmp/orchestrator_kernels"
+
+NOTEBOOK_SLUG_PREFIX = "orchestrated-inference-"
+
+VALID_MACHINE_SHAPES = {
+    "NvidiaTeslaT4",
+    "NvidiaTeslaP100",
+    "NvidiaTpuVmV38",
+    "None",
+}
+
+WS_CLOSE_POLICY_VIOLATION = 1008
+
+REAUTH_MIN_DAYS = 2.0
+REAUTH_MAX_DAYS = 5.0
+
+REDIS_KEY_SUFFIX = os.environ.get("REDIS_KEY_SUFFIX", "llama-cpp")
+SESSION_REDIS_KEY_PREFIX = f"kaggle-session-{REDIS_KEY_SUFFIX}"
+QUOTA_REDIS_KEY_PREFIX = f"kaggle-quota-{REDIS_KEY_SUFFIX}"
+SESSION_REDIS_TTL_SECONDS = 7 * 24 * 3600
+QUOTA_REDIS_TTL_SECONDS = 7 * 24 * 3600
+DEPLOYMENT_REDIS_TTL_SECONDS = 7 * 24 * 3600
+DEPLOYMENT_REDIS_KEY_PREFIX = f"orchestrator-deployment-{REDIS_KEY_SUFFIX}"
+
+KAGGLE_HOMEPAGE_URL = "https://www.kaggle.com/"
+KAGGLE_BASE = "https://www.kaggle.com"
+QUOTA_ENDPOINT = "/api/i/kernels.KernelsService/GetAcceleratorQuotaStatistics"
+
+
+###############################################################################
+# JSON & Serialization Helpers
+###############################################################################
+
+def _json_safe_default(obj: Any) -> Any:
+    """
+    Fallback encoder for json.dump(..., default=_json_safe_default).
+    Coerces Enum to .value, and falls back to str(obj).
+    """
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    return str(obj)
+
+
+def _normalize_status(raw_status: Any) -> str:
+    """
+    Coerces whatever kernels_status() handed back into a plain string.
+    """
+    if raw_status is None:
+        return "error"
+    if isinstance(raw_status, enum.Enum):
+        value = raw_status.value
+        return value if isinstance(value, str) else raw_status.name
+    return str(raw_status)
+
+
+def _deployment_id_from_slug(slug: str) -> Optional[str]:
+    """
+    Extracts the deployment id from a notebook slug of the form
+    `orchestrated-inference-<deployment_id>`.
+    """
+    if not slug or not slug.startswith(NOTEBOOK_SLUG_PREFIX):
+        return None
+    deployment_id = slug[len(NOTEBOOK_SLUG_PREFIX):]
+    return deployment_id or None
+
+
+def _parse_iso8601(value: Optional[str]) -> Optional[datetime]:
+    """Best-effort ISO-8601 -> aware datetime parse. Returns None on any failure."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _load_source_file(path: str, label: str) -> str:
+    """
+    Reads a worker script's full source text from a local file.
+    Raises RuntimeError if the file cannot be read.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception as e:
+        raise RuntimeError(
+            f"Failed to read {label} from {path}: {e}. The notebook embeds "
+            f"worker sources via %%writefile cells, so the local files are "
+            f"required -- there are no URLs anymore. Set 'inference_client_file' "
+            f"in the config to point at the inference client script."
+        ) from e
+
+
+###############################################################################
+# Data Models / Dataclasses
+###############################################################################
+
+@dataclass
+class DeploymentState:
+    """Represents one deployment running on one Kaggle account."""
+
+    deployment_id: str
+    account_id: str
+    model_name: str
+    model_repo: str
+    model_file: str
+    notebook_id: str
+    notebook_url: str
+    notebook_status: str
+    worker_id: str
+    created_at: float
+    mmproj_file: Optional[str] = None
+    started_at: Optional[float] = None
+    last_status_check: float = field(default_factory=time.time)
+    error_message: Optional[str] = None
+    quota_reserved_seconds: int = 0
+    config: Optional[dict] = None
+    idle_since: Optional[float] = None
+    kill_locked: bool = False
+    failed_account_ids: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AccountState:
+    """Represents one Kaggle account with quota information."""
+
+    account_id: str
+    username: str
+    password: str
+    kaggle_username: str
+    kaggle_api_token: str
+    gpu_quota_total_seconds: int
+    gpu_quota_used_seconds: int
+    gpu_quota_remaining_seconds: int
+    gpu_quota_refresh_time: str
+    last_quota_update: float
+    deployment: Optional[DeploymentState] = None
+    session_status: str = "unknown"  # "ok" | "SESSION_EXPIRED" | "unknown"
+    session_last_verified: Optional[str] = None
+    session_next_reauth_after: Optional[str] = None
+    session_last_auth_failure: Optional[str] = None
+
+
+@dataclass
+class OrchestratorConfig:
+    """Loaded from the base64-encoded JSON in the ORCHESTRATOR_CONFIG env var or config file."""
+
+    proxy_url: str
+    proxy_shared_secret: str
+    orchestrator_port: int
+    accounts: List[dict]
+    hf_token: Optional[str]
+    quota_refresh_interval_minutes: int
+    deployment_status_check_interval_seconds: int
+    redis_url: Optional[str] = None
+    inference_client_file: str = ""
+    inference_subprocess_file: Optional[str] = None
+    ssm_checkpoint_manager_file: Optional[str] = None
+    model_capabilities_file: Optional[str] = None
+    orchestrator_api_shared_secret: str = ""
+    machine_shape: str = "NvidiaTeslaT4"
+    enable_tpu: bool = False
+    max_deployment_age_hours: float = 24.0
+    completed_deployment_retention_days: float = 10.0
+    deployment_reconcile_interval_seconds: int = 300
+
+
+###############################################################################
+# Config Loading
+###############################################################################
+
+def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> OrchestratorConfig:
+    """
+    Loads config from the ORCHESTRATOR_CONFIG env var: base64-encoded
+    JSON, decoded once here, or falls back to ORCHESTRATOR_CONFIG_PATH.
+    """
+    raw_env_value = os.environ.get(config_env_var)
+
+    if raw_env_value:
+        try:
+            decoded_bytes = base64.b64decode(raw_env_value, validate=True)
+        except (binascii.Error, ValueError) as e:
+            logger.error(f"{config_env_var} is not valid base64: {e}")
+            raise HTTPException(status_code=500, detail=f"{config_env_var} is not valid base64")
+
+        try:
+            config_dict = json.loads(decoded_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            logger.error(f"{config_env_var} did not decode to valid JSON: {e}")
+            raise HTTPException(status_code=500, detail=f"{config_env_var} did not decode to valid JSON")
+    else:
+        file_path = os.environ.get("ORCHESTRATOR_CONFIG_PATH", "/app/orchestrator_config.json")
+        if not os.path.exists(file_path):
+            if os.path.exists("orchestrator_config.json"):
+                file_path = "orchestrator_config.json"
+            elif os.path.exists("Orchestrator/orchestrator_config.json"):
+                file_path = "Orchestrator/orchestrator_config.json"
+            else:
+                logger.error(f"Neither {config_env_var} env var nor file {file_path} is set.")
+                raise HTTPException(status_code=500, detail=f"Neither {config_env_var} env var nor file {file_path} is set.")
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                config_dict = json.load(f)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            logger.error(f"File {file_path} did not decode to valid JSON: {e}")
+            raise HTTPException(status_code=500, detail=f"File {file_path} did not decode to valid JSON: {e}")
+
+    try:
+        machine_shape = config_dict.get("machine_shape", "NvidiaTeslaT4")
+        if machine_shape not in VALID_MACHINE_SHAPES:
+            logger.warning(
+                f"{config_env_var} machine_shape={machine_shape!r} is not one of "
+                f"{sorted(VALID_MACHINE_SHAPES)}; using it as-is, but double-check "
+                f"it matches what Kaggle expects."
+            )
+
+        _orchestrator_dir = Path(__file__).resolve().parent
+        _default_client_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inferece_client.py")
+        _default_subprocess_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inference_runner_proc.py")
+        _default_ssm_file = str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
+        _default_caps_file = str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
+
+        return OrchestratorConfig(
+            proxy_url=config_dict.get("proxy_url", ""),
+            proxy_shared_secret=config_dict.get("proxy_shared_secret", ""),
+            orchestrator_port=config_dict.get("orchestrator_port", 5000),
+            accounts=config_dict.get("accounts", []),
+            hf_token=config_dict.get("hf_token"),
+            inference_client_file=config_dict.get("inference_client_file") or _default_client_file,
+            redis_url=config_dict.get("redis_url"),
+            quota_refresh_interval_minutes=config_dict.get("quota_refresh_interval_minutes", 10),
+            deployment_status_check_interval_seconds=config_dict.get("deployment_status_check_interval_seconds", 30),
+            orchestrator_api_shared_secret=config_dict.get("orchestrator_api_shared_secret", ""),
+            machine_shape=machine_shape,
+            enable_tpu=config_dict.get("enable_tpu", False),
+            inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
+            ssm_checkpoint_manager_file=config_dict.get("ssm_checkpoint_manager_file") or _default_ssm_file,
+            model_capabilities_file=config_dict.get("model_capabilities_file") or _default_caps_file,
+            max_deployment_age_hours=config_dict.get("max_deployment_age_hours", 24.0),
+            completed_deployment_retention_days=config_dict.get("completed_deployment_retention_days", 10.0),
+            deployment_reconcile_interval_seconds=config_dict.get("deployment_reconcile_interval_seconds", 300),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to parse config: {e}")
+        raise HTTPException(status_code=500, detail="Config parse failed")

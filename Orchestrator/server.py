@@ -1,0 +1,733 @@
+"""
+server.py
+
+FastAPI application, REST routing, WebSocket handlers, and authentication middleware
+for Kaggle Inference Orchestrator.
+"""
+
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+import hmac
+import json
+import logging
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional
+import urllib.parse
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security.utils import get_authorization_scheme_param
+import httpx
+
+# Alias in sys.modules for dual-import compatibility
+if __name__ == "server":
+    sys.modules.setdefault("Orchestrator.server", sys.modules["server"])
+elif __name__ == "Orchestrator.server":
+    sys.modules.setdefault("server", sys.modules["Orchestrator.server"])
+
+try:
+    from Orchestrator.config import WS_CLOSE_POLICY_VIOLATION
+    from Orchestrator.worker_pool import Orchestrator
+except (ImportError, ValueError):
+    from config import WS_CLOSE_POLICY_VIOLATION  # type: ignore
+    from worker_pool import Orchestrator  # type: ignore
+
+logger = logging.getLogger(__name__)
+
+# Global orchestrator instance holder
+_global_orchestrator: Optional[Orchestrator] = None
+
+
+def get_orchestrator() -> Orchestrator:
+    """Returns the current orchestrator instance."""
+    global _global_orchestrator
+    if _global_orchestrator is None:
+        _global_orchestrator = Orchestrator()
+    return _global_orchestrator
+
+
+def set_orchestrator(orchestrator: Orchestrator) -> None:
+    """Sets the current orchestrator instance."""
+    global _global_orchestrator
+    _global_orchestrator = orchestrator
+
+
+###############################################################################
+# Auth Helpers
+###############################################################################
+
+def _constant_time_eq(a: str, b: str) -> bool:
+    """Constant-time string comparison to avoid timing side-channels."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def require_shared_secret(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> None:
+    """
+    FastAPI dependency enforcing shared secret authentication across /api/*
+    and /dashboard endpoints. Supports Bearer token, Basic Auth, '?secret=' query param,
+    and 'orch_secret' / 'proxy_secret' cookies.
+    """
+    orch = get_orchestrator()
+    configured_secret = orch.config.orchestrator_api_shared_secret if orch.config else ""
+
+    if not configured_secret:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized")
+
+    if authorization:
+        scheme, credentials = get_authorization_scheme_param(authorization)
+        if scheme.lower() == "bearer" and credentials:
+            if _constant_time_eq(credentials, configured_secret):
+                return
+        elif scheme.lower() == "basic" and credentials:
+            try:
+                decoded = base64.b64decode(credentials).decode("utf-8")
+                pass_part = decoded.split(":", 1)[-1] if ":" in decoded else decoded
+                if _constant_time_eq(pass_part, configured_secret):
+                    return
+            except Exception:
+                pass
+
+    query_secret = request.query_params.get("secret") or request.query_params.get("token")
+    if query_secret and _constant_time_eq(query_secret, configured_secret):
+        return
+
+    cookie_secret = request.cookies.get("orch_secret") or request.cookies.get("proxy_secret")
+    if cookie_secret:
+        unquoted = urllib.parse.unquote(cookie_secret)
+        if _constant_time_eq(unquoted, configured_secret):
+            return
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Missing or invalid authentication credentials.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _websocket_secret_is_valid(websocket: WebSocket) -> bool:
+    """Checks query param 'secret' or 'token' against configured secret."""
+    orch = get_orchestrator()
+    configured_secret = orch.config.orchestrator_api_shared_secret if orch.config else ""
+    if not configured_secret:
+        logger.error("_websocket_secret_is_valid: no orchestrator_api_shared_secret configured; denying connection.")
+        return False
+
+    provided = websocket.query_params.get("secret") or websocket.query_params.get("token")
+    if not provided:
+        return False
+
+    return _constant_time_eq(provided, configured_secret)
+
+
+###############################################################################
+# Route Handlers
+###############################################################################
+
+async def list_accounts():
+    """Return all accounts sorted by remaining quota (ascending)."""
+    orch = get_orchestrator()
+    accounts_list = sorted(
+        orch.accounts.values(),
+        key=lambda a: a.gpu_quota_remaining_seconds
+    )
+
+    return {
+        "accounts": [
+            {
+                "account_id": a.account_id,
+                "username": a.username,
+                "kaggle_username": a.kaggle_username,
+                "has_api_token": bool(a.kaggle_api_token),
+                "gpu_quota_total_seconds": a.gpu_quota_total_seconds,
+                "gpu_quota_used_seconds": a.gpu_quota_used_seconds,
+                "gpu_quota_remaining_seconds": a.gpu_quota_remaining_seconds,
+                "gpu_quota_refresh_time": a.gpu_quota_refresh_time,
+                "last_quota_update": a.last_quota_update,
+                "has_deployment": a.deployment is not None,
+                "deployment_id": a.deployment.deployment_id if a.deployment else None,
+                "session_status": a.session_status,
+                "session_last_verified": a.session_last_verified,
+                "session_next_reauth_after": a.session_next_reauth_after,
+                "session_last_auth_failure": a.session_last_auth_failure,
+            }
+            for a in accounts_list
+        ]
+    }
+
+
+async def refresh_all_accounts():
+    """Refresh quotas and sessions for all accounts."""
+    orch = get_orchestrator()
+    results_map = await orch.refresh_quotas(manual_refresh=True)
+    orch.state.save(orch.accounts, orch.deployments)
+    succeeded = [acc for acc, ok in results_map.items() if ok]
+    failed = [acc for acc, ok in results_map.items() if not ok]
+    logger.info(f"[REFRESH_COMPLETE] all_accounts succeeded={len(succeeded)} failed={len(failed)}")
+    return {
+        "status": "completed",
+        "succeeded": succeeded,
+        "failed": failed,
+    }
+
+
+async def refresh_account(account_id: str):
+    """Refresh quota and session for a single account."""
+    orch = get_orchestrator()
+    if account_id not in orch.accounts:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    account = orch.accounts[account_id]
+    result = await orch.kaggle.refresh_quota(account, manual_refresh=True)
+
+    snapshot = orch.sessions.get_status_snapshot(account.account_id)
+    account.session_status = snapshot["status"]
+    account.session_last_verified = snapshot["last_verified"]
+    account.session_next_reauth_after = snapshot["next_reauth_after"]
+    account.session_last_auth_failure = snapshot["last_auth_failure"]
+
+    if result is None:
+        orch.state.save(orch.accounts, orch.deployments)
+        logger.error(f"[REFRESH_COMPLETE] account={account_id} result=failure status={account.session_status}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to refresh quota for account {account_id}: session expired or reauthentication failed (status={account.session_status})"
+        )
+
+    total, used, remaining, refresh_time = result
+    account.gpu_quota_total_seconds = total
+    account.gpu_quota_used_seconds = used
+    account.gpu_quota_remaining_seconds = remaining
+    account.gpu_quota_refresh_time = refresh_time
+    account.last_quota_update = time.time()
+
+    if orch.sessions.redis is not None:
+        try:
+            orch.sessions.redis.save_quota(account.account_id, {
+                "gpu_quota_total_seconds": total,
+                "gpu_quota_used_seconds": used,
+                "gpu_quota_remaining_seconds": remaining,
+                "gpu_quota_refresh_time": refresh_time,
+                "last_quota_update": time.time(),
+            })
+            logger.info(f"[QUOTA_PERSIST] account={account_id} result=success")
+        except Exception as e:
+            logger.error(f"[QUOTA_PERSIST] account={account_id} result=failure: {e}")
+
+    logger.info(f"Updated quota for {account.account_id}: {remaining}s remaining")
+
+    await orch.websocket.broadcast({
+        "event": "quota_update",
+        "account_id": account.account_id,
+        "gpu_quota_remaining_seconds": remaining,
+        "gpu_quota_total_seconds": total,
+        "gpu_quota_used_seconds": used,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+    orch.state.save(orch.accounts, orch.deployments)
+    logger.info(f"[REFRESH_COMPLETE] account={account_id} result=success remaining={remaining}s")
+
+    return {
+        "status": "success",
+        "account_id": account.account_id,
+        "gpu_quota_remaining_seconds": remaining,
+        "gpu_quota_total_seconds": total,
+        "gpu_quota_used_seconds": used,
+    }
+
+
+async def list_deployments():
+    """Return all deployments."""
+    orch = get_orchestrator()
+    return {
+        "deployments": [
+            {
+                "deployment_id": d.deployment_id,
+                "account_id": d.account_id,
+                "model_name": d.model_name,
+                "model_repo": d.model_repo,
+                "model_file": d.model_file,
+                "mmproj_file": d.mmproj_file,
+                "notebook_id": d.notebook_id,
+                "notebook_url": d.notebook_url,
+                "notebook_status": d.notebook_status,
+                "worker_id": d.worker_id,
+                "created_at": d.created_at,
+                "started_at": d.started_at,
+                "last_status_check": d.last_status_check,
+                "error_message": d.error_message,
+                "quota_reserved_seconds": d.quota_reserved_seconds,
+                "kill_locked": d.kill_locked,
+                "config": d.config,
+            }
+            for d in orch.deployments.values()
+        ]
+    }
+
+
+async def get_deployment(deployment_id: str):
+    """Get single deployment status."""
+    orch = get_orchestrator()
+    if deployment_id not in orch.deployments:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+
+    d = orch.deployments[deployment_id]
+    return {
+        "deployment_id": d.deployment_id,
+        "account_id": d.account_id,
+        "model_name": d.model_name,
+        "model_repo": d.model_repo,
+        "model_file": d.model_file,
+        "mmproj_file": d.mmproj_file,
+        "notebook_id": d.notebook_id,
+        "notebook_url": d.notebook_url,
+        "notebook_status": d.notebook_status,
+        "worker_id": d.worker_id,
+        "created_at": d.created_at,
+        "started_at": d.started_at,
+        "last_status_check": d.last_status_check,
+        "error_message": d.error_message,
+        "quota_reserved_seconds": d.quota_reserved_seconds,
+        "kill_locked": d.kill_locked,
+        "config": d.config,
+    }
+
+
+async def toggle_deployment_lock(deployment_id: str):
+    """Toggle worker kill lock for a deployment."""
+    orch = get_orchestrator()
+    if deployment_id not in orch.deployments:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+
+    deployment = orch.deployments[deployment_id]
+    deployment.kill_locked = not deployment.kill_locked
+    orch.save_state()
+
+    await orch.websocket.broadcast({
+        "event": "deployment_lock_changed",
+        "deployment_id": deployment_id,
+        "kill_locked": deployment.kill_locked,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+    return {
+        "deployment_id": deployment_id,
+        "kill_locked": deployment.kill_locked,
+    }
+
+
+async def get_settings():
+    """Get orchestrator settings."""
+    orch = get_orchestrator()
+    return {
+        "scheduled_auto_kill_enabled": orch.scheduled_auto_kill_enabled,
+        "scheduled_auto_kill_time": orch.scheduled_auto_kill_time,
+        "timezone": "Asia/Kolkata (IST)",
+    }
+
+
+async def update_settings(body: dict):
+    """Update orchestrator settings."""
+    orch = get_orchestrator()
+    if "scheduled_auto_kill_enabled" in body:
+        orch.scheduled_auto_kill_enabled = bool(body["scheduled_auto_kill_enabled"])
+    if "scheduled_auto_kill_time" in body:
+        time_str = str(body["scheduled_auto_kill_time"]).strip()
+        try:
+            parts = time_str.split(":")
+            if len(parts) == 2 and 0 <= int(parts[0]) <= 23 and 0 <= int(parts[1]) <= 59:
+                orch.scheduled_auto_kill_time = f"{int(parts[0]):02d}:{int(parts[1]):02d}"
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid time format. Expected HH:MM")
+
+    orch.save_state()
+    return {
+        "scheduled_auto_kill_enabled": orch.scheduled_auto_kill_enabled,
+        "scheduled_auto_kill_time": orch.scheduled_auto_kill_time,
+        "timezone": "Asia/Kolkata (IST)",
+    }
+
+
+async def deploy(body: dict):
+    """Create new deployment."""
+    orch = get_orchestrator()
+    try:
+        account_id = body.get("account_id")
+        model_repo = body.get("model_repo")
+        model_file = body.get("model_file")
+        mmproj_file = body.get("mmproj_file") or (body.get("config", {}) or {}).get("mmproj_file")
+        model_name = body.get("model_name")
+        estimated_hours = body.get("estimated_quota_hours", 1)
+        deploy_config = body.get("config")
+
+        if not all([account_id, model_repo, model_file, model_name]):
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required fields: account_id, model_repo, model_file, model_name"
+            )
+
+        if deploy_config is not None and not isinstance(deploy_config, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="'config' must be a JSON object of worker/llama.cpp settings."
+            )
+
+        deployment = await orch.create_deployment(
+            account_id=account_id,
+            model_repo=model_repo,
+            model_file=model_file,
+            model_name=model_name,
+            estimated_hours=estimated_hours,
+            config=deploy_config,
+            mmproj_file=mmproj_file,
+        )
+
+        return {
+            "deployment_id": deployment.deployment_id,
+            "account_id": deployment.account_id,
+            "notebook_url": deployment.notebook_url,
+            "status": deployment.notebook_status,
+            "worker_id": deployment.worker_id,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Deploy endpoint error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+async def undeploy(deployment_id: str):
+    """Stop deployment."""
+    orch = get_orchestrator()
+    await orch.delete_deployment(deployment_id)
+    return {"status": "stopped"}
+
+
+async def refresh_status(deployment_id: str):
+    """Force status refresh."""
+    orch = get_orchestrator()
+    await orch.refresh_deployment(deployment_id)
+    return {"status": "refreshed"}
+
+
+async def list_model_files(repo: str):
+    """List GGUF files in HuggingFace repo."""
+    orch = get_orchestrator()
+    try:
+        files = await orch.hf.list_repo_files(repo)
+        return {"repo": repo, "files": files}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to list model files: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+async def health():
+    """Orchestrator health status."""
+    orch = get_orchestrator()
+    deployments_running = sum(
+        1 for d in orch.deployments.values()
+        if d.notebook_status == "running"
+    )
+    deployments_idle = sum(
+        1 for d in orch.deployments.values()
+        if d.notebook_status == "idle"
+    )
+    sessions_expired = sum(
+        1 for a in orch.accounts.values()
+        if a.session_status == "SESSION_EXPIRED"
+    )
+
+    return {
+        "status": "ok",
+        "accounts_online": len(orch.accounts),
+        "deployments_running": deployments_running,
+        "deployments_idle": deployments_idle,
+        "total_deployments": len(orch.deployments),
+        "sessions_expired": sessions_expired,
+    }
+
+
+async def dashboard_json():
+    """Dashboard endpoint - returns deployment status JSON."""
+    orch = get_orchestrator()
+    accounts_data = []
+    for a in orch.accounts.values():
+        accounts_data.append({
+            "account_id": a.account_id,
+            "username": a.username,
+            "kaggle_username": a.kaggle_username,
+            "has_api_token": bool(a.kaggle_api_token),
+            "gpu_quota_total_seconds": a.gpu_quota_total_seconds,
+            "gpu_quota_used_seconds": a.gpu_quota_used_seconds,
+            "gpu_quota_remaining_seconds": a.gpu_quota_remaining_seconds,
+            "gpu_quota_refresh_time": a.gpu_quota_refresh_time,
+            "last_quota_update": a.last_quota_update,
+            "has_deployment": a.deployment is not None,
+            "deployment_id": a.deployment.deployment_id if a.deployment else None,
+            "session_status": a.session_status,
+            "session_last_verified": a.session_last_verified,
+            "session_next_reauth_after": a.session_next_reauth_after,
+            "session_last_auth_failure": a.session_last_auth_failure,
+        })
+
+    deployments_data = []
+    for d in orch.deployments.values():
+        deployments_data.append({
+            "deployment_id": d.deployment_id,
+            "account_id": d.account_id,
+            "model_name": d.model_name,
+            "model_repo": d.model_repo,
+            "model_file": d.model_file,
+            "notebook_id": d.notebook_id,
+            "notebook_url": d.notebook_url,
+            "notebook_status": d.notebook_status,
+            "worker_id": d.worker_id,
+            "created_at": d.created_at,
+            "started_at": d.started_at,
+            "last_status_check": d.last_status_check,
+            "error_message": d.error_message,
+            "quota_reserved_seconds": d.quota_reserved_seconds,
+            "kill_locked": d.kill_locked,
+            "config": d.config,
+        })
+
+    return {
+        "accounts": accounts_data,
+        "deployments": deployments_data,
+        "summary": {
+            "total_accounts": len(orch.accounts),
+            "total_deployments": len(orch.deployments),
+            "running_deployments": sum(1 for d in orch.deployments.values() if d.notebook_status == "running"),
+            "idle_deployments": sum(1 for d in orch.deployments.values() if d.notebook_status == "idle"),
+            "sessions_expired": sum(1 for a in orch.accounts.values() if a.session_status == "SESSION_EXPIRED"),
+        }
+    }
+
+
+async def get_proxy_logs():
+    """Get proxy request logs."""
+    orch = get_orchestrator()
+    log_file = os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json")
+    if not os.path.exists(log_file) and os.path.exists("proxy_request_logs.json"):
+        log_file = "proxy_request_logs.json"
+
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    all_entries = []
+                    for model_entries in data.values():
+                        if isinstance(model_entries, list):
+                            all_entries.extend(model_entries)
+                    all_entries.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+                    return {"logs": all_entries[:30]}
+        except Exception as e:
+            logger.warning(f"Failed to read proxy log file '{log_file}': {e}")
+
+    try:
+        secret = orch.config.proxy_shared_secret if orch.config else ""
+        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            res = await client.get("http://127.0.0.1:8000/api/proxy-logs", headers=headers)
+            if res.status_code == 200:
+                return res.json()
+    except Exception as e:
+        logger.warning(f"Failed to fetch logs from proxy server: {e}")
+
+    return {"logs": []}
+
+
+async def get_workers_count():
+    """Get count and status distribution of active/total workers."""
+    orch = get_orchestrator()
+    total_workers = len(orch.accounts)
+    active_deployments = [d for d in orch.deployments.values() if d.notebook_status in ("running", "creating", "created", "idle")]
+    running_workers = [d for d in active_deployments if d.notebook_status == "running"]
+    idle_workers = [d for d in active_deployments if d.notebook_status == "idle"]
+
+    return {
+        "total_accounts": total_workers,
+        "desired_workers": len(active_deployments),
+        "running_workers": len(running_workers),
+        "idle_workers": len(idle_workers),
+        "active_deployments": [
+            {
+                "deployment_id": d.deployment_id,
+                "account_id": d.account_id,
+                "status": d.notebook_status,
+                "model_name": d.model_name,
+            }
+            for d in active_deployments
+        ]
+    }
+
+
+async def set_workers_count(body: dict):
+    """
+    Scale desired workers count across available Kaggle accounts.
+    Accepts desired_count, model_repo, model_file, model_name, etc.
+    """
+    orch = get_orchestrator()
+    desired_count = body.get("desired_count")
+    if desired_count is None or not isinstance(desired_count, int) or desired_count < 0:
+        raise HTTPException(status_code=400, detail="Missing or invalid 'desired_count' (must be integer >= 0)")
+
+    model_repo = body.get("model_repo")
+    model_file = body.get("model_file")
+    model_name = body.get("model_name", "default-model")
+    estimated_hours = body.get("estimated_quota_hours", 1)
+    deploy_config = body.get("config")
+    mmproj_file = body.get("mmproj_file")
+
+    active_deployments = [d for d in orch.deployments.values() if d.notebook_status not in ("stopped", "completed", "error")]
+    current_count = len(active_deployments)
+
+    created_deployments = []
+    stopped_deployments = []
+
+    if desired_count > current_count:
+        if not model_repo or not model_file:
+            raise HTTPException(
+                status_code=400,
+                detail="Scaling up requires 'model_repo' and 'model_file' in payload."
+            )
+        needed = desired_count - current_count
+        available_accounts = [
+            acc for acc in orch.accounts.values()
+            if acc.deployment is None
+            and acc.kaggle_api_token
+            and acc.gpu_quota_remaining_seconds >= (estimated_hours * 3600)
+        ]
+        available_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
+
+        for acc in available_accounts[:needed]:
+            try:
+                dep = await orch.create_deployment(
+                    account_id=acc.account_id,
+                    model_repo=model_repo,
+                    model_file=model_file,
+                    model_name=model_name,
+                    estimated_hours=estimated_hours,
+                    config=deploy_config,
+                    mmproj_file=mmproj_file,
+                )
+                created_deployments.append(dep.deployment_id)
+            except Exception as e:
+                logger.error(f"Failed to deploy worker on {acc.account_id} during scale-up: {e}")
+
+    elif desired_count < current_count:
+        to_remove = current_count - desired_count
+        # Sort deployments so non-locked and idle/older are terminated first
+        candidates = sorted(
+            [d for d in active_deployments if not d.kill_locked],
+            key=lambda d: (0 if d.notebook_status == "idle" else 1, d.created_at)
+        )
+        for dep in candidates[:to_remove]:
+            try:
+                await orch.delete_deployment(dep.deployment_id)
+                stopped_deployments.append(dep.deployment_id)
+            except Exception as e:
+                logger.error(f"Failed to stop deployment {dep.deployment_id} during scale-down: {e}")
+
+    return {
+        "status": "success",
+        "previous_count": current_count,
+        "target_count": desired_count,
+        "created_deployments": created_deployments,
+        "stopped_deployments": stopped_deployments,
+    }
+
+
+async def websocket_endpoint(websocket: WebSocket):
+    """WebSocket endpoint for real-time updates."""
+    if not _websocket_secret_is_valid(websocket):
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        logger.warning("WebSocket connection rejected: missing or invalid secret query param.")
+        return
+
+    orch = get_orchestrator()
+    await orch.websocket.connect(websocket)
+
+    try:
+        while True:
+            data = await websocket.receive_text()
+            logger.debug(f"WebSocket received: {data}")
+    except WebSocketDisconnect:
+        await orch.websocket.disconnect(websocket)
+        logger.info("WebSocket disconnected")
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}")
+        await orch.websocket.disconnect(websocket)
+
+
+###############################################################################
+# Application Factory
+###############################################################################
+
+def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
+    """Creates and configures the FastAPI application."""
+    if orchestrator_instance is not None:
+        set_orchestrator(orchestrator_instance)
+
+    app = FastAPI(title="Kaggle Orchestrator")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["*"],
+    )
+
+    @app.on_event("startup")
+    async def startup():
+        await get_orchestrator().startup()
+
+    @app.on_event("shutdown")
+    async def shutdown():
+        await get_orchestrator().shutdown()
+
+    # Accounts
+    app.add_api_route("/api/accounts", list_accounts, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/accounts/refresh", refresh_all_accounts, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/accounts/{account_id}/refresh", refresh_account, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+
+    # Deployments
+    app.add_api_route("/api/deployments", list_deployments, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments/{deployment_id}", get_deployment, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments/{deployment_id}/toggle-lock", toggle_deployment_lock, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments", deploy, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments/{deployment_id}", undeploy, methods=["DELETE"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments/{deployment_id}/refresh-status", refresh_status, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+
+    # Settings
+    app.add_api_route("/api/settings", get_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/settings", update_settings, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+
+    # Models & Health
+    app.add_api_route("/api/models/list-files", list_model_files, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/health", health, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/dashboard", dashboard_json, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/proxy-logs", get_proxy_logs, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+
+    # Workers Count / Pool Scaling
+    app.add_api_route("/api/workers-count", get_workers_count, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/workers-count", set_workers_count, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/workers-count", get_workers_count, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/workers-count", set_workers_count, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+
+    # WebSocket
+    app.add_api_websocket_route("/ws", websocket_endpoint)
+
+    return app
