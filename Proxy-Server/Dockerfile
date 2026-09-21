@@ -48,7 +48,7 @@ RUN pip install -r requirements.txt
 # Application code + config. The config file gets baked in as a fallback
 # default; mount your own edited copy over it at runtime (see docker run
 # example above) to persist real API keys/secrets across rebuilds.
-COPY proxy_server.py .
+COPY *.py .
 COPY proxy_server_config.json .
 
 # Run as a non-root user for defense in depth.
