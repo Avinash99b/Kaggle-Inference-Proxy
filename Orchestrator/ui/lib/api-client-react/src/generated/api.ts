@@ -21,14 +21,26 @@ import type {
 
 import type {
   AccountsResponse,
+  CreateOrchestratorSettingsAccount200,
+  DeleteOrchestratorSettingsAccount200,
   DeploymentInput,
   DeploymentResult,
   DeploymentsResponse,
   ErrorResponse,
+  GetOrchestratorSettings200,
+  GetProxySettings200,
   HealthStatus,
   ListModelFilesParams,
+  ListOrchestratorSettingsAccounts200,
   ModelFilesResponse,
-  StopResult
+  OrchestratorAccountInput,
+  OrchestratorAccountUpdateInput,
+  OrchestratorSettingsInput,
+  ProxySettingsInput,
+  StopResult,
+  UpdateOrchestratorSettings200,
+  UpdateOrchestratorSettingsAccount200,
+  UpdateProxySettings200
 } from './api.schemas';
 
 import { customFetch } from '../custom-fetch';
@@ -659,4 +671,591 @@ export function useListModelFiles<TData = Awaited<ReturnType<typeof listModelFil
 
 
 
+
+export const getGetOrchestratorSettingsUrl = () => {
+
+
+
+
+  return `/api/settings/orchestrator`
+}
+
+/**
+ * @summary Get orchestrator runtime settings
+ */
+export const getOrchestratorSettings = async ( options?: RequestInit): Promise<GetOrchestratorSettings200> => {
+
+  return customFetch<GetOrchestratorSettings200>(getGetOrchestratorSettingsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetOrchestratorSettingsQueryKey = () => {
+    return [
+    `/api/settings/orchestrator`
+    ] as const;
+    }
+
+
+export const getGetOrchestratorSettingsQueryOptions = <TData = Awaited<ReturnType<typeof getOrchestratorSettings>>, TError = ErrorType<ErrorResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getOrchestratorSettings>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetOrchestratorSettingsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getOrchestratorSettings>>> = ({ signal }) => getOrchestratorSettings({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getOrchestratorSettings>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetOrchestratorSettingsQueryResult = NonNullable<Awaited<ReturnType<typeof getOrchestratorSettings>>>
+export type GetOrchestratorSettingsQueryError = ErrorType<ErrorResponse>
+
+
+/**
+ * @summary Get orchestrator runtime settings
+ */
+
+export function useGetOrchestratorSettings<TData = Awaited<ReturnType<typeof getOrchestratorSettings>>, TError = ErrorType<ErrorResponse>>(
+  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getOrchestratorSettings>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetOrchestratorSettingsQueryOptions(options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getUpdateOrchestratorSettingsUrl = () => {
+
+
+
+
+  return `/api/settings/orchestrator`
+}
+
+/**
+ * @summary Update orchestrator runtime settings
+ */
+export const updateOrchestratorSettings = async (orchestratorSettingsInput: OrchestratorSettingsInput, options?: RequestInit): Promise<UpdateOrchestratorSettings200> => {
+
+  return customFetch<UpdateOrchestratorSettings200>(getUpdateOrchestratorSettingsUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(orchestratorSettingsInput)
+  }
+);}
+
+
+
+
+
+export const getUpdateOrchestratorSettingsMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateOrchestratorSettings>>, TError,{data: BodyType<OrchestratorSettingsInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof updateOrchestratorSettings>>, TError,{data: BodyType<OrchestratorSettingsInput>}, TContext> => {
+
+const mutationKey = ['updateOrchestratorSettings'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateOrchestratorSettings>>, {data: BodyType<OrchestratorSettingsInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  updateOrchestratorSettings(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateOrchestratorSettingsMutationResult = NonNullable<Awaited<ReturnType<typeof updateOrchestratorSettings>>>
+    export type UpdateOrchestratorSettingsMutationBody = BodyType<OrchestratorSettingsInput>
+    export type UpdateOrchestratorSettingsMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Update orchestrator runtime settings
+ */
+export const useUpdateOrchestratorSettings = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateOrchestratorSettings>>, TError,{data: BodyType<OrchestratorSettingsInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof updateOrchestratorSettings>>,
+        TError,
+        {data: BodyType<OrchestratorSettingsInput>},
+        TContext
+      > => {
+      return useMutation(getUpdateOrchestratorSettingsMutationOptions(options));
+    }
+
+export const getListOrchestratorSettingsAccountsUrl = () => {
+
+
+
+
+  return `/api/settings/orchestrator/accounts`
+}
+
+/**
+ * @summary List configured Kaggle accounts
+ */
+export const listOrchestratorSettingsAccounts = async ( options?: RequestInit): Promise<ListOrchestratorSettingsAccounts200> => {
+
+  return customFetch<ListOrchestratorSettingsAccounts200>(getListOrchestratorSettingsAccountsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getListOrchestratorSettingsAccountsQueryKey = () => {
+    return [
+    `/api/settings/orchestrator/accounts`
+    ] as const;
+    }
+
+
+export const getListOrchestratorSettingsAccountsQueryOptions = <TData = Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>, TError = ErrorType<ErrorResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListOrchestratorSettingsAccountsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>> = ({ signal }) => listOrchestratorSettingsAccounts({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type ListOrchestratorSettingsAccountsQueryResult = NonNullable<Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>>
+export type ListOrchestratorSettingsAccountsQueryError = ErrorType<ErrorResponse>
+
+
+/**
+ * @summary List configured Kaggle accounts
+ */
+
+export function useListOrchestratorSettingsAccounts<TData = Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>, TError = ErrorType<ErrorResponse>>(
+  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listOrchestratorSettingsAccounts>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getListOrchestratorSettingsAccountsQueryOptions(options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getCreateOrchestratorSettingsAccountUrl = () => {
+
+
+
+
+  return `/api/settings/orchestrator/accounts`
+}
+
+/**
+ * @summary Add a new Kaggle account
+ */
+export const createOrchestratorSettingsAccount = async (orchestratorAccountInput: OrchestratorAccountInput, options?: RequestInit): Promise<CreateOrchestratorSettingsAccount200> => {
+
+  return customFetch<CreateOrchestratorSettingsAccount200>(getCreateOrchestratorSettingsAccountUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(orchestratorAccountInput)
+  }
+);}
+
+
+
+
+
+export const getCreateOrchestratorSettingsAccountMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createOrchestratorSettingsAccount>>, TError,{data: BodyType<OrchestratorAccountInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof createOrchestratorSettingsAccount>>, TError,{data: BodyType<OrchestratorAccountInput>}, TContext> => {
+
+const mutationKey = ['createOrchestratorSettingsAccount'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof createOrchestratorSettingsAccount>>, {data: BodyType<OrchestratorAccountInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  createOrchestratorSettingsAccount(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type CreateOrchestratorSettingsAccountMutationResult = NonNullable<Awaited<ReturnType<typeof createOrchestratorSettingsAccount>>>
+    export type CreateOrchestratorSettingsAccountMutationBody = BodyType<OrchestratorAccountInput>
+    export type CreateOrchestratorSettingsAccountMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Add a new Kaggle account
+ */
+export const useCreateOrchestratorSettingsAccount = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createOrchestratorSettingsAccount>>, TError,{data: BodyType<OrchestratorAccountInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof createOrchestratorSettingsAccount>>,
+        TError,
+        {data: BodyType<OrchestratorAccountInput>},
+        TContext
+      > => {
+      return useMutation(getCreateOrchestratorSettingsAccountMutationOptions(options));
+    }
+
+export const getUpdateOrchestratorSettingsAccountUrl = (accountId: string,) => {
+
+
+
+
+  return `/api/settings/orchestrator/accounts/${accountId}`
+}
+
+/**
+ * @summary Update account credentials or status
+ */
+export const updateOrchestratorSettingsAccount = async (accountId: string,
+    orchestratorAccountUpdateInput: OrchestratorAccountUpdateInput, options?: RequestInit): Promise<UpdateOrchestratorSettingsAccount200> => {
+
+  return customFetch<UpdateOrchestratorSettingsAccount200>(getUpdateOrchestratorSettingsAccountUrl(accountId),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(orchestratorAccountUpdateInput)
+  }
+);}
+
+
+
+
+
+export const getUpdateOrchestratorSettingsAccountMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateOrchestratorSettingsAccount>>, TError,{accountId: string;data: BodyType<OrchestratorAccountUpdateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof updateOrchestratorSettingsAccount>>, TError,{accountId: string;data: BodyType<OrchestratorAccountUpdateInput>}, TContext> => {
+
+const mutationKey = ['updateOrchestratorSettingsAccount'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateOrchestratorSettingsAccount>>, {accountId: string;data: BodyType<OrchestratorAccountUpdateInput>}> = (props) => {
+          const {accountId,data} = props ?? {};
+
+          return  updateOrchestratorSettingsAccount(accountId,data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateOrchestratorSettingsAccountMutationResult = NonNullable<Awaited<ReturnType<typeof updateOrchestratorSettingsAccount>>>
+    export type UpdateOrchestratorSettingsAccountMutationBody = BodyType<OrchestratorAccountUpdateInput>
+    export type UpdateOrchestratorSettingsAccountMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Update account credentials or status
+ */
+export const useUpdateOrchestratorSettingsAccount = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateOrchestratorSettingsAccount>>, TError,{accountId: string;data: BodyType<OrchestratorAccountUpdateInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof updateOrchestratorSettingsAccount>>,
+        TError,
+        {accountId: string;data: BodyType<OrchestratorAccountUpdateInput>},
+        TContext
+      > => {
+      return useMutation(getUpdateOrchestratorSettingsAccountMutationOptions(options));
+    }
+
+export const getDeleteOrchestratorSettingsAccountUrl = (accountId: string,) => {
+
+
+
+
+  return `/api/settings/orchestrator/accounts/${accountId}`
+}
+
+/**
+ * @summary Delete an account
+ */
+export const deleteOrchestratorSettingsAccount = async (accountId: string, options?: RequestInit): Promise<DeleteOrchestratorSettingsAccount200> => {
+
+  return customFetch<DeleteOrchestratorSettingsAccount200>(getDeleteOrchestratorSettingsAccountUrl(accountId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+);}
+
+
+
+
+
+export const getDeleteOrchestratorSettingsAccountMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteOrchestratorSettingsAccount>>, TError,{accountId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteOrchestratorSettingsAccount>>, TError,{accountId: string}, TContext> => {
+
+const mutationKey = ['deleteOrchestratorSettingsAccount'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteOrchestratorSettingsAccount>>, {accountId: string}> = (props) => {
+          const {accountId} = props ?? {};
+
+          return  deleteOrchestratorSettingsAccount(accountId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DeleteOrchestratorSettingsAccountMutationResult = NonNullable<Awaited<ReturnType<typeof deleteOrchestratorSettingsAccount>>>
+
+    export type DeleteOrchestratorSettingsAccountMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Delete an account
+ */
+export const useDeleteOrchestratorSettingsAccount = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteOrchestratorSettingsAccount>>, TError,{accountId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof deleteOrchestratorSettingsAccount>>,
+        TError,
+        {accountId: string},
+        TContext
+      > => {
+      return useMutation(getDeleteOrchestratorSettingsAccountMutationOptions(options));
+    }
+
+export const getGetProxySettingsUrl = () => {
+
+
+
+
+  return `/api/settings/proxy`
+}
+
+/**
+ * @summary Get proxy server runtime settings
+ */
+export const getProxySettings = async ( options?: RequestInit): Promise<GetProxySettings200> => {
+
+  return customFetch<GetProxySettings200>(getGetProxySettingsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetProxySettingsQueryKey = () => {
+    return [
+    `/api/settings/proxy`
+    ] as const;
+    }
+
+
+export const getGetProxySettingsQueryOptions = <TData = Awaited<ReturnType<typeof getProxySettings>>, TError = ErrorType<ErrorResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getProxySettings>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetProxySettingsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getProxySettings>>> = ({ signal }) => getProxySettings({ signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProxySettings>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetProxySettingsQueryResult = NonNullable<Awaited<ReturnType<typeof getProxySettings>>>
+export type GetProxySettingsQueryError = ErrorType<ErrorResponse>
+
+
+/**
+ * @summary Get proxy server runtime settings
+ */
+
+export function useGetProxySettings<TData = Awaited<ReturnType<typeof getProxySettings>>, TError = ErrorType<ErrorResponse>>(
+  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getProxySettings>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetProxySettingsQueryOptions(options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getUpdateProxySettingsUrl = () => {
+
+
+
+
+  return `/api/settings/proxy`
+}
+
+/**
+ * @summary Update proxy server runtime settings
+ */
+export const updateProxySettings = async (proxySettingsInput: ProxySettingsInput, options?: RequestInit): Promise<UpdateProxySettings200> => {
+
+  return customFetch<UpdateProxySettings200>(getUpdateProxySettingsUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(proxySettingsInput)
+  }
+);}
+
+
+
+
+
+export const getUpdateProxySettingsMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateProxySettings>>, TError,{data: BodyType<ProxySettingsInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof updateProxySettings>>, TError,{data: BodyType<ProxySettingsInput>}, TContext> => {
+
+const mutationKey = ['updateProxySettings'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateProxySettings>>, {data: BodyType<ProxySettingsInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  updateProxySettings(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateProxySettingsMutationResult = NonNullable<Awaited<ReturnType<typeof updateProxySettings>>>
+    export type UpdateProxySettingsMutationBody = BodyType<ProxySettingsInput>
+    export type UpdateProxySettingsMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Update proxy server runtime settings
+ */
+export const useUpdateProxySettings = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateProxySettings>>, TError,{data: BodyType<ProxySettingsInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof updateProxySettings>>,
+        TError,
+        {data: BodyType<ProxySettingsInput>},
+        TContext
+      > => {
+      return useMutation(getUpdateProxySettingsMutationOptions(options));
+    }
 

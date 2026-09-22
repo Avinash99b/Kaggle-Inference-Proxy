@@ -13,6 +13,27 @@ export interface ErrorResponse {
   error: string;
 }
 
+export interface OrchestratorSettingsInput { [key: string]: unknown }
+
+export interface OrchestratorAccountInput {
+  account_id?: string;
+  username: string;
+  password?: string;
+  kaggle_username?: string;
+  kaggle_api_token?: string;
+  enabled?: boolean;
+}
+
+export interface OrchestratorAccountUpdateInput {
+  username?: string;
+  password?: string;
+  kaggle_username?: string;
+  kaggle_api_token?: string;
+  enabled?: boolean;
+}
+
+export interface ProxySettingsInput { [key: string]: unknown }
+
 export interface Account {
   account_id: string;
   username: string;
@@ -23,6 +44,13 @@ export interface Account {
   gpu_quota_refresh_time: string;
   last_quota_update: number;
   has_deployment: boolean;
+  session_status?: string;
+  /** @nullable */
+  session_last_verified?: string | null;
+  /** @nullable */
+  session_next_reauth_after?: string | null;
+  /** @nullable */
+  session_last_auth_failure?: string | null;
 }
 
 export interface AccountsResponse {
@@ -242,4 +270,24 @@ export type ListModelFilesParams = {
  */
 repo: string;
 };
+
+export type GetOrchestratorSettings200 = { [key: string]: unknown };
+
+export type UpdateOrchestratorSettings200 = { [key: string]: unknown };
+
+export type ListOrchestratorSettingsAccounts200AccountsItem = { [key: string]: unknown };
+
+export type ListOrchestratorSettingsAccounts200 = {
+  accounts: ListOrchestratorSettingsAccounts200AccountsItem[];
+};
+
+export type CreateOrchestratorSettingsAccount200 = { [key: string]: unknown };
+
+export type UpdateOrchestratorSettingsAccount200 = { [key: string]: unknown };
+
+export type DeleteOrchestratorSettingsAccount200 = { [key: string]: unknown };
+
+export type GetProxySettings200 = { [key: string]: unknown };
+
+export type UpdateProxySettings200 = { [key: string]: unknown };
 

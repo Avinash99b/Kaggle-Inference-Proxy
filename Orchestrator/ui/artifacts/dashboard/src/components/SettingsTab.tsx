@@ -1,337 +1,1028 @@
 import { useState, useEffect } from 'react';
 import { useSettings } from '@/context/SettingsContext';
-import { getSessionInfo, formatDuration, URGENCY_COLORS } from '@/lib/sessionLimit';
+import { formatDuration } from '@/lib/sessionLimit';
 import { Slider } from '@/components/ui/slider';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
-import { customFetch } from '@workspace/api-client-react';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Badge } from '@/components/ui/badge';
+import { useToast } from '@/hooks/use-toast';
+import {
+  useGetOrchestratorSettings,
+  useUpdateOrchestratorSettings,
+  useListOrchestratorSettingsAccounts,
+  useDeleteOrchestratorSettingsAccount,
+  useGetProxySettings,
+  useUpdateProxySettings,
+} from '@workspace/api-client-react';
+import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
+import { AccountManageModal } from './AccountManageModal';
+import {
+  Clock,
+  ShieldAlert,
+  Lock,
+  Loader2,
+  Server,
+  Settings as SettingsIcon,
+  Layers,
+  Key,
+  Database,
+  Cpu,
+  RefreshCw,
+  Plus,
+  Trash2,
+  Edit2,
+  CheckCircle2,
+  AlertCircle,
+  Network,
+  Activity,
+  Save,
+  RotateCcw,
+  Circle,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { Clock, AlertTriangle, CheckCircle2, RotateCcw, ShieldAlert, Lock, Loader2 } from 'lucide-react';
-
-const DEFAULT_HOURS = 11;
-const MIN_HOURS = 0.5;
-const MAX_HOURS = 24;
-const STEP = 0.5;
-
-/** Preview what a given elapsed fraction looks like at the configured limit. */
-function UrgencyPreviewBar({ limitHours }: { limitHours: number }) {
-  const limitSeconds = limitHours * 3600;
-  // Show three sample points: 50%, 70%, 90% elapsed
-  const samples = [
-    { label: '50%', frac: 0.5 },
-    { label: '70%', frac: 7 / 11 },       // warning threshold
-    { label: '87%', frac: 9.5 / 11 },     // critical threshold
-    { label: '100%', frac: 1.0 },
-  ];
-
-  return (
-    <div className="space-y-3">
-      <p className="text-xs text-muted-foreground font-medium uppercase tracking-wider">
-        Urgency thresholds at {limitHours}h
-      </p>
-
-      {/* Visual timeline */}
-      <div className="relative h-4 bg-secondary rounded-full overflow-hidden">
-        {/* safe → warning gradient */}
-        <div className="absolute inset-y-0 left-0 bg-green-500/60 rounded-l-full" style={{ width: `${(7 / 11) * 100}%` }} />
-        <div className="absolute inset-y-0 bg-amber-500/60" style={{ left: `${(7 / 11) * 100}%`, width: `${((9.5 - 7) / 11) * 100}%` }} />
-        <div className="absolute inset-y-0 right-0 bg-red-500/60 rounded-r-full" style={{ left: `${(9.5 / 11) * 100}%` }} />
-        {/* tick marks */}
-        <div className="absolute inset-y-0 w-px bg-background/60" style={{ left: `${(7 / 11) * 100}%` }} />
-        <div className="absolute inset-y-0 w-px bg-background/60" style={{ left: `${(9.5 / 11) * 100}%` }} />
-      </div>
-
-      {/* Labels */}
-      <div className="grid grid-cols-3 gap-2">
-        <div className="flex items-start gap-2 rounded-lg border border-green-500/20 bg-green-500/5 p-2.5">
-          <CheckCircle2 className="w-3.5 h-3.5 text-green-400 mt-0.5 shrink-0" />
-          <div>
-            <p className="text-[11px] font-semibold text-green-400">Safe</p>
-            <p className="text-[10px] text-muted-foreground font-mono">
-              0 – {formatDuration(Math.round((7 / 11) * limitSeconds))} elapsed
-            </p>
-          </div>
-        </div>
-        <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 mt-0.5 shrink-0" />
-          <div>
-            <p className="text-[11px] font-semibold text-amber-400">Warning</p>
-            <p className="text-[10px] text-muted-foreground font-mono">
-              {formatDuration(Math.round((7 / 11) * limitSeconds))} – {formatDuration(Math.round((9.5 / 11) * limitSeconds))}
-            </p>
-          </div>
-        </div>
-        <div className="flex items-start gap-2 rounded-lg border border-red-500/20 bg-red-500/5 p-2.5">
-          <Clock className="w-3.5 h-3.5 text-red-400 mt-0.5 shrink-0" />
-          <div>
-            <p className="text-[11px] font-semibold text-red-400">Critical</p>
-            <p className="text-[10px] text-muted-foreground font-mono">
-              &gt; {formatDuration(Math.round((9.5 / 11) * limitSeconds))} elapsed
-            </p>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
 
 export function SettingsTab() {
+  const { toast } = useToast();
+  const { invalidateSettings, invalidateAccounts } = useQueryInvalidation();
   const { sessionLimitHours, setSessionLimitHours } = useSettings();
 
-  // Local draft — only committed on Save
-  const [draft, setDraft] = useState(sessionLimitHours);
-  const [inputValue, setInputValue] = useState(String(sessionLimitHours));
-  const [saved, setSaved] = useState(false);
+  // -------------------------------------------------------------------------
+  // Queries & Mutations
+  // -------------------------------------------------------------------------
+  const {
+    data: orchData,
+    isLoading: isLoadingOrch,
+    refetch: refetchOrch,
+  } = useGetOrchestratorSettings();
 
-  // Scheduled Auto-Kill (Kolkata time zone)
-  const [autoKillEnabled, setAutoKillEnabled] = useState(false);
-  const [autoKillTime, setAutoKillTime] = useState('03:00');
-  const [isLoadingSettings, setIsLoadingSettings] = useState(true);
-  const [isSavingKillSettings, setIsSavingKillSettings] = useState(false);
-  const [killSettingsSaved, setKillSettingsSaved] = useState(false);
+  const {
+    data: accountsData,
+    isLoading: isLoadingAccounts,
+    refetch: refetchAccounts,
+  } = useListOrchestratorSettingsAccounts();
 
+  const {
+    data: proxyData,
+    isLoading: isLoadingProxy,
+    refetch: refetchProxy,
+  } = useGetProxySettings();
+
+  const updateOrchMutation = useUpdateOrchestratorSettings();
+  const updateProxyMutation = useUpdateProxySettings();
+  const deleteAccountMutation = useDeleteOrchestratorSettingsAccount();
+
+  // -------------------------------------------------------------------------
+  // Orchestrator Form State
+  // -------------------------------------------------------------------------
+  const [orchDraft, setOrchDraft] = useState<Record<string, any>>({});
+  const [hfTokenInput, setHfTokenInput] = useState('');
+  const [isSavingOrch, setIsSavingOrch] = useState(false);
+  const [orchSaved, setOrchSaved] = useState(false);
+
+  // -------------------------------------------------------------------------
+  // Proxy Form State
+  // -------------------------------------------------------------------------
+  const [proxyDraft, setProxyDraft] = useState<Record<string, any>>({});
+  const [clientApiKeysInput, setClientApiKeysInput] = useState('');
+  const [corsOriginsInput, setCorsOriginsInput] = useState('');
+  const [isSavingProxy, setIsSavingProxy] = useState(false);
+  const [proxySaved, setProxySaved] = useState(false);
+
+  // -------------------------------------------------------------------------
+  // Account Modal State
+  // -------------------------------------------------------------------------
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [selectedAccountToEdit, setSelectedAccountToEdit] = useState<any>(null);
+
+  // Sync Orchestrator draft on data arrival
   useEffect(() => {
-    async function loadBackendSettings() {
-      try {
-        const res: any = await customFetch('/api/settings');
-        if (res) {
-          setAutoKillEnabled(Boolean(res.scheduled_auto_kill_enabled));
-          if (res.scheduled_auto_kill_time) {
-            setAutoKillTime(String(res.scheduled_auto_kill_time));
-          }
-        }
-      } catch (err) {
-        console.error('Failed to load settings from orchestrator:', err);
-      } finally {
-        setIsLoadingSettings(false);
+    if (orchData) {
+      const g = (orchData as any).general || {};
+      const d = (orchData as any).deployment || {};
+      const q = (orchData as any).quotas || {};
+      const s = (orchData as any).scheduler || {};
+      const l = (orchData as any).logging || {};
+      const auth = (orchData as any).authentication || {};
+
+      setOrchDraft({
+        session_limit_hours: g.session_limit_hours ?? 11.0,
+        max_deployment_age_hours: g.max_deployment_age_hours ?? 24.0,
+        completed_deployment_retention_days: g.completed_deployment_retention_days ?? 10.0,
+        machine_shape: d.machine_shape ?? 'NvidiaTeslaT4',
+        enable_tpu: d.enable_tpu ?? false,
+        deployment_status_check_interval_seconds: d.deployment_status_check_interval_seconds ?? 30,
+        deployment_reconcile_interval_seconds: d.deployment_reconcile_interval_seconds ?? 300,
+        quota_refresh_interval_minutes: q.quota_refresh_interval_minutes ?? 10.0,
+        scheduled_auto_kill_enabled: s.scheduled_auto_kill_enabled ?? false,
+        scheduled_auto_kill_time: s.scheduled_auto_kill_time ?? '03:00',
+        logging_level: l.level ?? 'INFO',
+      });
+      setHfTokenInput('');
+    }
+  }, [orchData]);
+
+  // Sync Proxy draft on data arrival
+  useEffect(() => {
+    if (proxyData) {
+      const p = proxyData as any;
+      setProxyDraft({
+        request_timeout_seconds: p.request_timeout_seconds ?? 300,
+        max_queue_size_per_worker: p.max_queue_size_per_worker ?? 100,
+        long_poll_timeout_seconds: p.long_poll_timeout_seconds ?? 40,
+        job_delivery_ack_timeout_seconds: p.job_delivery_ack_timeout_seconds ?? 15,
+        worker_offline_after_seconds: p.worker_offline_after_seconds ?? 90,
+        worker_reconnect_grace_seconds: p.worker_reconnect_grace_seconds ?? 30,
+        auth_timestamp_skew_seconds: p.auth_timestamp_skew_seconds ?? 300,
+        client_disconnect_check_interval_seconds: p.client_disconnect_check_interval_seconds ?? 1.0,
+        stream_ping_interval_seconds: p.stream_ping_interval_seconds ?? 1.0,
+        stalled_stream_grace_seconds: p.stalled_stream_grace_seconds ?? 15,
+        ws_heartbeat_interval: p.websocket?.heartbeat_interval_seconds ?? 20,
+        ws_heartbeat_timeout: p.websocket?.heartbeat_timeout_seconds ?? 60,
+        max_job_retries: p.retry?.max_job_retries ?? 1,
+        routing_least_busy: p.routing?.prefer_least_busy_gpu ?? true,
+        routing_rr_fallback: p.routing?.fallback_to_round_robin ?? true,
+        routing_affinity_header: p.routing?.affinity_header ?? 'X-Worker-Id',
+        logging_level: p.logging?.level ?? 'INFO',
+        logging_file: p.logging?.file ?? 'proxy_server.log',
+        dashboard_enabled: p.dashboard?.enabled ?? true,
+        dashboard_refresh: p.dashboard?.refresh_seconds ?? 5,
+        cors_enabled: p.cors?.enabled ?? true,
+      });
+
+      if (Array.isArray(p.client_api_keys)) {
+        setClientApiKeysInput(p.client_api_keys.join('\n'));
+      }
+      if (Array.isArray(p.cors?.allow_origins)) {
+        setCorsOriginsInput(p.cors.allow_origins.join('\n'));
       }
     }
-    loadBackendSettings();
-  }, []);
+  }, [proxyData]);
 
-  const handleSaveKillSettings = async () => {
+  // Handle saving Orchestrator settings
+  const handleSaveOrch = async () => {
+    setIsSavingOrch(true);
     try {
-      setIsSavingKillSettings(true);
-      await customFetch('/api/settings', {
-        method: 'POST',
-        body: JSON.stringify({
-          scheduled_auto_kill_enabled: autoKillEnabled,
-          scheduled_auto_kill_time: autoKillTime,
-        }),
+      const payload: Record<string, any> = {
+        ...orchDraft,
+      };
+      if (hfTokenInput.trim()) {
+        payload.hf_token = hfTokenInput.trim();
+      }
+
+      await updateOrchMutation.mutateAsync({
+        data: payload,
       });
-      setKillSettingsSaved(true);
-      setTimeout(() => setKillSettingsSaved(false), 2000);
+
+      if (orchDraft.session_limit_hours) {
+        setSessionLimitHours(Number(orchDraft.session_limit_hours));
+      }
+
+      setOrchSaved(true);
+      invalidateSettings();
+      toast({
+        title: 'Settings Saved',
+        description: 'Orchestrator runtime settings successfully persisted.',
+      });
+      setTimeout(() => setOrchSaved(false), 2000);
     } catch (err: any) {
-      console.error('Failed to save kill settings:', err);
+      console.error('Save orchestrator settings error:', err);
+      toast({
+        title: 'Save Failed',
+        description: err?.message || 'Could not update orchestrator settings.',
+        variant: 'destructive',
+      });
     } finally {
-      setIsSavingKillSettings(false);
+      setIsSavingOrch(false);
     }
   };
 
-  // Keep draft in sync if the context value changes externally (unlikely but safe)
-  useEffect(() => {
-    setDraft(sessionLimitHours);
-    setInputValue(String(sessionLimitHours));
-  }, [sessionLimitHours]);
+  // Handle saving Proxy settings
+  const handleSaveProxy = async () => {
+    setIsSavingProxy(true);
+    try {
+      const apiKeys = clientApiKeysInput
+        .split('\n')
+        .map((k) => k.trim())
+        .filter(Boolean);
+      const corsOrigins = corsOriginsInput
+        .split('\n')
+        .map((o) => o.trim())
+        .filter(Boolean);
 
-  const isDirty = draft !== sessionLimitHours;
+      const payload: Record<string, any> = {
+        client_api_keys: apiKeys,
+        request_timeout_seconds: Number(proxyDraft.request_timeout_seconds),
+        max_queue_size_per_worker: Number(proxyDraft.max_queue_size_per_worker),
+        long_poll_timeout_seconds: Number(proxyDraft.long_poll_timeout_seconds),
+        job_delivery_ack_timeout_seconds: Number(proxyDraft.job_delivery_ack_timeout_seconds),
+        worker_offline_after_seconds: Number(proxyDraft.worker_offline_after_seconds),
+        worker_reconnect_grace_seconds: Number(proxyDraft.worker_reconnect_grace_seconds),
+        auth_timestamp_skew_seconds: Number(proxyDraft.auth_timestamp_skew_seconds),
+        client_disconnect_check_interval_seconds: Number(proxyDraft.client_disconnect_check_interval_seconds),
+        stream_ping_interval_seconds: Number(proxyDraft.stream_ping_interval_seconds),
+        stalled_stream_grace_seconds: Number(proxyDraft.stalled_stream_grace_seconds),
+        websocket: {
+          heartbeat_interval_seconds: Number(proxyDraft.ws_heartbeat_interval),
+          heartbeat_timeout_seconds: Number(proxyDraft.ws_heartbeat_timeout),
+        },
+        retry: {
+          max_job_retries: Number(proxyDraft.max_job_retries),
+        },
+        routing: {
+          prefer_least_busy_gpu: Boolean(proxyDraft.routing_least_busy),
+          fallback_to_round_robin: Boolean(proxyDraft.routing_rr_fallback),
+          affinity_header: String(proxyDraft.routing_affinity_header || 'X-Worker-Id'),
+        },
+        logging: {
+          level: String(proxyDraft.logging_level || 'INFO'),
+          file: String(proxyDraft.logging_file || 'proxy_server.log'),
+        },
+        dashboard: {
+          enabled: Boolean(proxyDraft.dashboard_enabled),
+          refresh_seconds: Number(proxyDraft.dashboard_refresh),
+        },
+        cors: {
+          enabled: Boolean(proxyDraft.cors_enabled),
+          allow_origins: corsOrigins.length ? corsOrigins : ['*'],
+        },
+      };
 
-  const handleSlider = (val: number[]) => {
-    const h = val[0];
-    setDraft(h);
-    setInputValue(String(h));
-  };
+      await updateProxyMutation.mutateAsync({
+        data: payload,
+      });
 
-  const handleInput = (raw: string) => {
-    setInputValue(raw);
-    const parsed = parseFloat(raw);
-    if (isFinite(parsed) && parsed >= MIN_HOURS && parsed <= MAX_HOURS) {
-      // Round to nearest 0.5
-      setDraft(Math.round(parsed * 2) / 2);
+      setProxySaved(true);
+      invalidateSettings();
+      toast({
+        title: 'Proxy Settings Saved',
+        description: 'Proxy runtime settings hot-reloaded and persisted.',
+      });
+      setTimeout(() => setProxySaved(false), 2000);
+    } catch (err: any) {
+      console.error('Save proxy settings error:', err);
+      toast({
+        title: 'Save Failed',
+        description: err?.message || 'Could not update proxy settings.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsSavingProxy(false);
     }
   };
 
-  const handleSave = () => {
-    setSessionLimitHours(draft);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
+  // Delete account handler
+  const handleDeleteAccount = async (accId: string) => {
+    if (!confirm(`Are you sure you want to remove account '${accId}'?`)) return;
+    try {
+      await deleteAccountMutation.mutateAsync({ accountId: accId });
+      invalidateAccounts();
+      toast({
+        title: 'Account Removed',
+        description: `Account '${accId}' was deleted from Redis.`,
+      });
+    } catch (err: any) {
+      toast({
+        title: 'Delete Failed',
+        description: err?.message || 'Could not delete account.',
+        variant: 'destructive',
+      });
+    }
   };
 
-  const handleReset = () => {
-    setDraft(DEFAULT_HOURS);
-    setInputValue(String(DEFAULT_HOURS));
-  };
+  const accountsList = (accountsData as any)?.accounts || [];
+  const orchBootstrap = (orchData as any)?._bootstrap || {};
+  const proxyBootstrap = (proxyData as any)?._bootstrap || {};
 
   return (
-    <div className="space-y-8 animate-in fade-in duration-500 max-w-2xl">
+    <div className="space-y-8 animate-in fade-in duration-500 max-w-5xl mx-auto pb-12">
+      {/* Top Header */}
       <div>
-        <h2 className="text-lg font-semibold tracking-tight text-foreground">Settings</h2>
+        <h2 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">
+          <SettingsIcon className="w-5 h-5 text-primary" />
+          System Settings & Control Plane
+        </h2>
         <p className="text-sm text-muted-foreground">
-          Configure dashboard behaviour. Settings are saved to your browser and persist across sessions.
+          Manage runtime configuration, accounts, worker policies, and proxy parameters without modifying static configuration files.
         </p>
       </div>
 
-      {/* Session limit card */}
-      <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 overflow-hidden">
-        {/* Header */}
-        <div className="px-5 py-4 border-b border-border/50 flex items-center gap-2.5">
-          <div className="bg-primary/10 p-1.5 rounded-md border border-primary/20">
-            <Clock className="w-4 h-4 text-primary" />
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-foreground">Session Limit</h3>
-            <p className="text-xs text-muted-foreground">
-              Maximum continuous GPU runtime per deployment. Used to calculate time-remaining warnings.
-            </p>
-          </div>
-        </div>
+      {/* Sub-Tabs: Orchestrator Settings vs Proxy Settings */}
+      <Tabs defaultValue="orchestrator" className="w-full">
+        <TabsList className="grid w-full max-w-md grid-cols-2 bg-card border border-border/60 shadow-sm p-1 mb-6">
+          <TabsTrigger
+            value="orchestrator"
+            className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-2"
+            data-testid="tab-sub-orchestrator"
+          >
+            <Server className="w-4 h-4 text-primary" />
+            Orchestrator Settings
+          </TabsTrigger>
+          <TabsTrigger
+            value="proxy"
+            className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-2"
+            data-testid="tab-sub-proxy"
+          >
+            <Network className="w-4 h-4 text-primary" />
+            Proxy Settings
+          </TabsTrigger>
+        </TabsList>
 
-        <div className="p-5 space-y-6">
-          {/* Slider + input row */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <Label className="text-sm font-medium text-foreground">Limit</Label>
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min={MIN_HOURS}
-                  max={MAX_HOURS}
-                  step={STEP}
-                  value={inputValue}
-                  onChange={(e) => handleInput(e.target.value)}
-                  className="w-20 h-8 text-sm font-mono text-right bg-background border-border"
-                />
-                <span className="text-sm text-muted-foreground font-mono">hours</span>
+        {/* ----------------------------------------------------------------- */}
+        {/* ORCHESTRATOR SETTINGS TAB */}
+        {/* ----------------------------------------------------------------- */}
+        <TabsContent value="orchestrator" className="space-y-6 focus-visible:outline-none">
+          {/* Section 1: Bootstrap & Connection Info */}
+          <div className="rounded-xl border border-border/60 bg-card/60 p-4 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <Database className={cn('w-5 h-5', orchBootstrap.redis_available ? 'text-green-400' : 'text-amber-400')} />
+              <div>
+                <p className="text-xs font-semibold text-foreground flex items-center gap-2">
+                  Redis Persistence: {orchBootstrap.redis_available ? (
+                    <span className="text-green-400 flex items-center gap-1">Connected ✓</span>
+                  ) : (
+                    <span className="text-amber-400 flex items-center gap-1">In-Memory (Local Cache)</span>
+                  )}
+                </p>
+                <p className="text-[11px] text-muted-foreground font-mono">
+                  Port: {orchBootstrap.orchestrator_port || 5000} | Proxy Target: {orchBootstrap.proxy_url || 'http://127.0.0.1:8000'}
+                </p>
+              </div>
+            </div>
+            <Badge variant="outline" className="font-mono text-[10px]">
+              Minimal Bootstrap Active
+            </Badge>
+          </div>
+
+          {/* Section 2: Kaggle Accounts Manager (Mandatory Requirement) */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 overflow-hidden">
+            <div className="px-5 py-4 border-b border-border/50 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="bg-primary/10 p-1.5 rounded-md border border-primary/20">
+                  <Key className="w-4 h-4 text-primary" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">Orchestrator Kaggle Accounts</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Stored in Redis with runtime caching. Automatically restored on startup without static file editing.
+                  </p>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                className="gap-1.5"
+                onClick={() => {
+                  setSelectedAccountToEdit(null);
+                  setAccountModalOpen(true);
+                }}
+                data-testid="button-add-account"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add Account
+              </Button>
+            </div>
+
+            <div className="p-5">
+              {isLoadingAccounts ? (
+                <div className="flex items-center justify-center py-8 text-xs text-muted-foreground gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                  Loading accounts from Redis...
+                </div>
+              ) : accountsList.length === 0 ? (
+                <div className="text-center py-8 border border-dashed border-border/60 rounded-lg">
+                  <p className="text-sm font-medium text-foreground">No Accounts Configured</p>
+                  <p className="text-xs text-muted-foreground mt-1 mb-4">
+                    Add your first Kaggle account to enable model deployment and GPU quota pooling.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSelectedAccountToEdit(null);
+                      setAccountModalOpen(true);
+                    }}
+                  >
+                    <Plus className="w-3.5 h-3.5 mr-1" />
+                    Configure First Account
+                  </Button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {accountsList.map((acc: any) => (
+                    <div
+                      key={acc.account_id}
+                      className="rounded-lg border border-border/60 bg-background/50 p-4 flex flex-col justify-between space-y-3 hover:border-primary/40 transition-colors"
+                    >
+                      <div className="flex items-start justify-between">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-sm font-mono text-foreground">
+                              {acc.account_id}
+                            </span>
+                            {acc.enabled === false ? (
+                              <Badge variant="secondary" className="text-[10px] bg-muted/60 text-muted-foreground">
+                                Disabled
+                              </Badge>
+                            ) : (
+                              <Badge variant="outline" className="text-[10px] text-green-400 border-green-500/30">
+                                Active
+                              </Badge>
+                            )}
+                            {acc.session_status === 'ok' ? (
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] font-medium bg-green-500/10 text-green-500 border-green-500/30"
+                              >
+                                <Circle className="w-1.5 h-1.5 mr-1 fill-current text-green-500" />
+                                Logged In
+                              </Badge>
+                            ) : acc.session_status === 'SESSION_EXPIRED' ? (
+                              <Badge
+                                variant="destructive"
+                                className="text-[10px] font-medium"
+                              >
+                                <Circle className="w-1.5 h-1.5 mr-1 fill-current" />
+                                Logged Out
+                              </Badge>
+                            ) : (
+                              <Badge
+                                variant="secondary"
+                                className="text-[10px] font-medium text-muted-foreground bg-muted/60 border-border/40"
+                              >
+                                <Circle className="w-1.5 h-1.5 mr-1 fill-current text-muted-foreground" />
+                                No Session
+                              </Badge>
+                            )}
+                          </div>
+                          <p className="text-xs text-muted-foreground font-mono mt-0.5">
+                            Login: {acc.username || '—'}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                            onClick={() => {
+                              setSelectedAccountToEdit(acc);
+                              setAccountModalOpen(true);
+                            }}
+                            title="Edit Account Credentials"
+                            data-testid={`button-edit-account-${acc.account_id}`}
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                            onClick={() => handleDeleteAccount(acc.account_id)}
+                            title="Delete Account"
+                            data-testid={`button-delete-account-${acc.account_id}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* Credentials masked status */}
+                      <div className="grid grid-cols-2 gap-2 text-[11px] font-mono bg-card/60 rounded p-2 border border-border/40">
+                        <div>
+                          <span className="text-muted-foreground block">Password:</span>
+                          <span className={acc.password_configured ? 'text-foreground' : 'text-muted-foreground'}>
+                            {acc.password_configured ? '••••••••' : 'Not Set'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-muted-foreground block">API Token:</span>
+                          <span className={acc.kaggle_token_configured ? 'text-primary' : 'text-muted-foreground'}>
+                            {acc.masked_kaggle_api_token || (acc.kaggle_token_configured ? '••••••••' : 'Not Set')}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between text-[10px] text-muted-foreground font-mono pt-1">
+                        <span>
+                          Session: {acc.session_status === 'ok' ? (
+                            <span className="text-green-500 font-medium">Logged In</span>
+                          ) : acc.session_status === 'SESSION_EXPIRED' ? (
+                            <span className="text-destructive font-medium">Logged Out</span>
+                          ) : (
+                            <span className="text-muted-foreground">No Session</span>
+                          )}
+                        </span>
+                        <span>Remaining: {formatDuration(acc.gpu_quota_remaining_seconds || 0)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Section 3: General & Session Limit */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-6">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <Clock className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Session & Lifecycle Policies</h3>
+                <p className="text-xs text-muted-foreground">
+                  Control worker session thresholds, auto-cleanup intervals, and finished deployment retention.
+                </p>
               </div>
             </div>
 
-            <Slider
-              min={MIN_HOURS}
-              max={MAX_HOURS}
-              step={STEP}
-              value={[draft]}
-              onValueChange={handleSlider}
-              className="w-full"
-            />
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Session Limit Warning (Hours)</Label>
+                <Input
+                  type="number"
+                  step="0.5"
+                  min="0.5"
+                  max="24"
+                  value={orchDraft.session_limit_hours ?? 11.0}
+                  onChange={(e) =>
+                    setOrchDraft({ ...orchDraft, session_limit_hours: parseFloat(e.target.value) || 11.0 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+                <p className="text-[10px] text-muted-foreground">Used for visual dashboard urgency countdown.</p>
+              </div>
 
-            <div className="flex justify-between text-[10px] text-muted-foreground/50 font-mono">
-              <span>{MIN_HOURS}h</span>
-              <span className={cn(
-                'font-semibold text-xs transition-colors',
-                draft !== DEFAULT_HOURS ? 'text-primary' : 'text-muted-foreground',
-              )}>
-                {draft}h selected
-              </span>
-              <span>{MAX_HOURS}h</span>
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Max Deployment Age (Hours)</Label>
+                <Input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="72"
+                  value={orchDraft.max_deployment_age_hours ?? 24.0}
+                  onChange={(e) =>
+                    setOrchDraft({ ...orchDraft, max_deployment_age_hours: parseFloat(e.target.value) || 24.0 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+                <p className="text-[10px] text-muted-foreground">Auto-terminates deployments older than this threshold.</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Completed Record Retention (Days)</Label>
+                <Input
+                  type="number"
+                  step="1"
+                  min="1"
+                  max="60"
+                  value={orchDraft.completed_deployment_retention_days ?? 10.0}
+                  onChange={(e) =>
+                    setOrchDraft({ ...orchDraft, completed_deployment_retention_days: parseFloat(e.target.value) || 10.0 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+                <p className="text-[10px] text-muted-foreground">Prunes stopped/failed deployment logs after N days.</p>
+              </div>
             </div>
           </div>
 
-          {/* Urgency preview */}
-          <UrgencyPreviewBar limitHours={draft} />
-
-          {/* Actions */}
-          <div className="flex items-center justify-between pt-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="text-muted-foreground hover:text-foreground gap-1.5"
-              onClick={handleReset}
-              disabled={draft === DEFAULT_HOURS}
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset to default ({DEFAULT_HOURS}h)
-            </Button>
-
-            <div className="flex items-center gap-2">
-              {saved && (
-                <span className="text-xs text-green-400 font-mono animate-in fade-in">
-                  Saved ✓
-                </span>
-              )}
-              <Button
-                size="sm"
-                onClick={handleSave}
-                disabled={!isDirty}
-                className="min-w-[80px]"
-              >
-                {isDirty ? 'Save' : 'Saved'}
-              </Button>
+          {/* Section 4: Deployment & Kaggle Machine Options */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-6">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <Cpu className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Deployment Defaults & Kaggle Hardware</h3>
+                <p className="text-xs text-muted-foreground">
+                  Default accelerator and status checking loops used during notebook deployment.
+                </p>
+              </div>
             </div>
-          </div>
-        </div>
-      </div>
 
-      {/* Scheduled Worker Kill card */}
-      <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 overflow-hidden">
-        <div className="px-5 py-4 border-b border-border/50 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="bg-amber-500/10 p-1.5 rounded-md border border-amber-500/20">
-              <ShieldAlert className="w-4 h-4 text-amber-400" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-foreground">Scheduled Worker Auto-Kill</h3>
-              <p className="text-xs text-muted-foreground">
-                Kolkata Time Zone (Asia/Kolkata, IST UTC+5:30). Automatically terminates unlocked workers at set time.
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <Switch
-              checked={autoKillEnabled}
-              onCheckedChange={setAutoKillEnabled}
-              disabled={isLoadingSettings || isSavingKillSettings}
-              id="switch-autokill"
-            />
-          </div>
-        </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Default Accelerator Shape</Label>
+                <Input
+                  type="text"
+                  value={orchDraft.machine_shape ?? 'NvidiaTeslaT4'}
+                  onChange={(e) => setOrchDraft({ ...orchDraft, machine_shape: e.target.value })}
+                  className="bg-background text-sm font-mono"
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Kaggle machine shape (e.g. NvidiaTeslaT4, NvidiaTeslaP100, NvidiaTpuVmV38).
+                </p>
+              </div>
 
-        <div className="p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="space-y-0.5">
-              <Label className="text-sm font-medium text-foreground">Auto-Kill Time (IST / Kolkata)</Label>
-              <p className="text-xs text-muted-foreground">
-                Daily execution time in 24-hour HH:MM format (Kolkata time zone).
-              </p>
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Status Poll Interval (Seconds)</Label>
+                <Input
+                  type="number"
+                  min="5"
+                  max="300"
+                  value={orchDraft.deployment_status_check_interval_seconds ?? 30}
+                  onChange={(e) =>
+                    setOrchDraft({
+                      ...orchDraft,
+                      deployment_status_check_interval_seconds: parseInt(e.target.value, 10) || 30,
+                    })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+                <p className="text-[10px] text-muted-foreground">Frequency of Kaggle notebook status queries.</p>
+              </div>
             </div>
-            <div className="flex items-center gap-2">
-              <Input
-                type="time"
-                value={autoKillTime}
-                onChange={(e) => setAutoKillTime(e.target.value)}
-                disabled={!autoKillEnabled || isLoadingSettings || isSavingKillSettings}
-                className="w-32 h-8 text-sm font-mono text-center bg-background border-border"
+
+            <div className="flex items-center justify-between pt-2 border-t border-border/50">
+              <div className="space-y-0.5">
+                <Label className="text-xs font-medium text-foreground">Enable Cloud TPU VM Mode</Label>
+                <p className="text-[11px] text-muted-foreground">Request TPU v3-8 accelerator when launching notebooks.</p>
+              </div>
+              <Switch
+                checked={Boolean(orchDraft.enable_tpu)}
+                onCheckedChange={(checked) => setOrchDraft({ ...orchDraft, enable_tpu: checked })}
               />
             </div>
           </div>
 
-          <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 flex items-start gap-2.5 text-xs text-muted-foreground">
-            <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <span className="font-semibold text-foreground">Worker Kill Lock Protection:</span> Deployments with a padlock icon enabled in the <span className="font-semibold text-foreground">Deployments</span> tab will be explicitly skipped and will <span className="font-semibold text-foreground">NOT</span> be terminated during scheduled auto-kill.
+          {/* Section 5: Quotas & Refresh Loops */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <RefreshCw className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Quota & Reconcile Loops</h3>
+                <p className="text-xs text-muted-foreground">
+                  Intervals for headless quota queries and Kaggle kernel reconciliations.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Quota Refresh Interval (Minutes)</Label>
+                <Input
+                  type="number"
+                  step="0.5"
+                  min="0.5"
+                  max="120"
+                  value={orchDraft.quota_refresh_interval_minutes ?? 10.0}
+                  onChange={(e) =>
+                    setOrchDraft({
+                      ...orchDraft,
+                      quota_refresh_interval_minutes: parseFloat(e.target.value) || 10.0,
+                    })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Kernel Reconcile Interval (Seconds)</Label>
+                <Input
+                  type="number"
+                  min="30"
+                  max="3600"
+                  value={orchDraft.deployment_reconcile_interval_seconds ?? 300}
+                  onChange={(e) =>
+                    setOrchDraft({
+                      ...orchDraft,
+                      deployment_reconcile_interval_seconds: parseInt(e.target.value, 10) || 300,
+                    })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center justify-end gap-2 pt-2">
-            {killSettingsSaved && (
-              <span className="text-xs text-green-400 font-mono animate-in fade-in">
-                Saved ✓
+          {/* Section 6: Hugging Face Authentication Token */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-border/50">
+              <div className="flex items-center gap-2.5">
+                <Key className="w-4 h-4 text-primary" />
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">Hugging Face API Token</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Required for accessing gated models (e.g. Llama-3, Gemma-2). Hot-reloads immediately.
+                  </p>
+                </div>
+              </div>
+              {(orchData as any)?.authentication?.hf_token_configured && (
+                <Badge variant="outline" className="text-[10px] text-green-400 border-green-500/30">
+                  Configured: {(orchData as any)?.authentication?.hf_token_masked}
+                </Badge>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              <Input
+                type="password"
+                placeholder={
+                  (orchData as any)?.authentication?.hf_token_configured
+                    ? '•••••••• (Leave blank to keep current token)'
+                    : 'hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+                }
+                value={hfTokenInput}
+                onChange={(e) => setHfTokenInput(e.target.value)}
+                className="bg-background text-sm font-mono"
+              />
+            </div>
+          </div>
+
+          {/* Section 7: Scheduled Auto-Kill */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-border/50">
+              <div className="flex items-center gap-2.5">
+                <ShieldAlert className="w-4 h-4 text-amber-400" />
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">Scheduled Worker Auto-Kill</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Kolkata Time Zone (Asia/Kolkata, IST UTC+5:30). Automatically terminates unlocked workers daily.
+                  </p>
+                </div>
+              </div>
+              <Switch
+                checked={Boolean(orchDraft.scheduled_auto_kill_enabled)}
+                onCheckedChange={(checked) =>
+                  setOrchDraft({ ...orchDraft, scheduled_auto_kill_enabled: checked })
+                }
+              />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5">
+                <Label className="text-xs font-medium text-foreground">Auto-Kill Time (IST / Kolkata)</Label>
+                <p className="text-[11px] text-muted-foreground">Daily 24-hour execution time format (HH:MM).</p>
+              </div>
+              <Input
+                type="time"
+                value={orchDraft.scheduled_auto_kill_time ?? '03:00'}
+                onChange={(e) => setOrchDraft({ ...orchDraft, scheduled_auto_kill_time: e.target.value })}
+                disabled={!orchDraft.scheduled_auto_kill_enabled}
+                className="w-32 h-8 text-sm font-mono text-center bg-background"
+              />
+            </div>
+          </div>
+
+          {/* Save Orchestrator Actions */}
+          <div className="flex items-center justify-end gap-3 pt-4">
+            {orchSaved && (
+              <span className="text-xs text-green-400 font-mono flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" /> Saved & Hot-Reloaded!
               </span>
             )}
             <Button
-              size="sm"
-              onClick={handleSaveKillSettings}
-              disabled={isLoadingSettings || isSavingKillSettings}
-              className="min-w-[80px]"
+              onClick={handleSaveOrch}
+              disabled={isSavingOrch}
+              className="gap-1.5 min-w-[140px]"
+              data-testid="button-save-orch-settings"
             >
-              {isSavingKillSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : null}
-              Save Schedule
+              {isSavingOrch ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <Save className="w-3.5 h-3.5" />}
+              Save Orchestrator
             </Button>
           </div>
-        </div>
-      </div>
+        </TabsContent>
+
+        {/* ----------------------------------------------------------------- */}
+        {/* PROXY SETTINGS TAB */}
+        {/* ----------------------------------------------------------------- */}
+        <TabsContent value="proxy" className="space-y-6 focus-visible:outline-none">
+          {/* Proxy Bootstrap Info */}
+          <div className="rounded-xl border border-border/60 bg-card/60 p-4 flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <Network className="w-5 h-5 text-primary" />
+              <div>
+                <p className="text-xs font-semibold text-foreground">
+                  Proxy Server Target: {proxyBootstrap.proxy_url || 'http://127.0.0.1:8000'}
+                </p>
+                <p className="text-[11px] text-muted-foreground font-mono">
+                  Worker Secret: {proxyBootstrap.worker_secret_configured ? 'Configured ✓' : 'Default/Unset'} | Admin Secret: {proxyBootstrap.orchestrator_secret_configured ? 'Configured ✓' : 'Default/Unset'}
+                </p>
+              </div>
+            </div>
+            <Badge variant="outline" className="font-mono text-[10px]">
+              Proxy Settings Hot-Reloadable
+            </Badge>
+          </div>
+
+          {/* Proxy Section 1: Client API Keys */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <Key className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Client API Keys</h3>
+                <p className="text-xs text-muted-foreground">
+                  Authorized Bearer tokens for external OpenAI-compatible inference clients. One per line.
+                </p>
+              </div>
+            </div>
+
+            <textarea
+              rows={3}
+              value={clientApiKeysInput}
+              onChange={(e) => setClientApiKeysInput(e.target.value)}
+              placeholder="sk-your-api-key-1&#10;sk-your-api-key-2"
+              className="w-full rounded-md border border-border bg-background p-2.5 text-xs font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              data-testid="textarea-proxy-api-keys"
+            />
+          </div>
+
+          {/* Proxy Section 2: Queue & Request Timeouts */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <Layers className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Queue & Timeouts</h3>
+                <p className="text-xs text-muted-foreground">
+                  Configure queue depth, request limits, long-poll timeouts, and stream watchdog limits.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Max Queue Per Worker</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.max_queue_size_per_worker ?? 100}
+                  onChange={(e) =>
+                    setProxyDraft({ ...proxyDraft, max_queue_size_per_worker: parseInt(e.target.value, 10) || 100 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Request Timeout (Seconds)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.request_timeout_seconds ?? 300}
+                  onChange={(e) =>
+                    setProxyDraft({ ...proxyDraft, request_timeout_seconds: parseInt(e.target.value, 10) || 300 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Long-Poll Timeout (Seconds)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.long_poll_timeout_seconds ?? 40}
+                  onChange={(e) =>
+                    setProxyDraft({ ...proxyDraft, long_poll_timeout_seconds: parseInt(e.target.value, 10) || 40 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Job Delivery ACK Timeout (s)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.job_delivery_ack_timeout_seconds ?? 15}
+                  onChange={(e) =>
+                    setProxyDraft({
+                      ...proxyDraft,
+                      job_delivery_ack_timeout_seconds: parseInt(e.target.value, 10) || 15,
+                    })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Stalled Stream Watchdog (s)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.stalled_stream_grace_seconds ?? 15}
+                  onChange={(e) =>
+                    setProxyDraft({
+                      ...proxyDraft,
+                      stalled_stream_grace_seconds: parseInt(e.target.value, 10) || 15,
+                    })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Max Job Retries</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.max_job_retries ?? 1}
+                  onChange={(e) =>
+                    setProxyDraft({ ...proxyDraft, max_job_retries: parseInt(e.target.value, 10) || 1 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Proxy Section 3: WebSocket & Worker Heartbeats */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <Activity className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">WebSocket Transport & Heartbeats</h3>
+                <p className="text-xs text-muted-foreground">
+                  Heartbeat tracking and reconnect grace periods for outbound Kaggle worker connections.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">WS Heartbeat Interval (s)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.ws_heartbeat_interval ?? 20}
+                  onChange={(e) =>
+                    setProxyDraft({ ...proxyDraft, ws_heartbeat_interval: parseInt(e.target.value, 10) || 20 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">WS Heartbeat Timeout (s)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.ws_heartbeat_timeout ?? 60}
+                  onChange={(e) =>
+                    setProxyDraft({ ...proxyDraft, ws_heartbeat_timeout: parseInt(e.target.value, 10) || 60 })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Worker Reconnect Grace (s)</Label>
+                <Input
+                  type="number"
+                  value={proxyDraft.worker_reconnect_grace_seconds ?? 30}
+                  onChange={(e) =>
+                    setProxyDraft({
+                      ...proxyDraft,
+                      worker_reconnect_grace_seconds: parseInt(e.target.value, 10) || 30,
+                    })
+                  }
+                  className="bg-background text-sm font-mono"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Proxy Section 4: CORS Origins */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-border/50">
+              <div className="flex items-center gap-2.5">
+                <Network className="w-4 h-4 text-primary" />
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">CORS Origins</h3>
+                  <p className="text-xs text-muted-foreground">Allowed web origins for direct browser clients.</p>
+                </div>
+              </div>
+              <Switch
+                checked={Boolean(proxyDraft.cors_enabled)}
+                onCheckedChange={(checked) => setProxyDraft({ ...proxyDraft, cors_enabled: checked })}
+              />
+            </div>
+
+            <textarea
+              rows={2}
+              value={corsOriginsInput}
+              onChange={(e) => setCorsOriginsInput(e.target.value)}
+              placeholder="*&#10;https://my-app.example.com"
+              disabled={!proxyDraft.cors_enabled}
+              className="w-full rounded-md border border-border bg-background p-2.5 text-xs font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+            />
+          </div>
+
+          {/* Save Proxy Actions */}
+          <div className="flex items-center justify-end gap-3 pt-4">
+            {proxySaved && (
+              <span className="text-xs text-green-400 font-mono flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" /> Saved & Hot-Reloaded!
+              </span>
+            )}
+            <Button
+              onClick={handleSaveProxy}
+              disabled={isSavingProxy}
+              className="gap-1.5 min-w-[140px]"
+              data-testid="button-save-proxy-settings"
+            >
+              {isSavingProxy ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <Save className="w-3.5 h-3.5" />}
+              Save Proxy Settings
+            </Button>
+          </div>
+        </TabsContent>
+      </Tabs>
+
+      {/* Accounts Edit/Add Modal */}
+      <AccountManageModal
+        open={accountModalOpen}
+        onOpenChange={setAccountModalOpen}
+        accountToEdit={selectedAccountToEdit}
+      />
     </div>
   );
 }

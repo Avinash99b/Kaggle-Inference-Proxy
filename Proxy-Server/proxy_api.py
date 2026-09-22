@@ -21,6 +21,8 @@ from proxy_config import (
     _validate_context_fits_or_400,
     check_client_key,
     get_proxy_logs,
+    get_proxy_runtime_settings,
+    save_proxy_runtime_settings,
     log_proxy_request,
     logger,
     openai_error,
@@ -292,6 +294,14 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
     @router.get("/api/proxy-logs", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_get_proxy_logs():
         return {"logs": get_proxy_logs()}
+
+    @router.get("/api/settings", dependencies=[Depends(require_proxy_shared_secret)])
+    async def api_get_proxy_settings():
+        return get_proxy_runtime_settings()
+
+    @router.put("/api/settings", dependencies=[Depends(require_proxy_shared_secret)])
+    async def api_update_proxy_settings(body: dict):
+        return save_proxy_runtime_settings(body)
 
     # ----------------------------------------------------------------------- #
     # WebSocket Transport (Primary)

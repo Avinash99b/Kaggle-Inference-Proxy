@@ -28,6 +28,17 @@ elif __name__ == "Orchestrator.config":
 
 logger = logging.getLogger(__name__)
 
+def configure_logging(level_name: str = "INFO") -> None:
+    """Configures the root logger with timestamp, level, and component name."""
+    level = getattr(logging, level_name.upper(), logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
+        force=True,
+    )
+
+configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
+
 ###############################################################################
 # Constants
 ###############################################################################
@@ -166,29 +177,66 @@ class AccountState:
     password: str
     kaggle_username: str
     kaggle_api_token: str
-    gpu_quota_total_seconds: int
-    gpu_quota_used_seconds: int
-    gpu_quota_remaining_seconds: int
-    gpu_quota_refresh_time: str
-    last_quota_update: float
+    gpu_quota_total_seconds: int = 0
+    gpu_quota_used_seconds: int = 0
+    gpu_quota_remaining_seconds: int = 0
+    gpu_quota_refresh_time: str = ""
+    last_quota_update: float = 0
     deployment: Optional[DeploymentState] = None
     session_status: str = "unknown"  # "ok" | "SESSION_EXPIRED" | "unknown"
     session_last_verified: Optional[str] = None
     session_next_reauth_after: Optional[str] = None
     session_last_auth_failure: Optional[str] = None
+    enabled: bool = True
+
+
+@dataclass
+class OrchestratorBootstrapConfig:
+    """Minimal bootstrap configuration required for Orchestrator to start."""
+
+    proxy_url: str = "http://127.0.0.1:8000"
+    proxy_shared_secret: str = ""
+    orchestrator_api_shared_secret: str = ""
+    orchestrator_port: int = 5000
+    redis_url: Optional[str] = None
+    inference_client_file: str = ""
+    inference_subprocess_file: Optional[str] = None
+    ssm_checkpoint_manager_file: Optional[str] = None
+    model_capabilities_file: Optional[str] = None
+
+
+@dataclass
+class OrchestratorRuntimeSettings:
+    """Persistent and hot-reloadable runtime settings for Orchestrator."""
+
+    hf_token: Optional[str] = None
+    quota_refresh_interval_minutes: float = 10.0
+    deployment_status_check_interval_seconds: int = 30
+    deployment_reconcile_interval_seconds: int = 300
+    machine_shape: str = "NvidiaTeslaT4"
+    enable_tpu: bool = False
+    max_deployment_age_hours: float = 24.0
+    completed_deployment_retention_days: float = 10.0
+    scheduled_auto_kill_enabled: bool = False
+    scheduled_auto_kill_time: str = "03:00"
+    session_limit_hours: float = 11.0
+    logging_level: str = "INFO"
 
 
 @dataclass
 class OrchestratorConfig:
-    """Loaded from the base64-encoded JSON in the ORCHESTRATOR_CONFIG env var or config file."""
+    """
+    Unified configuration representation.
+    Holds bootstrap values, optional legacy accounts for migration, and active runtime settings.
+    """
 
-    proxy_url: str
-    proxy_shared_secret: str
-    orchestrator_port: int
-    accounts: List[dict]
-    hf_token: Optional[str]
-    quota_refresh_interval_minutes: int
-    deployment_status_check_interval_seconds: int
+    proxy_url: str = "http://127.0.0.1:8000"
+    proxy_shared_secret: str = ""
+    orchestrator_port: int = 5000
+    accounts: List[dict] = field(default_factory=list)
+    hf_token: Optional[str] = None
+    quota_refresh_interval_minutes: float = 10.0
+    deployment_status_check_interval_seconds: int = 30
     redis_url: Optional[str] = None
     inference_client_file: str = ""
     inference_subprocess_file: Optional[str] = None
@@ -200,6 +248,10 @@ class OrchestratorConfig:
     max_deployment_age_hours: float = 24.0
     completed_deployment_retention_days: float = 10.0
     deployment_reconcile_interval_seconds: int = 300
+    scheduled_auto_kill_enabled: bool = False
+    scheduled_auto_kill_time: str = "03:00"
+    session_limit_hours: float = 11.0
+    logging_level: str = "INFO"
 
 
 ###############################################################################
@@ -209,9 +261,11 @@ class OrchestratorConfig:
 def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> OrchestratorConfig:
     """
     Loads config from the ORCHESTRATOR_CONFIG env var: base64-encoded
-    JSON, decoded once here, or falls back to ORCHESTRATOR_CONFIG_PATH.
+    JSON, decoded once here, or falls back to ORCHESTRATOR_CONFIG_PATH / file.
+    Supports minimal bootstrap configuration where non-essential settings default safely.
     """
     raw_env_value = os.environ.get(config_env_var)
+    config_dict = {}
 
     if raw_env_value:
         try:
@@ -232,17 +286,38 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
                 file_path = "orchestrator_config.json"
             elif os.path.exists("Orchestrator/orchestrator_config.json"):
                 file_path = "Orchestrator/orchestrator_config.json"
+            elif (
+                os.environ.get("PROXY_SHARED_SECRET")
+                or os.environ.get("ORCHESTRATOR_API_SHARED_SECRET")
+                or os.environ.get("PROXY_URL")
+            ):
+                file_path = None
             else:
-                logger.error(f"Neither {config_env_var} env var nor file {file_path} is set.")
-                raise HTTPException(status_code=500, detail=f"Neither {config_env_var} env var nor file {file_path} is set.")
-        try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                config_dict = json.load(f)
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            logger.error(f"File {file_path} did not decode to valid JSON: {e}")
-            raise HTTPException(status_code=500, detail=f"File {file_path} did not decode to valid JSON: {e}")
+                file_path = None
+
+        if file_path and os.path.exists(file_path):
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    config_dict = json.load(f)
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                logger.error(f"File {file_path} did not decode to valid JSON: {e}")
+                raise HTTPException(status_code=500, detail=f"File {file_path} did not decode to valid JSON")
+        else:
+            logger.info("No static config file found; booting from environment variables and defaults.")
 
     try:
+        # Fallbacks for bootstrap values from individual environment variables
+        proxy_url = os.environ.get("PROXY_URL") or config_dict.get("proxy_url") or "http://127.0.0.1:8000"
+        proxy_shared_secret = config_dict.get("proxy_shared_secret") or os.environ.get("PROXY_SHARED_SECRET", "")
+        orchestrator_api_shared_secret = (
+            config_dict.get("orchestrator_api_shared_secret")
+            or os.environ.get("ORCHESTRATOR_API_SHARED_SECRET")
+            or proxy_shared_secret
+            or ""
+        )
+        orchestrator_port = config_dict.get("orchestrator_port") or int(os.environ.get("PORT", os.environ.get("ORCHESTRATOR_PORT", 5000)))
+        redis_url = config_dict.get("redis_url") or os.environ.get("REDIS_URL")
+
         machine_shape = config_dict.get("machine_shape", "NvidiaTeslaT4")
         if machine_shape not in VALID_MACHINE_SHAPES:
             logger.warning(
@@ -258,25 +333,34 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
         _default_caps_file = str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
 
         return OrchestratorConfig(
-            proxy_url=config_dict.get("proxy_url", ""),
-            proxy_shared_secret=config_dict.get("proxy_shared_secret", ""),
-            orchestrator_port=config_dict.get("orchestrator_port", 5000),
+            proxy_url=proxy_url,
+            proxy_shared_secret=proxy_shared_secret,
+            orchestrator_port=orchestrator_port,
             accounts=config_dict.get("accounts", []),
             hf_token=config_dict.get("hf_token"),
             inference_client_file=config_dict.get("inference_client_file") or _default_client_file,
-            redis_url=config_dict.get("redis_url"),
+            redis_url=redis_url,
             quota_refresh_interval_minutes=config_dict.get("quota_refresh_interval_minutes", 10),
             deployment_status_check_interval_seconds=config_dict.get("deployment_status_check_interval_seconds", 30),
-            orchestrator_api_shared_secret=config_dict.get("orchestrator_api_shared_secret", ""),
+            orchestrator_api_shared_secret=orchestrator_api_shared_secret,
             machine_shape=machine_shape,
             enable_tpu=config_dict.get("enable_tpu", False),
             inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
             ssm_checkpoint_manager_file=config_dict.get("ssm_checkpoint_manager_file") or _default_ssm_file,
             model_capabilities_file=config_dict.get("model_capabilities_file") or _default_caps_file,
-            max_deployment_age_hours=config_dict.get("max_deployment_age_hours", 24.0),
-            completed_deployment_retention_days=config_dict.get("completed_deployment_retention_days", 10.0),
-            deployment_reconcile_interval_seconds=config_dict.get("deployment_reconcile_interval_seconds", 300),
+            max_deployment_age_hours=float(config_dict.get("max_deployment_age_hours", 24.0)),
+            completed_deployment_retention_days=float(config_dict.get("completed_deployment_retention_days", 10.0)),
+            deployment_reconcile_interval_seconds=int(config_dict.get("deployment_reconcile_interval_seconds", 300)),
+            scheduled_auto_kill_enabled=bool(config_dict.get("scheduled_auto_kill_enabled", False)),
+            scheduled_auto_kill_time=str(config_dict.get("scheduled_auto_kill_time", "03:00")),
+            session_limit_hours=float(config_dict.get("session_limit_hours", 11.0)),
+            logging_level=str(config_dict.get("logging_level", "INFO")),
         )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to parse config: {e}")
+        raise HTTPException(status_code=500, detail="Config parse failed")
     except HTTPException:
         raise
     except Exception as e:

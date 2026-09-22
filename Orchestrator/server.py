@@ -35,9 +35,11 @@ elif __name__ == "Orchestrator.server":
 try:
     from Orchestrator.config import WS_CLOSE_POLICY_VIOLATION
     from Orchestrator.worker_pool import Orchestrator
+    from Orchestrator.accounts import account_to_safe_dict, mask_secret
 except (ImportError, ValueError):
     from config import WS_CLOSE_POLICY_VIOLATION  # type: ignore
     from worker_pool import Orchestrator  # type: ignore
+    from accounts import account_to_safe_dict, mask_secret  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -356,6 +358,126 @@ async def update_settings(body: dict):
         "scheduled_auto_kill_time": orch.scheduled_auto_kill_time,
         "timezone": "Asia/Kolkata (IST)",
     }
+
+
+async def get_orchestrator_settings():
+    """Get full orchestrator runtime settings."""
+    orch = get_orchestrator()
+    return orch.get_runtime_settings_dict()
+
+
+async def update_orchestrator_settings(body: dict):
+    """Update and hot-reload orchestrator runtime settings."""
+    orch = get_orchestrator()
+    return await orch.update_runtime_settings(body)
+
+
+async def get_orchestrator_accounts():
+    """List all accounts with masked secrets."""
+    orch = get_orchestrator()
+    return {
+        "accounts": [account_to_safe_dict(a) for a in orch.accounts.values()]
+    }
+
+
+async def create_orchestrator_account(body: dict):
+    """Create a new account in orchestrator and persist to Redis."""
+    orch = get_orchestrator()
+    acc = await orch.add_account(body)
+    return {
+        "status": "created",
+        "account": account_to_safe_dict(acc),
+    }
+
+
+async def update_orchestrator_account(account_id: str, body: dict):
+    """Update existing account credentials or status in orchestrator and Redis."""
+    orch = get_orchestrator()
+    acc = await orch.update_account(account_id, body)
+    return {
+        "status": "updated",
+        "account": account_to_safe_dict(acc),
+    }
+
+
+async def delete_orchestrator_account(account_id: str):
+    """Delete an account from orchestrator and Redis."""
+    orch = get_orchestrator()
+    await orch.delete_account(account_id)
+    return {
+        "status": "deleted",
+        "account_id": account_id,
+    }
+
+
+async def get_proxy_settings():
+    """Get proxy server runtime settings (via proxy server or fallback)."""
+    orch = get_orchestrator()
+    secret = orch.config.proxy_shared_secret if orch.config else ""
+    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+    proxy_base = (orch.config.proxy_url if orch.config else "http://127.0.0.1:8000").rstrip("/")
+
+    for candidate_url in [f"{proxy_base}/api/settings", "http://127.0.0.1:8000/api/settings"]:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                res = await client.get(candidate_url, headers=headers)
+                if res.status_code == 200:
+                    return res.json()
+        except Exception:
+            pass
+
+    for local_path in ["proxy_settings.json", "Proxy-Server/proxy_settings.json", "/app/proxy_settings.json"]:
+        if os.path.exists(local_path):
+            try:
+                with open(local_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+
+    return {
+        "client_api_keys": [],
+        "request_timeout_seconds": 300,
+        "max_queue_size_per_worker": 100,
+        "worker_offline_after_seconds": 90,
+        "_bootstrap": {
+            "proxy_url": proxy_base,
+            "connected": False,
+        }
+    }
+
+
+async def update_proxy_settings(body: dict):
+    """Update proxy server runtime settings."""
+    orch = get_orchestrator()
+    secret = orch.config.proxy_shared_secret if orch.config else ""
+    headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"} if secret else {"Content-Type": "application/json"}
+    proxy_base = (orch.config.proxy_url if orch.config else "http://127.0.0.1:8000").rstrip("/")
+
+    for candidate_url in [f"{proxy_base}/api/settings", "http://127.0.0.1:8000/api/settings"]:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                res = await client.put(candidate_url, headers=headers, json=body)
+                if res.status_code == 200:
+                    return res.json()
+        except Exception:
+            pass
+
+    # Local fallback
+    saved = False
+    for local_path in ["proxy_settings.json", "Proxy-Server/proxy_settings.json", "/app/proxy_settings.json"]:
+        p = Path(local_path)
+        if p.parent.exists():
+            try:
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(body, f, indent=2)
+                saved = True
+                break
+            except Exception:
+                pass
+    if saved:
+        return {"status": "saved_locally", "settings": body, "warning": "Proxy server was unreachable; saved locally."}
+
+    raise HTTPException(status_code=502, detail="Failed to connect to proxy server to update settings.")
 
 
 async def deploy(body: dict):
@@ -714,9 +836,33 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     app.add_api_route("/api/deployments/{deployment_id}", undeploy, methods=["DELETE"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments/{deployment_id}/refresh-status", refresh_status, methods=["POST"], dependencies=[Depends(require_shared_secret)])
 
-    # Settings
+    # Settings - Orchestrator Runtime Settings
+    app.add_api_route("/api/settings/orchestrator", get_orchestrator_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/settings/orchestrator", update_orchestrator_settings, methods=["PUT"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/orchestrator", get_orchestrator_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/orchestrator", update_orchestrator_settings, methods=["PUT"], dependencies=[Depends(require_shared_secret)])
+
+    # Settings - Orchestrator Accounts
+    app.add_api_route("/api/settings/orchestrator/accounts", get_orchestrator_accounts, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/settings/orchestrator/accounts", create_orchestrator_account, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/settings/orchestrator/accounts/{account_id}", update_orchestrator_account, methods=["PUT"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/settings/orchestrator/accounts/{account_id}", delete_orchestrator_account, methods=["DELETE"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/orchestrator/accounts", get_orchestrator_accounts, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/orchestrator/accounts", create_orchestrator_account, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/orchestrator/accounts/{account_id}", update_orchestrator_account, methods=["PUT"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/orchestrator/accounts/{account_id}", delete_orchestrator_account, methods=["DELETE"], dependencies=[Depends(require_shared_secret)])
+
+    # Settings - Proxy Runtime Settings
+    app.add_api_route("/api/settings/proxy", get_proxy_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/settings/proxy", update_proxy_settings, methods=["PUT"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/proxy", get_proxy_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings/proxy", update_proxy_settings, methods=["PUT"], dependencies=[Depends(require_shared_secret)])
+
+    # Settings - Legacy
     app.add_api_route("/api/settings", get_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/settings", update_settings, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings", get_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/settings", update_settings, methods=["POST"], dependencies=[Depends(require_shared_secret)])
 
     # Models & Health
     app.add_api_route("/api/models/list-files", list_model_files, methods=["GET"], dependencies=[Depends(require_shared_secret)])
@@ -770,8 +916,8 @@ def _mount_ui_if_available(app: FastAPI) -> None:
     # Serve other static files (favicon, manifest, etc.) or SPA fallback for all GET routes not handled by /api
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
-        # Do not intercept /api, /ws, /dashboard (handled by explicit routes)
-        if full_path.startswith("api/") or full_path == "ws" or full_path == "dashboard":
+        # Do not intercept /api, /ws, /dashboard, /settings (handled by explicit routes)
+        if full_path.startswith("api/") or full_path.startswith("settings") or full_path == "ws" or full_path == "dashboard":
             raise HTTPException(status_code=404, detail="Not Found")
 
         file_path = ui_dist / full_path

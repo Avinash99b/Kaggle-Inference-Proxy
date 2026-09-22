@@ -33,12 +33,18 @@ try:
         AccountState,
         DeploymentState,
         OrchestratorConfig,
+        OrchestratorRuntimeSettings,
         NOTEBOOK_SLUG_PREFIX,
         SESSIONS_ENV_VAR,
         _deployment_id_from_slug,
         _load_source_file,
         _normalize_status,
         load_orchestrator_config,
+    )
+    from Orchestrator.accounts import (
+        AccountRepository,
+        account_to_safe_dict,
+        mask_secret,
     )
     from Orchestrator.deployment import HuggingFaceService, NotebookGenerator
     from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
@@ -48,12 +54,18 @@ except (ImportError, ValueError):
         AccountState,
         DeploymentState,
         OrchestratorConfig,
+        OrchestratorRuntimeSettings,
         NOTEBOOK_SLUG_PREFIX,
         SESSIONS_ENV_VAR,
         _deployment_id_from_slug,
         _load_source_file,
         _normalize_status,
         load_orchestrator_config,
+    )
+    from accounts import (  # type: ignore
+        AccountRepository,
+        account_to_safe_dict,
+        mask_secret,
     )
     from deployment import HuggingFaceService, NotebookGenerator  # type: ignore
     from kaggle_auth import KaggleService, KaggleSessionManager  # type: ignore
@@ -95,6 +107,8 @@ class Orchestrator:
 
     def __init__(self):
         self.config: Optional[OrchestratorConfig] = None
+        self.runtime_settings: OrchestratorRuntimeSettings = OrchestratorRuntimeSettings()
+        self.account_repo: AccountRepository = AccountRepository()
         self.accounts: Dict[str, AccountState] = {}
         self.deployments: Dict[str, DeploymentState] = {}
         self.websocket = WebSocketManager()
@@ -109,22 +123,161 @@ class Orchestrator:
         self.last_scheduled_kill_date: Optional[str] = None
 
     def save_state(self):
-        """Helper to save orchestrator state including accounts, deployments, and settings."""
+        """Helper to save orchestrator state including accounts, deployments, and runtime settings."""
         self.state.save(
             self.accounts,
             self.deployments,
             settings={
                 "scheduled_auto_kill_enabled": self.scheduled_auto_kill_enabled,
                 "scheduled_auto_kill_time": self.scheduled_auto_kill_time,
+                "runtime_settings": asdict(self.runtime_settings),
             }
         )
-        # Also persist deployments to Redis if available
+        # Also persist deployments and settings to Redis if available
         if self.sessions.redis and self.sessions.redis.available:
             for dep_id, deployment in self.deployments.items():
                 try:
                     self.sessions.redis.save_deployment(dep_id, asdict(deployment))
                 except Exception as e:
                     logger.warning(f"Failed to save deployment {dep_id} to Redis: {e}")
+            try:
+                self.sessions.redis.set_json(
+                    "orchestrator:config:settings",
+                    asdict(self.runtime_settings),
+                    ttl=None
+                )
+            except Exception as e:
+                logger.warning(f"Failed to save runtime settings to Redis: {e}")
+
+    async def add_account(self, account_data: dict) -> AccountState:
+        """Add a new account to the manager and save."""
+        new_acc = self.account_repo.add_account(account_data, self.accounts)
+        self.save_state()
+        await self.websocket.broadcast({
+            "event": "account_added",
+            "account": account_to_safe_dict(new_acc),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+        return new_acc
+
+    async def update_account(self, account_id: str, update_data: dict) -> AccountState:
+        """Update account credentials/status and save."""
+        updated_acc = self.account_repo.update_account(account_id, update_data, self.accounts)
+        self.save_state()
+        await self.websocket.broadcast({
+            "event": "account_updated",
+            "account": account_to_safe_dict(updated_acc),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+        return updated_acc
+
+    async def delete_account(self, account_id: str) -> bool:
+        """Delete account from manager and save."""
+        res = self.account_repo.delete_account(account_id, self.accounts, self.deployments)
+        self.save_state()
+        await self.websocket.broadcast({
+            "event": "account_deleted",
+            "account_id": account_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+        return res
+
+    def get_runtime_settings_dict(self) -> dict:
+        """Return safe representation of orchestrator runtime settings."""
+        has_hf_token = bool(self.runtime_settings.hf_token and self.runtime_settings.hf_token.strip())
+        masked_hf = mask_secret(self.runtime_settings.hf_token, 5, 4) if has_hf_token else ""
+
+        return {
+            "general": {
+                "session_limit_hours": self.runtime_settings.session_limit_hours,
+                "max_deployment_age_hours": self.runtime_settings.max_deployment_age_hours,
+                "completed_deployment_retention_days": self.runtime_settings.completed_deployment_retention_days,
+            },
+            "deployment": {
+                "machine_shape": self.runtime_settings.machine_shape,
+                "enable_tpu": self.runtime_settings.enable_tpu,
+                "deployment_status_check_interval_seconds": self.runtime_settings.deployment_status_check_interval_seconds,
+                "deployment_reconcile_interval_seconds": self.runtime_settings.deployment_reconcile_interval_seconds,
+            },
+            "quotas": {
+                "quota_refresh_interval_minutes": self.runtime_settings.quota_refresh_interval_minutes,
+            },
+            "authentication": {
+                "hf_token_configured": has_hf_token,
+                "hf_token_masked": masked_hf,
+            },
+            "scheduler": {
+                "scheduled_auto_kill_enabled": self.scheduled_auto_kill_enabled,
+                "scheduled_auto_kill_time": self.scheduled_auto_kill_time,
+                "timezone": "Asia/Kolkata (IST)",
+            },
+            "logging": {
+                "level": self.runtime_settings.logging_level,
+            },
+            "_bootstrap": {
+                "proxy_url": self.config.proxy_url if self.config else "",
+                "proxy_shared_secret_configured": bool(self.config and self.config.proxy_shared_secret),
+                "orchestrator_api_shared_secret_configured": bool(self.config and self.config.orchestrator_api_shared_secret),
+                "orchestrator_port": self.config.orchestrator_port if self.config else 5000,
+                "redis_url_configured": bool(self.config and self.config.redis_url),
+                "redis_available": bool(self.sessions.redis and self.sessions.redis.available),
+            },
+        }
+
+    async def update_runtime_settings(self, settings_update: dict) -> dict:
+        """Update and hot-reload orchestrator runtime settings."""
+        # Unpack nested structures if passed under category keys
+        flat_updates = {}
+        for k, v in settings_update.items():
+            if isinstance(v, dict) and k in ("general", "deployment", "quotas", "authentication", "scheduler", "logging"):
+                flat_updates.update(v)
+            else:
+                flat_updates[k] = v
+
+        for k, v in flat_updates.items():
+            if hasattr(self.runtime_settings, k) and v is not None:
+                curr = getattr(self.runtime_settings, k)
+                if isinstance(curr, bool):
+                    setattr(self.runtime_settings, k, bool(v))
+                elif isinstance(curr, int):
+                    setattr(self.runtime_settings, k, int(v))
+                elif isinstance(curr, float):
+                    setattr(self.runtime_settings, k, float(v))
+                else:
+                    setattr(self.runtime_settings, k, str(v))
+
+        # Hot-reload components
+        if "hf_token" in flat_updates:
+            token = flat_updates["hf_token"]
+            if token and token != "__UNCHANGED__" and "••••" not in str(token):
+                self.runtime_settings.hf_token = str(token)
+                if self.config:
+                    self.config.hf_token = str(token)
+                self.hf = HuggingFaceService(self.runtime_settings.hf_token)
+            elif token == "":
+                self.runtime_settings.hf_token = None
+                if self.config:
+                    self.config.hf_token = None
+                self.hf = HuggingFaceService(None)
+
+        if "machine_shape" in flat_updates and self.config:
+            self.config.machine_shape = self.runtime_settings.machine_shape
+        if "enable_tpu" in flat_updates and self.config:
+            self.config.enable_tpu = self.runtime_settings.enable_tpu
+        if "scheduled_auto_kill_enabled" in flat_updates:
+            self.scheduled_auto_kill_enabled = self.runtime_settings.scheduled_auto_kill_enabled
+        if "scheduled_auto_kill_time" in flat_updates:
+            self.scheduled_auto_kill_time = self.runtime_settings.scheduled_auto_kill_time
+
+        self.save_state()
+
+        await self.websocket.broadcast({
+            "event": "settings_updated",
+            "settings": self.get_runtime_settings_dict(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+        return self.get_runtime_settings_dict()
 
     def _load_config(self) -> OrchestratorConfig:
         """Loads configuration via config module."""
@@ -194,44 +347,83 @@ class Orchestrator:
                     "payload. Refusing to start with the API unauthenticated."
                 )
 
-            self.generator = self._build_notebook_generator()
-            self.hf = HuggingFaceService(self.config.hf_token)
+            # 1. Initialize Redis connection early
+            self.sessions.redis = RedisStore(self.config.redis_url)
+            self.account_repo = AccountRepository(self.sessions.redis)
+            if self.sessions.redis.available:
+                logger.info("Redis persistence enabled for Kaggle sessions, quotas, and accounts.")
+            else:
+                logger.info(
+                    "No usable redis_url configured (or Redis offline); running with in-memory / local state persistence."
+                )
 
+            # 2. Load saved state from local disk
             logger.info("Loading saved state...")
             accounts, deployments, settings = self.state.load()
-            self.accounts = accounts
             self.deployments = deployments
-            self.scheduled_auto_kill_enabled = bool(settings.get("scheduled_auto_kill_enabled", False))
-            self.scheduled_auto_kill_time = str(settings.get("scheduled_auto_kill_time", "03:00"))
 
-            logger.info("Initializing accounts...")
-            for account_config in self.config.accounts:
-                account_id = account_config.get("kaggle_username")
+            # 3. Initialize runtime settings (Redis -> local state -> config defaults)
+            persisted_runtime_settings = None
+            if self.sessions.redis and self.sessions.redis.available:
+                try:
+                    persisted_runtime_settings = self.sessions.redis.get_json("orchestrator:config:settings")
+                except Exception as e:
+                    logger.warning(f"Failed to load settings from Redis: {e}")
 
-                if account_id not in self.accounts:
-                    self.accounts[account_id] = AccountState(
-                        account_id=account_id,
-                        username=account_config.get("username"),
-                        password=account_config.get("password"),
-                        kaggle_username=account_config.get("kaggle_username"),
-                        kaggle_api_token=account_config.get("kaggle_api_token", ""),
-                        gpu_quota_total_seconds=0,
-                        gpu_quota_used_seconds=0,
-                        gpu_quota_remaining_seconds=0,
-                        gpu_quota_refresh_time="",
-                        last_quota_update=0,
-                    )
-                else:
-                    existing = self.accounts[account_id]
-                    existing.username = account_config.get("username", existing.username)
-                    existing.password = account_config.get("password", existing.password)
-                    existing.kaggle_username = account_config.get("kaggle_username", existing.kaggle_username)
-                    existing.kaggle_api_token = account_config.get("kaggle_api_token", existing.kaggle_api_token)
+            if not persisted_runtime_settings and isinstance(settings.get("runtime_settings"), dict):
+                persisted_runtime_settings = settings["runtime_settings"]
 
-                token = self.accounts[account_id].kaggle_api_token
+            # Initialize baseline runtime settings
+            self.runtime_settings = OrchestratorRuntimeSettings(
+                hf_token=self.config.hf_token,
+                quota_refresh_interval_minutes=float(self.config.quota_refresh_interval_minutes),
+                deployment_status_check_interval_seconds=int(self.config.deployment_status_check_interval_seconds),
+                deployment_reconcile_interval_seconds=int(self.config.deployment_reconcile_interval_seconds),
+                machine_shape=self.config.machine_shape,
+                enable_tpu=bool(self.config.enable_tpu),
+                max_deployment_age_hours=float(self.config.max_deployment_age_hours),
+                completed_deployment_retention_days=float(self.config.completed_deployment_retention_days),
+                scheduled_auto_kill_enabled=bool(settings.get("scheduled_auto_kill_enabled", self.config.scheduled_auto_kill_enabled)),
+                scheduled_auto_kill_time=str(settings.get("scheduled_auto_kill_time", self.config.scheduled_auto_kill_time)),
+                session_limit_hours=float(self.config.session_limit_hours),
+                logging_level=str(self.config.logging_level),
+            )
+
+            # Apply persisted runtime settings overlay if present
+            if persisted_runtime_settings and isinstance(persisted_runtime_settings, dict):
+                for k, v in persisted_runtime_settings.items():
+                    if hasattr(self.runtime_settings, k) and v is not None:
+                        curr = getattr(self.runtime_settings, k)
+                        if isinstance(curr, bool):
+                            setattr(self.runtime_settings, k, bool(v))
+                        elif isinstance(curr, int):
+                            setattr(self.runtime_settings, k, int(v))
+                        elif isinstance(curr, float):
+                            setattr(self.runtime_settings, k, float(v))
+                        else:
+                            setattr(self.runtime_settings, k, str(v))
+
+            self.scheduled_auto_kill_enabled = self.runtime_settings.scheduled_auto_kill_enabled
+            self.scheduled_auto_kill_time = self.runtime_settings.scheduled_auto_kill_time
+            self.config.machine_shape = self.runtime_settings.machine_shape
+            self.config.enable_tpu = self.runtime_settings.enable_tpu
+            self.config.hf_token = self.runtime_settings.hf_token
+
+            self.generator = self._build_notebook_generator()
+            self.hf = HuggingFaceService(self.runtime_settings.hf_token)
+
+            # 4. Restore accounts from Redis (or migrate legacy config if Redis has none, or fallback to saved accounts)
+            logger.info("Restoring accounts from runtime repository...")
+            self.accounts = self.account_repo.restore_and_sync(
+                fallback_accounts=accounts,
+                legacy_accounts_config=self.config.accounts
+            )
+
+            for account_id, account in self.accounts.items():
+                token = account.kaggle_api_token
                 if not token:
                     logger.warning(
-                        f"Account {account_id} has no kaggle_api_token set in config. "
+                        f"Account {account_id} has no kaggle_api_token set. "
                         f"Kernel push/status calls will fail until it's added."
                     )
                 elif not token.startswith("KGAT_"):
@@ -240,67 +432,26 @@ class Orchestrator:
                         f"and may not authenticate correctly."
                     )
 
-            self.sessions.redis = RedisStore(self.config.redis_url)
-            if self.sessions.redis.available:
-                logger.info("Redis persistence enabled for Kaggle sessions and quota snapshots.")
-                account_creds_payload = [
-                    {
-                        "account_id": acc.account_id,
-                        "username": acc.username,
-                        "password": acc.password,
-                        "kaggle_username": acc.kaggle_username,
-                        "kaggle_api_token": acc.kaggle_api_token,
-                    }
-                    for acc in self.accounts.values()
-                ]
-                self.sessions.redis.save_account_creds(account_creds_payload)
-                logger.info(
-                    f"Seeded 'account_creds' key into Redis ({len(account_creds_payload)} account(s))."
-                )
-            else:
-                logger.info(
-                    "No usable redis_url configured; running with in-memory sessions only "
-                    "(startup login per restart)."
-                )
+            self.save_state()
 
             redis_loaded = self.sessions.load_sessions_from_redis(set(self.accounts.keys()))
             missing = set(self.accounts.keys()) - redis_loaded
-            logged_in: Set[str] = set()
             if missing:
-                logger.info(
-                    f"Logging into {len(missing)} Kaggle account(s) headlessly (no "
-                    f"Redis session for them: {sorted(missing)})..."
+                fallback_loaded = self.sessions.load_fallback_for_missing(missing)
+                missing = missing - fallback_loaded
+
+            if missing:
+                logger.warning(
+                    f"{len(missing)} account(s) have no cached session: {sorted(missing)}. "
+                    f"Session login in orchestrator is disabled; please seed sessions via generate_kaggle_sessions_redis.py."
                 )
-                logged_in = self.sessions.login_all_accounts(
-                    [self.accounts[a] for a in missing]
-                )
-                logger.info(
-                    f"Startup login: {len(logged_in)}/{len(missing)} of the missing "
-                    f"account(s) succeeded directly."
-                )
+                for missing_acc in missing:
+                    self.sessions._mark_expired(missing_acc, "No cached session found on startup")
             else:
                 logger.info(
-                    f"All {len(self.accounts)} account session(s) restored from Redis; "
+                    f"All {len(self.accounts)} account session(s) restored from storage/fallback; "
                     f"no startup login needed."
                 )
-
-            still_missing = missing - logged_in
-            if still_missing:
-                logger.info(
-                    f"Attempting {SESSIONS_ENV_VAR}/fallback-file session for "
-                    f"{len(still_missing)} account(s) that failed startup login: "
-                    f"{sorted(still_missing)}"
-                )
-                self.sessions.load_fallback_for_missing(still_missing)
-
-            for account_id in self.accounts:
-                if not self.sessions.has_session(account_id):
-                    logger.warning(
-                        f"Account {account_id} has no Kaggle session at all (no Redis "
-                        f"entry, startup login failed, and no fallback entry exists); "
-                        f"quota refresh will be skipped for this account until the "
-                        f"next reauth attempt or a fallback session is provided."
-                    )
 
             self._load_quotas_from_redis()
 
@@ -320,12 +471,8 @@ class Orchestrator:
                             logger.warning(f"Failed to load deployment {dep_id} from Redis: {e}")
                     logger.info(f"Loaded {len(self.deployments)} deployment(s) from Redis.")
 
-            logger.info("Starting background tasks (lazy quota refresh & deployment reconciliation)...")
-            task1 = asyncio.create_task(self.quota_refresh_loop())
-            task2 = asyncio.create_task(self.deployment_status_loop())
-            task3 = asyncio.create_task(self.deployment_reconcile_loop())
-            asyncio.create_task(self._lazy_refresh_quotas())
-            self.background_tasks = [task1, task2, task3]
+            logger.info("Starting background tasks (lazy quota refresh, reconciliation & accounts_seeded monitor)...")
+            self.start_background_tasks()
 
             logger.info(f"Orchestrator started (lazy): {len(self.accounts)} accounts, "
                        f"{len(self.deployments)} deployments loaded from Redis")
@@ -334,8 +481,22 @@ class Orchestrator:
             logger.error(f"Startup failed: {e}")
             raise
 
+    def start_background_tasks(self):
+        """Starts background tasks for quota refresh, status check, reconcile, and Redis seed monitoring."""
+        task1 = asyncio.create_task(self.quota_refresh_loop())
+        task2 = asyncio.create_task(self.deployment_status_loop())
+        task3 = asyncio.create_task(self.deployment_reconcile_loop())
+        task4 = asyncio.create_task(self._accounts_seeded_monitor_loop())
+        asyncio.create_task(self._lazy_refresh_quotas())
+        self.background_tasks = [task1, task2, task3, task4]
+
     async def shutdown(self):
-        """Cleanup on process shutdown (closes the shared Playwright driver, if started)."""
+        """Cleanup on process shutdown (closes background tasks, sessions, Redis)."""
+        for task in self.background_tasks:
+            if not task.done():
+                task.cancel()
+        if self.background_tasks:
+            await asyncio.gather(*self.background_tasks, return_exceptions=True)
         try:
             self.sessions.close()
         except Exception as e:
@@ -527,6 +688,25 @@ class Orchestrator:
         async def _refresh_single(account: AccountState):
             account_id = account.account_id
             try:
+                if not manual_refresh:
+                    snap = self.sessions.get_status_snapshot(account_id)
+                    if snap.get("status") == "SESSION_EXPIRED" or not self.sessions.has_session(account_id):
+                        reloaded = False
+                        if self.sessions.redis and self.sessions.redis.available:
+                            reloaded = self.sessions.reload_session_from_sources(account_id)
+                        snap = self.sessions.get_status_snapshot(account_id)
+                        if not reloaded and (snap.get("status") == "SESSION_EXPIRED" or not self.sessions.has_session(account_id)):
+                            logger.info(
+                                f"Skipping background quota refresh for {account_id}: "
+                                f"session is missing or expired (status={snap.get('status')}). Login is disabled."
+                            )
+                            account.session_status = snap.get("status", "unknown")
+                            account.session_last_verified = snap.get("last_verified")
+                            account.session_next_reauth_after = snap.get("next_reauth_after")
+                            account.session_last_auth_failure = snap.get("last_auth_failure")
+                            results_map[account_id] = False
+                            return
+
                 result = await self.kaggle.refresh_quota(
                     account,
                     force_login=force_login,
@@ -598,27 +778,66 @@ class Orchestrator:
         except Exception as e:
             logger.error(f"Lazy quota refresh error: {e}")
 
-    async def quota_refresh_loop(self):
-        """Background task: refresh quotas periodically."""
-        interval = (self.config.quota_refresh_interval_minutes * 60) if self.config else 600
-
+    async def _accounts_seeded_monitor_loop(self):
+        """
+        Background task: monitors Redis key 'accounts_seeded' every 2 to 3 seconds.
+        When set to true, reloads sessions, refreshes quotas, resets the flag,
+        and broadcasts updates over WebSocket.
+        """
         while True:
             try:
+                await asyncio.sleep(2.5)
+                if self.sessions.redis and self.sessions.redis.available:
+                    raw_val = self.sessions.redis.get("accounts_seeded")
+                    is_seeded = False
+                    if raw_val is not None:
+                        val_str = str(raw_val).strip().lower()
+                        is_seeded = val_str in ("true", "1", "yes")
+
+                    if is_seeded:
+                        logger.info("[ACCOUNTS_SEEDED] Detected accounts_seeded flag in Redis. Reloading sessions and quotas...")
+                        # Reload sessions for all accounts from Redis
+                        self.sessions.load_sessions_from_redis(set(self.accounts.keys()))
+
+                        # Reload all accounts quotas
+                        await self.refresh_quotas(manual_refresh=True)
+                        self.save_state()
+
+                        # Reset the flag in Redis so it triggers only once per seed event
+                        self.sessions.redis.set("accounts_seeded", "false")
+
+                        # Broadcast account and quota updates over WebSocket
+                        await self.websocket.broadcast({
+                            "event": "accounts_updated",
+                            "accounts": [account_to_safe_dict(acc) for acc in self.accounts.values()],
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        })
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in _accounts_seeded_monitor_loop: {e}")
+
+    async def quota_refresh_loop(self):
+        """Background task: refresh quotas periodically."""
+        while True:
+            try:
+                interval = (self.runtime_settings.quota_refresh_interval_minutes * 60) if self.runtime_settings else 600
                 await asyncio.sleep(interval)
                 await self.refresh_quotas()
-                self.state.save(self.accounts, self.deployments)
+                self.save_state()
+            except asyncio.CancelledError:
+                break
             except Exception as e:
                 logger.error(f"Quota refresh loop error: {e}")
 
     async def deployment_reconcile_loop(self):
         """Background task: re-check every account's live Kaggle kernels on schedule."""
-        interval = self.config.deployment_reconcile_interval_seconds if self.config else 300
-        if interval <= 0:
-            logger.info("Deployment reconcile loop disabled (interval <= 0).")
-            return
-
         while True:
             try:
+                interval = self.runtime_settings.deployment_reconcile_interval_seconds if self.runtime_settings else 300
+                if interval <= 0:
+                    await asyncio.sleep(30)
+                    continue
                 await asyncio.sleep(interval)
 
                 changed = 0
@@ -647,8 +866,8 @@ class Orchestrator:
     def _purge_stale_deployment_records(self) -> None:
         """Remove finished deployment records from self.deployments that exceed retention days."""
         retention_days = (
-            self.config.completed_deployment_retention_days
-            if self.config else 10.0
+            self.runtime_settings.completed_deployment_retention_days
+            if self.runtime_settings else 10.0
         )
         if retention_days is None or retention_days <= 0:
             return
@@ -691,7 +910,7 @@ class Orchestrator:
 
     async def _cleanup_expired_deployments(self):
         """Auto-clears any deployment older than max_deployment_age_hours."""
-        max_age_hours = self.config.max_deployment_age_hours if self.config else 24.0
+        max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 24.0
         if max_age_hours is None or max_age_hours <= 0:
             return
 
@@ -731,10 +950,9 @@ class Orchestrator:
 
     async def deployment_status_loop(self):
         """Background task: poll deployment status periodically and handle failover/expiration."""
-        interval = self.config.deployment_status_check_interval_seconds if self.config else 30
-
         while True:
             try:
+                interval = self.runtime_settings.deployment_status_check_interval_seconds if self.runtime_settings else 30
                 await asyncio.sleep(interval)
 
                 for deployment in list(self.deployments.values()):

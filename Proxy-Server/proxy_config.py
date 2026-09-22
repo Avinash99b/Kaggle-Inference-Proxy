@@ -31,13 +31,10 @@ from starlette import status
 
 CONFIG_PATH = os.environ.get("PROXY_CONFIG_PATH", "proxy_server_config.json")
 CONFIG_ENV_VAR = "PROXY_SERVER_CONFIG"
+PROXY_SETTINGS_PATH = os.environ.get("PROXY_SETTINGS_PATH", "proxy_settings.json")
 
-DEFAULT_CONFIG: Dict[str, Any] = {
-    "host": "0.0.0.0",
-    "port": 8000,
+DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "client_api_keys": ["sk-your-api-key-here"],
-    "worker_shared_secret": "change-me-worker-secret",
-    "orchestrator_api_shared_secret": "",
     "max_queue_size_per_worker": 100,
     "request_timeout_seconds": 300,
     "long_poll_timeout_seconds": 40,
@@ -47,11 +44,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auth_timestamp_skew_seconds": 300,
     "client_disconnect_check_interval_seconds": 1.0,
     "stream_ping_interval_seconds": 1.0,
-    # How long a streaming job's SSE generator can go with no successful
-    # ping/token write before watchdog_loop treats its driving coroutine
-    # as wedged and force-fails the job directly (see watchdog_loop).
-    # Deliberately much shorter than request_timeout_seconds -- this
-    # catches a stuck writer within seconds/tens-of-seconds, not minutes.
     "stalled_stream_grace_seconds": 15,
     "websocket": {
         "heartbeat_interval_seconds": 20,
@@ -77,6 +69,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": True,
         "allow_origins": ["*"],
     },
+}
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "worker_shared_secret": "change-me-worker-secret",
+    "orchestrator_api_shared_secret": "",
+    **DEFAULT_RUNTIME_SETTINGS,
 }
 
 
@@ -124,34 +124,107 @@ def load_config_from_env(var_name: str, defaults: dict) -> Optional[dict]:
     return _merge_config(defaults, parsed)
 
 
+def _load_persisted_settings(path: str) -> dict:
+    """Loads runtime settings from persistent JSON file if it exists."""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"[proxy_server_multi] Warning: Failed to read {path}: {e}")
+    return {}
+
+
 def load_or_create_config(path: str, defaults: dict) -> dict:
     """Load config with the following precedence:
 
     1. PROXY_SERVER_CONFIG env var (base64-encoded JSON) if set -- no file
        is read or written in this case.
     2. JSON config file at `path`, backfilling any missing keys from
-       `defaults` without clobbering user edits.
-    3. If neither is present, write out a default config file to `path` and
-       use the defaults, same as before.
+       persisted runtime settings and `defaults` without clobbering user edits.
+    3. If neither is present, write out a default bootstrap config file to `path` and
+       use the defaults.
     """
-    from_env = load_config_from_env(CONFIG_ENV_VAR, defaults)
+    persisted_settings = _load_persisted_settings(PROXY_SETTINGS_PATH)
+    base_defaults = _merge_config(defaults, persisted_settings)
+
+    from_env = load_config_from_env(CONFIG_ENV_VAR, base_defaults)
     if from_env is not None:
         return from_env
 
     if not os.path.exists(path):
-        with open(path, "w") as f:
-            json.dump(defaults, f, indent=2)
-        print(f"[proxy_server_multi] No config found at '{path}' and "
-              f"${CONFIG_ENV_VAR} is not set. A default config has been "
-              f"created. Please review/edit it (API keys, secrets, ports) "
-              f"before exposing this server publicly.")
-        return json.loads(json.dumps(defaults))
+        # Write minimal bootstrap config template if no file exists
+        minimal_bootstrap = {
+            "host": "0.0.0.0",
+            "port": 8000,
+            "worker_shared_secret": "change-me-worker-secret",
+            "orchestrator_api_shared_secret": "",
+        }
+        try:
+            with open(path, "w") as f:
+                json.dump(minimal_bootstrap, f, indent=2)
+            print(f"[proxy_server_multi] Created minimal bootstrap config at '{path}'.")
+        except Exception:
+            pass
+        return json.loads(json.dumps(base_defaults))
+
     with open(path, "r") as f:
         cfg = json.load(f)
-    return _merge_config(defaults, cfg)
+    return _merge_config(base_defaults, cfg)
 
 
 CONFIG = load_or_create_config(CONFIG_PATH, DEFAULT_CONFIG)
+
+
+def get_proxy_runtime_settings() -> dict:
+    """Return dictionary of current proxy runtime settings (safe for UI/API)."""
+    settings = {}
+    for k, v in DEFAULT_RUNTIME_SETTINGS.items():
+        val = CONFIG.get(k)
+        if isinstance(v, dict) and isinstance(val, dict):
+            settings[k] = {**v, **val}
+        elif val is not None:
+            settings[k] = val
+        else:
+            settings[k] = v
+
+    settings["_bootstrap"] = {
+        "host": CONFIG.get("host", "0.0.0.0"),
+        "port": CONFIG.get("port", 8000),
+        "worker_secret_configured": bool(CONFIG.get("worker_shared_secret")),
+        "orchestrator_secret_configured": bool(CONFIG.get("orchestrator_api_shared_secret")),
+    }
+    return settings
+
+
+def save_proxy_runtime_settings(settings: dict, path: str = PROXY_SETTINGS_PATH) -> dict:
+    """Save runtime settings to proxy_settings.json and hot-reload in CONFIG."""
+    global CONFIG
+    # Deep merge into CONFIG
+    merged = _merge_config(CONFIG, settings)
+    CONFIG.clear()
+    CONFIG.update(merged)
+
+    # Persist runtime settings
+    try:
+        to_save = {}
+        for k in DEFAULT_RUNTIME_SETTINGS:
+            if k in CONFIG:
+                to_save[k] = CONFIG[k]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(to_save, f, indent=2)
+        logger.info(f"Saved proxy runtime settings to {path}")
+    except Exception as e:
+        logger.warning(f"Failed to save proxy runtime settings to {path}: {e}")
+
+    # Hot reload logging level if present
+    if "logging" in settings and isinstance(settings["logging"], dict):
+        lvl_name = settings["logging"].get("level")
+        if lvl_name:
+            lvl = getattr(logging, str(lvl_name).upper(), logging.INFO)
+            logger.setLevel(lvl)
+
+    return get_proxy_runtime_settings()
 
 
 # --------------------------------------------------------------------------- #

@@ -1,0 +1,7 @@
+{
+  "proxy_url": "http://127.0.0.1:8000",
+  "proxy_shared_secret": "change-me-worker-secret",
+  "orchestrator_api_shared_secret": "change-me-orchestrator-secret",
+  "orchestrator_port": 5000,
+  "redis_url": "redis://127.0.0.1:6379/0"
+}

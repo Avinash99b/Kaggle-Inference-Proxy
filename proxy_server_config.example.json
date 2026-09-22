@@ -1,0 +1,6 @@
+{
+  "host": "0.0.0.0",
+  "port": 8000,
+  "worker_shared_secret": "change-me-worker-secret",
+  "orchestrator_api_shared_secret": "change-me-orchestrator-secret"
+}

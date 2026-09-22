@@ -2,6 +2,74 @@
 
 Public-facing OpenAI-compatible API gateway and router for Kaggle-hosted LLM/VLM inference workers.
 
+## Minimal Bootstrap & GUI-Managed Runtime Configuration
+
+The Proxy Server adheres to the **minimal bootstrap configuration + runtime configuration** model:
+
+1. **Bootstrap Configuration:** Only the host/port binding, worker shared secret, and proxy admin shared secret are required in the static bootstrap config.
+2. **Persistent Runtime Settings:** Operational parameters (API keys, timeouts, WebSocket ping rates, retry attempts, CORS origins, logging options) are managed dynamically through the Orchestrator/Proxy Settings interface or REST API and persisted in `proxy_settings.json`.
+3. **Hot-Reload Support:** Settings changes are applied immediately to in-flight routing and worker management without restarting the proxy process.
+
+### 1. Minimal Bootstrap Configuration
+
+A minimal `proxy_server_config.json` requires only:
+
+```json
+{
+  "host": "0.0.0.0",
+  "port": 8000,
+  "proxy_shared_secret": "your-proxy-shared-secret",
+  "worker_shared_secret": "your-worker-shared-secret"
+}
+```
+
+- `host`: Bind address (default `0.0.0.0`).
+- `port`: Port to listen on (default `8000`).
+- `proxy_shared_secret`: Secret for administrative and operator access (CORS settings, `/dashboard`, `/kill-all`, `/api/settings`).
+- `worker_shared_secret`: Secret for HMAC authentication of connected Kaggle workers.
+
+### 2. Runtime Settings & Persistence
+
+All operational parameters are stored in `proxy_settings.json` (configurable via `PROXY_SETTINGS_PATH`):
+
+- **API Keys:** Authorized client API keys (`client_api_keys`).
+- **Timeouts & Deadlines:**
+  - `request_timeout_seconds`: Client request execution deadline (default `1800.0`).
+  - `worker_heartbeat_timeout_seconds`: Inactivity timeout before a worker is marked offline (default `90.0`).
+  - `reconnect_grace_seconds`: Grace period for disconnected workers before jobs are requeued (default `90.0`).
+  - `stalled_stream_timeout_seconds`: Maximum gap between SSE tokens (default `60.0`).
+  - `worker_job_delivery_timeout_seconds`: Time allowed for a worker to acknowledge job dispatch (default `30.0`).
+- **Retries:** `max_job_retries` (default `2`).
+- **WebSocket & Keepalive:**
+  - `ws_ping_interval_seconds`: Ping frequency to workers (default `20.0`).
+  - `ws_ping_timeout_seconds`: Ping reply timeout (default `20.0`).
+  - `sse_ping_interval_seconds`: SSE ping interval to client (default `15.0`).
+- **CORS & Logging:**
+  - `cors_origins`: Allowed CORS origins (e.g. `["*"]`).
+  - `log_level`: Python logging level (`INFO`, `DEBUG`, etc.).
+  - `proxy_logs_keep_entries`: Number of request logs retained on disk.
+
+### 3. Settings API Endpoints
+
+- `GET /api/settings` — Returns current runtime settings (secrets/keys masked). Requires admin secret.
+- `PUT /api/settings` — Updates runtime settings, persists them to disk, and hot-reloads the active configuration without restarting. Requires admin secret.
+
+### 4. Hot-Reload vs Restart Required
+
+| Setting | Hot-Reloadable | Requires Restart |
+| :--- | :---: | :---: |
+| Client API keys | **Yes** | No |
+| Timeouts (request, heartbeat, stalled stream, reconnect) | **Yes** | No |
+| Retries (`max_job_retries`) | **Yes** | No |
+| WebSocket & SSE ping intervals | **Yes** | No |
+| CORS origins | **Yes** | No |
+| Log level & logging limits | **Yes** | No |
+| Host / Bind Port | No | **Yes** (Bootstrap) |
+| Proxy shared secret | No | **Yes** (Bootstrap) |
+| Worker shared secret | No | **Yes** (Bootstrap) |
+
+---
+
 ## Architecture & Module Layout
 
 The proxy server is modularized into clean, single-responsibility, strongly-typed components:
@@ -9,96 +77,15 @@ The proxy server is modularized into clean, single-responsibility, strongly-type
 ```
 Proxy-Server/
 ├── __init__.py          # Package exports and public interface
-├── config.py            # Configuration models, loading, constants, logging, auth, token estimation
+├── config.py            # Bootstrap config models, runtime settings loading, constants, auth helpers
 ├── jobs.py              # Job dataclass, OpenAI response formatters, SSE stream generators, param extractors
 ├── workers.py           # WorkerState, WorkerRegistry, load-balanced routing, worker lifecycle & control commands
 ├── dashboard.py         # Live status HTML rendering & operator dashboard handler (/dashboard)
-├── api.py               # FastAPI routers & endpoints (OpenAI /v1 API, worker WS, worker long-poll, controls)
+├── api.py               # FastAPI routers & endpoints (OpenAI /v1 API, worker WS, worker long-poll, settings API)
 ├── server.py            # FastAPI application factory (create_app), CORS, background watchdog loop
 ├── proxy_server.py      # Bootstrap entrypoint (re-exports symbols for 100% backward compatibility)
-└── README.md            # Architecture and module documentation
+└── README.md            # Architecture and configuration documentation
 ```
-
----
-
-### Module Responsibilities
-
-#### 1. `config.py`
-- **Responsibilities:**
-  - Configuration loading with priority: `PROXY_SERVER_CONFIG` (base64 JSON env var) > `PROXY_CONFIG_PATH` (JSON file) > `DEFAULT_CONFIG`.
-  - Logging setup with custom log formatting and level controls.
-  - Per-model request/response logging persisted to disk (`PROXY_LOGS_FILE`) with token usage accounting.
-  - Authentication helpers:
-    - Client API key validation (`check_client_key`).
-    - Worker HMAC-SHA256 signature verification with timestamp skew tolerance (`verify_worker_auth`, `make_worker_signature`).
-    - Admin/Operator endpoint authentication supporting Bearer token, Basic Auth, query parameter (`?secret=`), and cookie (`require_proxy_shared_secret`).
-  - Rough token estimation (`_estimate_tokens_from_chars`, `_estimate_chat_prompt_tokens`) and context window validation (`_validate_context_fits_or_400`).
-
-#### 2. `jobs.py`
-- **Responsibilities:**
-  - `Job` dataclass tracking full lifecycle state, return-path liveness, cancellation flags, and streaming diagnostic counters.
-  - Response formatting matching OpenAI API schema:
-    - `format_chat_completion` (chat completions with optional tool calls)
-    - `format_text_completion` (text completions)
-    - `format_embeddings_response` (1D and 2D vector outputs)
-    - `to_stream_chat_chunk`, `to_stream_text_chunk`, `fake_sse_stream`
-  - `real_stream_generator`: True token-by-token SSE streaming generator with keepalive pings and multi-layered disconnect detection.
-  - Request parameter extraction and validation:
-    - `extract_tool_call_fields` (`tools`, `tool_choice`, `parallel_tool_calls`)
-    - `normalize_generation_params` (`max_tokens`, `temperature`, `stop`, `reasoning_effort`, etc.)
-    - `affinity_worker_id` (via `X-Worker-Id` header)
-    - `validate_chat_messages` (multimodal vision content block shape validation)
-    - `extract_conversation_id`
-
-#### 3. `workers.py`
-- **Responsibilities:**
-  - `WorkerState`: Tracks individual connected workers, queue depth, in-flight jobs, loaded model, context size (`n_ctx`), pending context reloads, and GPU utilization.
-  - `WorkerRegistry`: Central in-memory registry managing all workers across the fleet:
-    - Scoring & least-busy routing (`score_worker`, `route_request`).
-    - Queue management & job dispatching (`submit_job`, `pop_next_for_delivery`, `wait_next_for_delivery`).
-    - Liveness monitoring (`watch_job_liveness`).
-    - Failure handling, job retry/requeueing, and worker cancellation (`requeue_or_fail`, `cancel_job_on_worker`).
-    - Administrative operations (`kill_all`, `kill_worker`, `set_worker_context`).
-    - Reconnect grace period enforcement and stale worker reaping (`reap_unreconnected_workers`, `prune_dead_workers`).
-  - Worker transport negotiation (`apply_worker_hello`, `replay_pending_worker_controls`).
-
-#### 4. `dashboard.py`
-- **Responsibilities:**
-  - Live HTML status dashboard rendering (`render_dashboard_html`, `handle_dashboard_request`).
-  - Real-time display of connected workers, model assignments, context lengths, GPU VRAM and utilization, in-flight request counts, and queue depth.
-  - Interactive operator controls: per-worker context resize (`Set`), per-worker emergency reset (`Kill`), and global fleet reset (`Kill ALL Workers`).
-  - Live stream diagnostics dialog for deep debugging of active SSE streams and disconnect signals.
-
-#### 5. `api.py`
-- **Responsibilities:**
-  - OpenAI-compatible REST API endpoints:
-    - `POST /v1/chat/completions` (supports multimodal vision and streaming)
-    - `POST /v1/completions`
-    - `POST /v1/embeddings`
-    - `GET /v1/models` & `GET /v1/models/{model_id}`
-  - Operator and health endpoints:
-    - `GET /health`
-    - `GET /kill-all`
-    - `GET /worker/{worker_id}/detail`
-    - `POST /worker/{worker_id}/kill`
-    - `POST /worker/{worker_id}/set-context`
-    - `GET /dashboard`
-    - `GET /api/proxy-logs`
-  - Worker communication channels:
-    - `WebSocket /worker/ws` (preferred push channel with session takeover)
-    - Long-poll fallback endpoints: `POST /worker/register`, `GET /worker/poll`, `POST /worker/result`, `POST /worker/heartbeat`, `POST /worker/deregister`
-
-#### 6. `server.py`
-- **Responsibilities:**
-  - FastAPI application factory (`create_app`) with CORS configuration.
-  - Background watchdog loop (`watchdog_loop`) managing request timeouts, stalled stream detection, heartbeat expiration, and reconnect grace sweeps.
-  - Lifespan management for clean startup and shutdown.
-
-#### 7. `proxy_server.py`
-- **Responsibilities:**
-  - Thin bootstrap entry point starting single-process `uvicorn.run(...)`.
-  - Default `app` instance.
-  - 100% backward-compatible symbol re-exports for existing tests and external consumers.
 
 ---
 

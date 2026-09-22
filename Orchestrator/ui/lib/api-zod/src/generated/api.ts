@@ -31,7 +31,11 @@ export const ListAccountsResponse = zod.object({
   "gpu_quota_remaining_seconds": zod.number(),
   "gpu_quota_refresh_time": zod.string(),
   "last_quota_update": zod.number(),
-  "has_deployment": zod.boolean()
+  "has_deployment": zod.boolean(),
+  "session_status": zod.string().optional(),
+  "session_last_verified": zod.string().nullish(),
+  "session_next_reauth_after": zod.string().nullish(),
+  "session_last_auth_failure": zod.string().nullish()
 }))
 })
 
@@ -186,5 +190,84 @@ export const ListModelFilesResponse = zod.object({
   "repo": zod.string(),
   "files": zod.array(zod.string())
 })
+
+
+/**
+ * @summary Get orchestrator runtime settings
+ */
+export const GetOrchestratorSettingsResponse = zod.record(zod.string(), zod.unknown())
+
+
+/**
+ * @summary Update orchestrator runtime settings
+ */
+export const UpdateOrchestratorSettingsBody = zod.record(zod.string(), zod.unknown())
+
+export const UpdateOrchestratorSettingsResponse = zod.record(zod.string(), zod.unknown())
+
+
+/**
+ * @summary List configured Kaggle accounts
+ */
+export const ListOrchestratorSettingsAccountsResponse = zod.object({
+  "accounts": zod.array(zod.record(zod.string(), zod.unknown()))
+})
+
+
+/**
+ * @summary Add a new Kaggle account
+ */
+export const CreateOrchestratorSettingsAccountBody = zod.object({
+  "account_id": zod.string().optional(),
+  "username": zod.string(),
+  "password": zod.string().optional(),
+  "kaggle_username": zod.string().optional(),
+  "kaggle_api_token": zod.string().optional(),
+  "enabled": zod.boolean().optional()
+})
+
+export const CreateOrchestratorSettingsAccountResponse = zod.record(zod.string(), zod.unknown())
+
+
+/**
+ * @summary Update account credentials or status
+ */
+export const UpdateOrchestratorSettingsAccountParams = zod.object({
+  "accountId": zod.coerce.string()
+})
+
+export const UpdateOrchestratorSettingsAccountBody = zod.object({
+  "username": zod.string().optional(),
+  "password": zod.string().optional(),
+  "kaggle_username": zod.string().optional(),
+  "kaggle_api_token": zod.string().optional(),
+  "enabled": zod.boolean().optional()
+})
+
+export const UpdateOrchestratorSettingsAccountResponse = zod.record(zod.string(), zod.unknown())
+
+
+/**
+ * @summary Delete an account
+ */
+export const DeleteOrchestratorSettingsAccountParams = zod.object({
+  "accountId": zod.coerce.string()
+})
+
+export const DeleteOrchestratorSettingsAccountResponse = zod.record(zod.string(), zod.unknown())
+
+
+/**
+ * @summary Get proxy server runtime settings
+ */
+export const GetProxySettingsResponse = zod.record(zod.string(), zod.unknown())
+
+
+/**
+ * @summary Update proxy server runtime settings
+ */
+export const UpdateProxySettingsBody = zod.record(zod.string(), zod.unknown())
+
+export const UpdateProxySettingsResponse = zod.record(zod.string(), zod.unknown())
 
 

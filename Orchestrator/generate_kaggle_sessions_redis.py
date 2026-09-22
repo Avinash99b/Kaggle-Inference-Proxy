@@ -232,59 +232,38 @@ def parse_args():
     return parser.parse_args()
 
 
-def load_creds_from_redis(redis_client: Redis) -> List[dict]:
-    """Reads 'account_creds' key from Redis."""
-    try:
-        raw = redis_client.get("account_creds")
-        if raw:
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return data
-            elif isinstance(data, dict):
-                return list(data.values())
-    except Exception as e:
-        print(f"Warning: Failed to read 'account_creds' from Redis: {e}", file=sys.stderr)
-    return []
-
-
-def load_creds_fallback(config_file: Optional[str], config_env: str) -> List[dict]:
-    """Fallback to load account credentials from file or environment variable."""
-    payload = None
-    raw_env = os.environ.get(config_env)
-    if raw_env:
+def load_creds_from_redis(redis_client: Redis, key_suffix: str = DEFAULT_KEY_SUFFIX) -> List[dict]:
+    """
+    Checks Redis key f"orchestrator-accounts-{key_suffix}" first, then legacy key "account_creds".
+    Returns the parsed list of account dicts directly from Redis.
+    """
+    primary_key = f"orchestrator-accounts-{key_suffix}"
+    for key in (primary_key, "account_creds"):
         try:
-            decoded = base64.b64decode(raw_env, validate=True).decode("utf-8")
-            payload = json.loads(decoded)
-        except Exception:
-            pass
-
-    if not payload and config_file and os.path.exists(config_file):
-        try:
-            with open(config_file, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-        except Exception:
-            pass
-
-    if not payload and os.path.exists("orchestrator_config.json"):
-        try:
-            with open("orchestrator_config.json", "r", encoding="utf-8") as f:
-                payload = json.load(f)
-        except Exception:
-            pass
-
-    if isinstance(payload, dict) and "accounts" in payload:
-        accounts = payload["accounts"]
-        result = []
-        for acc in accounts:
-            account_id = acc.get("kaggle_username") or acc.get("username")
-            result.append({
-                "account_id": account_id,
-                "username": acc.get("username"),
-                "password": acc.get("password"),
-                "kaggle_username": account_id,
-                "kaggle_api_token": acc.get("kaggle_api_token", ""),
-            })
-        return result
+            raw = redis_client.get(key)
+            if raw:
+                data = json.loads(raw)
+                accounts_list = []
+                if isinstance(data, list):
+                    accounts_list = data
+                elif isinstance(data, dict):
+                    accounts_list = list(data.values())
+                if accounts_list:
+                    print(f"Loaded {len(accounts_list)} account credential(s) from Redis key '{key}'.")
+                    result = []
+                    for acc in accounts_list:
+                        if isinstance(acc, dict):
+                            acc_id = acc.get("account_id") or acc.get("kaggle_username") or acc.get("username")
+                            result.append({
+                                "account_id": acc_id,
+                                "username": acc.get("username"),
+                                "password": acc.get("password"),
+                                "kaggle_username": acc.get("kaggle_username") or acc_id,
+                                "kaggle_api_token": acc.get("kaggle_api_token", ""),
+                            })
+                    return result
+        except Exception as e:
+            print(f"Warning: Failed to read '{key}' from Redis: {e}", file=sys.stderr)
     return []
 
 
@@ -370,15 +349,10 @@ def main():
         print(f"ERROR connecting to Redis: {e}", file=sys.stderr)
         sys.exit(1)
 
-    creds_list = load_creds_from_redis(r)
-    if creds_list:
-        print(f"Loaded {len(creds_list)} account credential(s) from Redis key 'account_creds'.")
-    else:
-        print("Redis key 'account_creds' not found. Falling back to local config files/env...")
-        creds_list = load_creds_fallback(args.config, args.config_env)
-
+    creds_list = load_creds_from_redis(r, args.key_suffix)
     if not creds_list:
-        print("ERROR: Could not find account credentials in Redis or fallback config.", file=sys.stderr)
+        primary_key = f"orchestrator-accounts-{args.key_suffix}"
+        print(f"ERROR: No accounts found in Redis keys '{primary_key}' or 'account_creds'.", file=sys.stderr)
         sys.exit(1)
 
     if args.account:
@@ -429,6 +403,9 @@ def main():
     print("==================================================")
     print(f"SUMMARY: {success_count} succeeded, {fail_count} failed.")
     print("==================================================")
+
+    r.set("accounts_seeded", "true")
+    print("[ACCOUNTS_SEEDED] Successfully set Redis flag 'accounts_seeded=true' to notify orchestrator.")
 
 
 if __name__ == "__main__":

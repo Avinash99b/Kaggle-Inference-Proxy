@@ -213,6 +213,205 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /settings/orchestrator:
+    get:
+      operationId: getOrchestratorSettings
+      tags:
+      - settings
+      summary: Get orchestrator runtime settings
+      responses:
+        '200':
+          description: Orchestrator runtime settings
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      operationId: updateOrchestratorSettings
+      tags:
+      - settings
+      summary: Update orchestrator runtime settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrchestratorSettingsInput'
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /settings/orchestrator/accounts:
+    get:
+      operationId: listOrchestratorSettingsAccounts
+      tags:
+      - settings
+      summary: List configured Kaggle accounts
+      responses:
+        '200':
+          description: List of configured accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accounts:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                required:
+                - accounts
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createOrchestratorSettingsAccount
+      tags:
+      - settings
+      summary: Add a new Kaggle account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrchestratorAccountInput'
+      responses:
+        '200':
+          description: Account created
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          description: Invalid account data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /settings/orchestrator/accounts/{accountId}:
+    put:
+      operationId: updateOrchestratorSettingsAccount
+      tags:
+      - settings
+      summary: Update account credentials or status
+      parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrchestratorAccountUpdateInput'
+      responses:
+        '200':
+          description: Account updated
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteOrchestratorSettingsAccount
+      tags:
+      - settings
+      summary: Delete an account
+      parameters:
+      - name: accountId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Account deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '404':
+          description: Account not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /settings/proxy:
+    get:
+      operationId: getProxySettings
+      tags:
+      - settings
+      summary: Get proxy server runtime settings
+      responses:
+        '200':
+          description: Proxy runtime settings
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '502':
+          description: Proxy unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      operationId: updateProxySettings
+      tags:
+      - settings
+      summary: Update proxy server runtime settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProxySettingsInput'
+      responses:
+        '200':
+          description: Updated proxy settings
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '502':
+          description: Proxy unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     HealthStatus:
@@ -229,6 +428,42 @@ components:
           type: string
       required:
       - error
+    OrchestratorSettingsInput:
+      type: object
+      additionalProperties: true
+    OrchestratorAccountInput:
+      type: object
+      properties:
+        account_id:
+          type: string
+        username:
+          type: string
+        password:
+          type: string
+        kaggle_username:
+          type: string
+        kaggle_api_token:
+          type: string
+        enabled:
+          type: boolean
+      required:
+      - username
+    OrchestratorAccountUpdateInput:
+      type: object
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+        kaggle_username:
+          type: string
+        kaggle_api_token:
+          type: string
+        enabled:
+          type: boolean
+    ProxySettingsInput:
+      type: object
+      additionalProperties: true
     Account:
       type: object
       properties:
@@ -250,6 +485,20 @@ components:
           type: number
         has_deployment:
           type: boolean
+        session_status:
+          type: string
+        session_last_verified:
+          type:
+          - string
+          - 'null'
+        session_next_reauth_after:
+          type:
+          - string
+          - 'null'
+        session_last_auth_failure:
+          type:
+          - string
+          - 'null'
       required:
       - account_id
       - username

@@ -16,4 +16,11 @@ export interface Account {
   gpu_quota_refresh_time: string;
   last_quota_update: number;
   has_deployment: boolean;
+  session_status?: string;
+  /** @nullable */
+  session_last_verified?: string | null;
+  /** @nullable */
+  session_next_reauth_after?: string | null;
+  /** @nullable */
+  session_last_auth_failure?: string | null;
 }

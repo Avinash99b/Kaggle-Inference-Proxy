@@ -33,6 +33,7 @@ try:
         QUOTA_REDIS_TTL_SECONDS,
         SESSION_REDIS_KEY_PREFIX,
         SESSION_REDIS_TTL_SECONDS,
+        REDIS_KEY_SUFFIX,
         STATE_FILE,
         _json_safe_default,
         _normalize_status,
@@ -47,6 +48,7 @@ except (ImportError, ValueError):
         QUOTA_REDIS_TTL_SECONDS,
         SESSION_REDIS_KEY_PREFIX,
         SESSION_REDIS_TTL_SECONDS,
+        REDIS_KEY_SUFFIX,
         STATE_FILE,
         _json_safe_default,
         _normalize_status,
@@ -119,6 +121,35 @@ class RedisStore:
 
     # -- low-level JSON get/set -------------------------------------------
 
+    def get(self, key: str) -> Optional[str]:
+        client = self._connect()
+        if client is None:
+            return None
+        try:
+            val = client.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bytes):
+                return val.decode("utf-8")
+            return str(val)
+        except Exception as e:
+            logger.warning(f"RedisStore: get {key} failed: {e}")
+            return None
+
+    def set(self, key: str, value: str, ttl: Optional[int] = None) -> bool:
+        client = self._connect()
+        if client is None:
+            return False
+        try:
+            kwargs = {}
+            if ttl is not None:
+                kwargs["ex"] = ttl
+            client.set(key, value, **kwargs)
+            return True
+        except Exception as e:
+            logger.warning(f"RedisStore: set {key} failed: {e}")
+            return False
+
     def get_json(self, key: str) -> Optional[Any]:
         client = self._connect()
         if client is None:
@@ -159,6 +190,10 @@ class RedisStore:
 
     # -- account creds ------------------------------------------------------
 
+    @staticmethod
+    def accounts_key() -> str:
+        return f"orchestrator-accounts-{REDIS_KEY_SUFFIX}"
+
     def save_account_creds(self, creds: Any) -> bool:
         """Seeds account credentials list into Redis key 'account_creds' (no TTL)."""
         return self.set_json("account_creds", creds, ttl=None)
@@ -166,6 +201,23 @@ class RedisStore:
     def load_account_creds(self) -> Optional[Any]:
         """Loads account credentials from Redis key 'account_creds'."""
         return self.get_json("account_creds")
+
+    def save_accounts(self, accounts: List[dict]) -> bool:
+        """Saves account credentials list into Redis under both primary key and legacy account_creds (no TTL)."""
+        ok1 = self.set_json(self.accounts_key(), accounts, ttl=None)
+        ok2 = self.set_json("account_creds", accounts, ttl=None)
+        return ok1 or ok2
+
+    def load_accounts(self) -> Optional[List[dict]]:
+        """Loads account credentials list from Redis, checking primary key first then account_creds."""
+        data = self.get_json(self.accounts_key())
+        if data is None:
+            data = self.get_json("account_creds")
+        if isinstance(data, list):
+            return data
+        elif isinstance(data, dict):
+            return list(data.values())
+        return None
 
     # -- sessions ----------------------------------------------------------
 
@@ -261,6 +313,7 @@ class StateManager:
                 account_data["gpu_quota_refresh_time"] = ""
                 account_data["last_quota_update"] = 0
                 account_data.setdefault("kaggle_api_token", "")
+                account_data.setdefault("enabled", True)
                 account_data["session_status"] = "unknown"
                 account_data["session_last_verified"] = None
                 account_data["session_next_reauth_after"] = None

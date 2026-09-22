@@ -1,68 +1,113 @@
 # Kaggle Inference Orchestrator
 
-Multi-account Kaggle deployment orchestrator: manages GPU quotas, deploys inference servers, tracks deployment status via REST API and WebSocket.
+Multi-account Kaggle deployment orchestrator: manages GPU quotas, deploys inference servers, tracks deployment status via REST API and WebSocket, and provides a web control plane.
+
+## Minimal Bootstrap & GUI-Managed Runtime Configuration
+
+The Orchestrator follows a **minimal bootstrap configuration + GUI-managed runtime configuration** model:
+
+1. **Bootstrap Configuration:** Only the essential credentials and addresses required to start the service and establish communication with the Proxy Server are specified in the static configuration.
+2. **Persistent Runtime Settings:** Operational parameters (intervals, machine shapes, timeouts, scheduler, API keys) are managed dynamically through the Orchestrator Settings GUI and persisted without manual JSON editing.
+3. **Redis-Backed Accounts:** Kaggle credentials and accounts are managed through the GUI, stored in Redis, and restored automatically across restarts.
+
+### 1. Minimal Bootstrap Configuration
+
+The bootstrap configuration requires only:
+
+```json
+{
+  "proxy_url": "http://127.0.0.1:8000",
+  "proxy_shared_secret": "your-worker-shared-secret",
+  "orchestrator_api_shared_secret": "your-orchestrator-api-secret",
+  "orchestrator_port": 5000,
+  "redis_url": "redis://127.0.0.1:6379/0"
+}
+```
+
+- `proxy_url`: Address of the Proxy Server.
+- `proxy_shared_secret`: Shared secret for Kaggle worker authentication and communication.
+- `orchestrator_api_shared_secret`: Secret required to authenticate API and WebSocket connections.
+- `redis_url`: Connection string for Redis persistence.
+- `orchestrator_port`: (Optional, defaults to `5000`).
+
+All other operational parameters have safe defaults and are managed at runtime.
+
+### 2. Orchestrator Accounts Management & Redis Storage
+
+Accounts are **no longer maintained in static JSON configuration files**. Instead, they are managed via the **Settings -> Accounts** interface in the dashboard:
+
+- **Data Model:**
+  - `account_id`: Unique identifier (Kaggle username).
+  - `username`: Kaggle login email or username.
+  - `password`: Masked login password.
+  - `kaggle_username`: Public Kaggle username used for kernel push/status.
+  - `kaggle_api_token`: Masked Kaggle API token (`KGAT_...`).
+  - `enabled`: Toggle activation for deployment scheduling.
+- **Redis Storage:**
+  - Stored under Redis key `orchestrator-accounts-<suffix>` and synchronized with `account_creds` for compatibility.
+  - Source of truth is the Orchestrator backend repository.
+- **Automatic Startup Restoration:**
+  - Upon startup, the Orchestrator connects to Redis and loads existing accounts.
+  - If Redis has no accounts but a legacy static config file contains an `accounts` array, the accounts are **idempotently migrated into Redis** without duplicate entries.
+  - If Redis is temporarily offline, accounts are preserved from local state (`orchestrator_state.json`) and are never erased.
+- **Security & Secret Masking:**
+  - Passwords and API tokens are masked in all standard GET responses (`••••••••`).
+  - API responses expose `password_configured` and `kaggle_token_configured` booleans.
+  - Sensitive values are never printed in cleartext in server logs.
+
+### 3. Orchestrator Settings Categories
+
+The dashboard exposes structured settings under **Settings -> Orchestrator Settings**:
+
+- **Accounts:** Add, edit, remove, and toggle Kaggle accounts.
+- **General:** Session limit hours (warning threshold for continuous GPU runtime), max deployment age (hours), completed record retention (days).
+- **Deployment:** Machine shape (`NvidiaTeslaT4`, `NvidiaTeslaP100`, `NvidiaTpuVmV38`), Cloud TPU VM toggle, status check polling interval (seconds), kernel reconcile interval (seconds).
+- **Quotas:** Quota refresh interval (minutes).
+- **Authentication:** Hugging Face API token (`hf_...`) with masked display and update capabilities.
+- **Scheduler:** Scheduled Worker Auto-Kill daily execution time (HH:MM IST) with Worker Kill Lock protection.
+- **Logging:** Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`).
+
+### 4. Hot-Reload vs Restart Required
+
+| Setting | Hot-Reloadable | Requires Restart |
+| :--- | :---: | :---: |
+| Kaggle Accounts (add/edit/delete/toggle) | **Yes** (Instant via Redis & WS) | No |
+| Quota refresh interval | **Yes** | No |
+| Deployment status check interval | **Yes** | No |
+| Kernel reconcile interval | **Yes** | No |
+| Machine shape / TPU toggle | **Yes** (Applied to next deployment) | No |
+| Hugging Face API token | **Yes** | No |
+| Auto-kill schedule | **Yes** | No |
+| Session limit threshold | **Yes** | No |
+| Log level | **Yes** | No |
+| Service bind port / Proxy URL | No | **Yes** (Bootstrap) |
+
+---
 
 ## Architecture & Module Layout
-
-The orchestrator is split into clean, single-responsibility, strongly-typed modules:
 
 ```
 Orchestrator/
 ├── __init__.py          # Package exports and public interface
-├── config.py            # Configuration models, constants, and loading utilities
+├── config.py            # Bootstrap config models, loading, constants, runtime settings dataclasses
+├── accounts.py          # Redis-backed AccountRepository, legacy migration, secret masking
 ├── state.py             # Persistent state storage (RedisStore, StateManager)
 ├── deployment.py        # Notebook generation (NotebookGenerator) & HuggingFace integration
 ├── kaggle_auth.py       # Kaggle API (KaggleService) & Playwright session management (KaggleSessionManager)
-├── worker_pool.py       # Orchestrator core engine, worker pool management, lifecycle & failover loops
-├── server.py            # FastAPI application factory, REST endpoints, WebSocket routing, auth middleware, and SPA UI serving
+├── worker_pool.py       # Orchestrator core engine, account lifecycle, failover & status loops
+├── server.py            # FastAPI application factory, REST settings/accounts endpoints, WebSocket, and SPA UI serving
 ├── ui/                  # Native dashboard frontend workspace (React/Vite pnpm workspace)
-│   ├── build.py         # Programmatic/CLI build trigger (`python -m Orchestrator.ui.build`)
-│   ├── artifacts/dashboard/ # React/Vite dashboard app
-│   └── lib/             # Shared TypeScript API client and Zod schemas
-├── orchestrator.py      # Thin bootstrap entrypoint (re-exports symbols for backwards compatibility)
-└── README.md            # Architecture documentation
+├── orchestrator.py      # Bootstrap entrypoint (uvicorn runner and symbol re-export)
+└── README.md            # Architecture and configuration documentation
 ```
 
-### 1. `config.py`
-- **Responsibilities:**
-  - Constants definition (`CONFIG_ENV_VAR`, `SESSIONS_ENV_VAR`, `VALID_MACHINE_SHAPES`, Redis keys, etc.)
-  - Data models: `DeploymentState`, `AccountState`, and `OrchestratorConfig`
-  - Helpers: JSON normalization (`_normalize_status`, `_json_safe_default`), datetime parsing, slug parsing
-  - Environment/File configuration loading (`load_orchestrator_config`)
+### Endpoints Reference
 
-### 2. `state.py`
-- **Responsibilities:**
-  - `RedisStore`: Redis-backed persistence for Kaggle login sessions (Playwright `storage_state`), quota snapshots, account credentials, and deployment state cache with graceful fallback.
-  - `StateManager`: Local state persistence (`orchestrator_state.json`), loading and saving state safely.
-
-### 3. `deployment.py`
-- **Responsibilities:**
-  - `NotebookGenerator`: Generates multi-cell Kaggle notebooks with embedded `%%writefile` cells for `inferece_client.py`, `inference_runner_proc.py`, `ssm_checkpoint_manager.py`, and `model_capabilities.py`.
-  - `HuggingFaceService`: Cached listing and querying of GGUF model files from HuggingFace Hub.
-  - Notebook cell newline formatting utilities.
-
-### 4. `kaggle_auth.py`
-- **Responsibilities:**
-  - `KaggleSessionManager`: Headless Playwright browser session manager running on a dedicated single-thread executor to scrape GPU quotas without thread-affinity conflicts.
-  - `KaggleService`: Official Kaggle API client with lazy per-account token swapping (`KAGGLE_API_TOKEN`) and module cache purging to prevent credential leakage.
-
-### 5. `worker_pool.py`
-- **Responsibilities:**
-  - `WebSocketManager`: Client connection tracking and broadcast event dispatching.
-  - `Orchestrator`: Core orchestration engine managing:
-    - Account state and deployment tracking.
-    - Startup and periodic reconciliation against live Kaggle kernels.
-    - Background loops: quota refresh, deployment status checks, idle failovers (>60s queue timeout), automatic cleanup of expired deployments, and scheduled auto-kill.
-    - Worker pool scaling and deployment lifecycle actions (`create_deployment`, `delete_deployment`, `refresh_deployment`).
-
-### 6. `server.py`
-- **Responsibilities:**
-  - FastAPI application factory (`create_app`) and CORS configuration.
-  - Authentication middleware (`require_shared_secret`, `_websocket_secret_is_valid`) supporting Bearer tokens, Basic Auth, query params, and cookies.
-  - REST endpoints (`/api/accounts`, `/api/deployments`, `/api/settings`, `/api/health`, `/dashboard`, `/api/proxy-logs`, `/api/workers-count`) and WebSocket endpoint (`/ws`).
-
-### 7. `orchestrator.py`
-- **Responsibilities:**
-  - Top-level bootstrap entry point starting `uvicorn.run(...)`.
-  - Global `orch` and `app` instances.
-  - Re-exports all public classes, functions, and models to preserve 100% backward compatibility for all test suites and legacy imports.
+- `GET /api/settings/orchestrator` — Fetch Orchestrator runtime settings.
+- `PUT /api/settings/orchestrator` — Update and hot-reload Orchestrator runtime settings.
+- `GET /api/settings/orchestrator/accounts` — List configured Kaggle accounts (secrets masked).
+- `POST /api/settings/orchestrator/accounts` — Add a new Kaggle account (persisted to Redis).
+- `PUT /api/settings/orchestrator/accounts/{id}` — Update Kaggle account credentials or status.
+- `DELETE /api/settings/orchestrator/accounts/{id}` — Remove a Kaggle account from Redis.
+- `GET /api/settings/proxy` — Proxy to Proxy Server runtime settings.
+- `PUT /api/settings/proxy` — Update and hot-reload Proxy Server runtime settings.

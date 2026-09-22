@@ -86,6 +86,8 @@ class KaggleSessionManager:
         self._sessions: Dict[str, dict] = {}
         self._loaded = False
         self._playwright = None
+        self._browser = None
+        self._browser_lock = threading.Lock()
         self.redis: Optional[RedisStore] = None
         self._pw_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="kaggle-playwright"
@@ -260,12 +262,6 @@ class KaggleSessionManager:
     def _format_iso(dt: datetime) -> str:
         return dt.astimezone(timezone.utc).isoformat()
 
-    def _reauth_window_open(self, entry: dict) -> bool:
-        deadline = _parse_iso8601(entry.get("next_reauth_after"))
-        if deadline is None:
-            return False
-        return datetime.now(timezone.utc) > deadline
-
     # -- Playwright plumbing ---------------------------------------------
 
     def _ensure_playwright(self):
@@ -274,34 +270,70 @@ class KaggleSessionManager:
             self._playwright = sync_playwright().start()
         return self._playwright
 
+    def _get_browser(self):
+        """
+        Maintains a SINGLE persistent headless Chromium instance across all sessions
+        to eliminate process churn and prevent memory/CPU exhaustion in low-resource environments.
+        """
+        with self._browser_lock:
+            if self._browser is None or not self._browser.is_connected():
+                pw = self._ensure_playwright()
+                launch_args = [
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--mute-audio",
+                ]
+                self._browser = pw.chromium.launch(
+                    headless=True,
+                    args=launch_args,
+                )
+                logger.info("KaggleSessionManager: Launched single persistent headless Chromium instance.")
+            return self._browser
+
     def close(self):
-        if self._playwright is not None:
-            def _stop():
+        def _stop():
+            with self._browser_lock:
+                if self._browser is not None:
+                    try:
+                        self._browser.close()
+                    except Exception:
+                        pass
+                    self._browser = None
+            if self._playwright is not None:
                 try:
                     self._playwright.stop()
                 except Exception:
                     pass
                 self._playwright = None
 
-            try:
-                self._pw_executor.submit(_stop).result(timeout=10)
-            except Exception:
-                pass
+        try:
+            self._pw_executor.submit(_stop).result(timeout=10)
+        except Exception:
+            pass
 
         self._pw_executor.shutdown(wait=False, cancel_futures=True)
 
     @contextmanager
     def _browser_context(self, storage_state: Optional[dict]):
-        pw = self._ensure_playwright()
-        browser = pw.chromium.launch(headless=True)
+        """Creates an isolated context in the single shared Chromium browser instance."""
+        browser = self._get_browser()
+        context = browser.new_context(
+            storage_state=storage_state if storage_state else None,
+            viewport={"width": 1280, "height": 800},
+            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
         try:
-            context = browser.new_context(storage_state=storage_state) if storage_state else browser.new_context()
-            try:
-                yield context
-            finally:
-                context.close()
+            yield context
         finally:
-            browser.close()
+            try:
+                context.close()
+            except Exception:
+                pass
 
     # -- Quota scraping using a stored session ---------------------------
 
@@ -330,7 +362,7 @@ class KaggleSessionManager:
         with self._browser_context(storage_state) as context:
             page = context.new_page()
             try:
-                response = page.goto(KAGGLE_HOMEPAGE_URL, wait_until="commit", timeout=30_000)
+                response = page.goto(KAGGLE_HOMEPAGE_URL, wait_until="domcontentloaded", timeout=30_000)
                 if response is None:
                     raise KaggleSessionError("No response loading Kaggle homepage.")
 
@@ -506,7 +538,7 @@ class KaggleSessionManager:
         storage_state = entry.get("storage_state") if (entry and isinstance(entry, dict)) else None
         last_error: Optional[Exception] = None
 
-        if storage_state and not force_login:
+        if storage_state:
             logger.info(f"[SESSION_LOAD] account={account_id} source=in_memory")
             for attempt in (1, 2):
                 try:
@@ -541,115 +573,11 @@ class KaggleSessionManager:
                         last_error = e
                         logger.warning(f"[SESSION_VALIDATION] account={account_id} reloaded_result=failed: {e}")
 
-        reauth_open = (
-            manual_refresh
-            or force_login
-            or (entry is None)
-            or self._reauth_window_open(entry)
-        )
-
-        if not reauth_open:
-            self._mark_expired(account_id, str(last_error) if last_error else "Session invalid and reauth window closed")
-            raise KaggleSessionError(
-                f"Stored session for {account_id} failed and reauth window is "
-                f"not yet open (next_reauth_after={entry.get('next_reauth_after') if entry else 'none'}); "
-                f"skipping quota refresh for this account without logging in."
-            )
-
-        logger.info(f"[REAUTH] account={account_id} started")
-        try:
-            new_storage_state = self._login_and_capture_storage_state(account)
-            logger.info(f"[REAUTH] account={account_id} result=success")
-        except Exception as e:
-            logger.error(f"[REAUTH] account={account_id} result=failure error={e}")
-            self._mark_expired(account_id, str(e))
-            raise KaggleSessionError(f"Reauthentication failed for {account_id}: {e}")
-
-        now_iso = self._format_iso(datetime.now(timezone.utc))
-        new_deadline = self._format_iso(self._random_reauth_deadline())
-        with self._lock:
-            self._sessions[account_id] = {
-                "storage_state": new_storage_state,
-                "generated_at": now_iso,
-                "last_verified": now_iso,
-                "next_reauth_after": new_deadline,
-                "last_auth_failure": None,
-                "status": "ok",
-            }
-        self._persist_session(account_id)
-        logger.info(
-            f"KaggleSessionManager: session refreshed via Playwright login for "
-            f"{account_id}; next_reauth_after={new_deadline}"
-        )
-
-        try:
-            logger.info(f"[QUOTA_REQUEST] account={account_id} post_reauth")
-            quota_json = self._try_quota_with_storage_state(new_storage_state)
-            logger.info(f"[QUOTA_RESULT] account={account_id} post_reauth result=success")
-            self._mark_verified(account_id)
-            return quota_json
-        except Exception as e:
-            logger.error(f"[QUOTA_RESULT] account={account_id} post_reauth result=error: {e}")
-            self._mark_expired(account_id, str(e))
-            raise KaggleSessionError(
-                f"Quota check failed even immediately after a successful reauth for "
-                f"{account_id}: {e}"
-            )
-
-    # -- Bulk login at process startup ------------------------------------
-
-    def login_all_accounts(self, accounts: List[AccountState]) -> Set[str]:
-        """Runs a headless Playwright login for every account at startup."""
-        def _do_login_all() -> Set[str]:
-            succeeded: Set[str] = set()
-
-            def _login_single(account: AccountState) -> Optional[str]:
-                account_id = account.account_id
-                if not account.username or not account.password:
-                    logger.warning(
-                        f"KaggleSessionManager: skipping startup login for "
-                        f"{account_id} -- no username/password configured."
-                    )
-                    return None
-
-                logger.info(f"KaggleSessionManager: logging into {account_id} at startup...")
-                try:
-                    storage_state = self._login_and_capture_storage_state(account)
-                except Exception as e:
-                    logger.error(
-                        f"KaggleSessionManager: startup login failed for {account_id} "
-                        f"(will fall back to a stored session if one is available): {e}"
-                    )
-                    return None
-
-                now_iso = self._format_iso(datetime.now(timezone.utc))
-                deadline = self._format_iso(self._random_reauth_deadline())
-                with self._lock:
-                    self._sessions[account_id] = {
-                        "storage_state": storage_state,
-                        "generated_at": now_iso,
-                        "last_verified": now_iso,
-                        "next_reauth_after": deadline,
-                        "last_auth_failure": None,
-                        "status": "ok",
-                    }
-                    self._loaded = True
-                self._persist_session(account_id)
-                logger.info(f"KaggleSessionManager: startup login succeeded for {account_id}.")
-                return account_id
-
-            if not accounts:
-                return succeeded
-
-            for acc in accounts:
-                res = _login_single(acc)
-                if res:
-                    succeeded.add(res)
-
-            return succeeded
-
-        future = self._pw_executor.submit(_do_login_all)
-        return future.result()
+        # Missing or expired session; orchestrator never attempts Playwright login
+        err_msg = str(last_error) if last_error else "Session missing or expired"
+        logger.warning(f"[SESSION_EXPIRED] account={account_id}: {err_msg}. Login is disabled in orchestrator.")
+        self._mark_expired(account_id, err_msg)
+        raise KaggleSessionError(f"Session for {account_id} is missing or expired; login is disabled in orchestrator")
 
     def load_fallback_for_missing(self, missing_account_ids: Set[str]) -> Set[str]:
         """Loads KAGGLE_SESSIONS_JSON fallback for missing account sessions."""
@@ -729,77 +657,6 @@ class KaggleSessionManager:
             )
         return filled
 
-    def _login_and_capture_storage_state(self, account: AccountState) -> dict:
-        account_id = account.account_id
-        if not account.username or not account.password:
-            raise KaggleSessionError(
-                f"Account {account_id} has no username/password configured; "
-                f"cannot reauthenticate."
-            )
-
-        pw = self._ensure_playwright()
-        browser = pw.chromium.launch(headless=True)
-        try:
-            context = browser.new_context()
-            try:
-                page = context.new_page()
-                logger.info(f"[REAUTH_NAVIGATION] account={account_id} navigating to login page")
-                try:
-                    response = page.goto(
-                        "https://www.kaggle.com/account/login?phase=emailSignIn",
-                        wait_until="commit",
-                        timeout=30_000,
-                    )
-                    if response is None:
-                        logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=network_error (no response)")
-                        raise KaggleSessionError("No response received while loading Kaggle login page.")
-                except Exception as e:
-                    logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=timeout_or_error: {e}")
-                    raise KaggleSessionError(f"Failed to navigate to Kaggle login page: {e}")
-
-                content = page.content() or ""
-                if "cf-challenge" in content or "Just a moment..." in content or "Verify you are human" in content:
-                    logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=challenge (Cloudflare/Bot protection detected)")
-                    raise KaggleSessionError("Cloudflare / Bot protection challenge encountered on login page.")
-
-                try:
-                    page.wait_for_selector('input[name="email"]', timeout=15_000)
-                except Exception:
-                    curr_url = page.url or ""
-                    curr_content = page.content() or ""
-                    if "challenge" in curr_content.lower() or "captcha" in curr_content.lower() or "verify" in curr_content.lower():
-                        logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=challenge (CAPTCHA/Challenge detected on {curr_url})")
-                        raise KaggleSessionError(f"Login form not found; bot verification/challenge present on page ({curr_url})")
-                    logger.error(f"[REAUTH_NAVIGATION] account={account_id} result=timeout (login form not rendered on {curr_url})")
-                    raise KaggleSessionError(f"Login form element 'input[name=\"email\"]' did not appear within 15s on {curr_url}")
-
-                try:
-                    page.fill('input[name="email"]', account.username, timeout=10_000)
-                    page.fill('input[name="password"]', account.password, timeout=10_000)
-                    page.click('button[type="submit"]', timeout=10_000)
-                except Exception as e:
-                    raise KaggleSessionError(f"Failed to fill/submit login form: {e}")
-
-                try:
-                    page.wait_for_url(lambda url: "/account/login" not in url, timeout=30_000)
-                except Exception:
-                    final_url = page.url or ""
-                    post_content = page.content() or ""
-                    if "challenge" in post_content.lower() or "captcha" in post_content.lower() or "two-step" in post_content.lower() or "2fa" in post_content.lower():
-                        raise KaggleSessionError(f"Interactive CAPTCHA or 2FA challenge presented after submitting login form on {final_url}")
-                    raise KaggleSessionError(f"Timed out waiting for post-login redirect (current url: {final_url})")
-
-                final_url = page.url or ""
-                if "/account/login" in final_url:
-                    raise KaggleSessionError(f"Still on login page after submit -- credentials rejected or CAPTCHA required (url: {final_url})")
-
-                logger.info(f"[REAUTH_NAVIGATION] account={account_id} result=success url={final_url}")
-                return context.storage_state()
-            finally:
-                context.close()
-        finally:
-            browser.close()
-
     def _mark_verified(self, account_id: str) -> None:
         with self._lock:
             entry = self._sessions.get(account_id)
@@ -816,12 +673,25 @@ class KaggleSessionManager:
         with self._lock:
             entry = self._sessions.get(account_id)
             orig_gen_at = entry.get("generated_at") if entry is not None else None
-            if entry is not None:
+            now_iso = self._format_iso(datetime.now(timezone.utc))
+            if entry is None:
+                entry = {
+                    "storage_state": None,
+                    "generated_at": None,
+                    "last_verified": None,
+                    "next_reauth_after": None,
+                    "last_auth_failure": now_iso,
+                    "status": "SESSION_EXPIRED",
+                }
+                self._sessions[account_id] = entry
+                old_status = "none"
+            else:
                 old_status = entry.get("status")
                 entry["status"] = "SESSION_EXPIRED"
-                entry["last_auth_failure"] = self._format_iso(datetime.now(timezone.utc))
-                if old_status != "SESSION_EXPIRED":
-                    logger.warning(f"[ACCOUNT_STATE] account={account_id} old={old_status} new=SESSION_EXPIRED")
+                entry["last_auth_failure"] = now_iso
+
+            if old_status != "SESSION_EXPIRED":
+                logger.warning(f"[ACCOUNT_STATE] account={account_id} old={old_status} new=SESSION_EXPIRED")
 
         skip_persist = False
         if self.redis and self.redis.available:
