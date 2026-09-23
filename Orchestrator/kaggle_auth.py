@@ -23,6 +23,7 @@ import sys
 import threading
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import unquote
+import requests
 
 from fastapi import HTTPException
 
@@ -279,6 +280,7 @@ class KaggleSessionManager:
             if self._browser is None or not self._browser.is_connected():
                 pw = self._ensure_playwright()
                 launch_args = [
+                    "--headless=new",
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
@@ -327,6 +329,10 @@ class KaggleSessionManager:
             viewport={"width": 1280, "height": 800},
             user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         )
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            window.chrome = { runtime: {} };
+        """)
         try:
             yield context
         finally:
@@ -359,71 +365,56 @@ class KaggleSessionManager:
             return token
 
     def _try_quota_with_storage_state(self, storage_state: dict) -> dict:
-        with self._browser_context(storage_state) as context:
-            page = context.new_page()
-            try:
-                response = page.goto(KAGGLE_HOMEPAGE_URL, wait_until="domcontentloaded", timeout=30_000)
-                if response is None:
-                    raise KaggleSessionError("No response loading Kaggle homepage.")
+        cookies = storage_state.get("cookies", []) if isinstance(storage_state, dict) else []
+        xsrf = ""
+        for target_name in ("XSRF-TOKEN", "__Host-XSRF-TOKEN", "CSRF-TOKEN"):
+            for c in cookies:
+                if c.get("name") == target_name:
+                    xsrf = unquote(c.get("value", ""))
+                    break
+            if xsrf:
+                break
 
-                final_url = page.url or ""
-                if "/account/login" in final_url or "/account/sign-in" in final_url:
-                    raise KaggleSessionError(
-                        "Redirected to Kaggle login page -- stored session is no longer authenticated."
-                    )
+        cookie_dict = {c["name"]: c["value"] for c in cookies if "name" in c and "value" in c}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        }
+        if xsrf:
+            headers["x-xsrf-token"] = xsrf
 
-                xsrf = self._get_xsrf_token(page)
-                if not xsrf:
-                    logger.warning(
-                        "No XSRF token found in cookies for quota check; proceeding without "
-                        "it (endpoint may reject the request)."
-                    )
+        try:
+            resp = requests.post(
+                f"{KAGGLE_BASE}{QUOTA_ENDPOINT}",
+                json={},
+                cookies=cookie_dict,
+                headers=headers,
+                timeout=15,
+            )
+        except Exception as e:
+            raise KaggleSessionError(f"Quota network request failed: {e}")
 
-                try:
-                    quota_json = page.evaluate(
-                        """
-                        async ({ endpoint, xsrf }) => {
-                        const res = await fetch(endpoint, {
-                            method: 'POST',
-                            headers: {
-                            'content-type': 'application/json',
-                            ...(xsrf ? { 'x-xsrf-token': xsrf } : {})
-                            },
-                            credentials: 'include',
-                            body: '{}'
-                        });
+        if resp.status_code in (401, 403):
+            raise KaggleSessionError(
+                f"Quota endpoint rejected the request -- session no longer authenticated (HTTP {resp.status_code})"
+            )
 
-                        const text = await res.text();
-                        if (!res.ok) {
-                            throw new Error(`HTTP ${res.status}: ${text}`);
-                        }
+        text = resp.text.strip()
+        if text.startswith("<!doctype") or text.startswith("<html") or "recaptcha" in text.lower():
+            raise KaggleSessionError("Kaggle returned bot challenge HTML -- session is expired or invalid")
 
-                        try {
-                            return JSON.parse(text);
-                        } catch (e) {
-                            throw new Error(`Failed to parse JSON: ${text}`);
-                        }
-                        }
-                        """,
-                        {"endpoint": f"{KAGGLE_BASE}{QUOTA_ENDPOINT}", "xsrf": xsrf},
-                    )
-                except Exception as e:
-                    message = str(e)
-                    if "HTTP 401" in message or "HTTP 403" in message:
-                        raise KaggleSessionError(
-                            f"Quota endpoint rejected the request -- session no longer "
-                            f"authenticated: {message}"
-                        )
-                    raise KaggleSessionError(f"Quota endpoint call failed: {message}")
+        if not resp.ok:
+            raise KaggleSessionError(f"Quota endpoint returned HTTP {resp.status_code}: {text[:150]}")
 
-                if not isinstance(quota_json, dict):
-                    raise KaggleSessionError(
-                        f"Quota endpoint returned unexpected shape (not a JSON object): {quota_json!r}"
-                    )
+        try:
+            quota_json = resp.json()
+        except Exception:
+            raise KaggleSessionError(f"Failed to parse quota JSON (HTTP {resp.status_code}): {text[:150]}")
 
-                return quota_json
-            finally:
-                page.close()
+        if not isinstance(quota_json, dict):
+            raise KaggleSessionError(f"Quota endpoint returned unexpected shape (not a JSON object): {quota_json!r}")
+
+        return quota_json
 
     def reload_session_from_sources(self, account_id: str) -> bool:
         """

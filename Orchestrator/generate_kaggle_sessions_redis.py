@@ -276,14 +276,44 @@ def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> 
     if not username or not password:
         raise ValueError(f"Missing username/password for account {account_id}")
 
-    browser = playwright.chromium.launch(headless=not headed)
+    launch_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--mute-audio",
+    ]
+    if not headed:
+        launch_args.insert(0, "--headless=new")
+
+    browser = playwright.chromium.launch(headless=not headed, args=launch_args)
     context = None
     try:
-        context = browser.new_context()
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            window.chrome = { runtime: {} };
+        """)
         page = context.new_page()
 
         print(f"[{account_id}] Navigating to Kaggle login page...")
         page.goto(KAGGLE_LOGIN_URL, wait_until="domcontentloaded", timeout=timeout_sec * 1000)
+
+        # Check for email input or need to click 'Sign in with Email'
+        try:
+            page.wait_for_selector('input[name="email"]', timeout=30000)
+        except Exception:
+            btn = page.query_selector('button:has-text("Sign in with Email"), a:has-text("Sign in with Email")')
+            if btn:
+                print(f"[{account_id}] Clicking 'Sign in with Email' button...")
+                btn.click()
+                page.wait_for_selector('input[name="email"]', timeout=30000)
 
         print(f"[{account_id}] Filling email and password...")
         page.fill('input[name="email"]', username, timeout=15000)
@@ -293,21 +323,49 @@ def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> 
         page.click('button[type="submit"]', timeout=15000)
 
         print(f"[{account_id}] Waiting for post-login redirect...")
+        def _is_logged_in_url(u: str) -> bool:
+            return ("kaggle.com" in u and "/account/login" not in u and "recaptcha" not in u and "challenge" not in u)
+
         try:
-            page.wait_for_url(lambda url: "/account/login" not in url, timeout=timeout_sec * 1000)
+            page.wait_for_url(_is_logged_in_url, timeout=timeout_sec * 1000)
         except Exception as e:
             if headed:
-                print(f"[{account_id}] Automatic redirect timed out. Please complete any CAPTCHA in the browser window...")
-                page.wait_for_url(lambda url: "/account/login" not in url, timeout=120000)
+                print(f"[{account_id}] Please solve any CAPTCHA/challenge in the visible browser window (waiting up to 120s)...")
+                page.wait_for_url(_is_logged_in_url, timeout=120000)
             else:
                 raise e
 
         final_url = page.url or ""
-        if "/account/login" in final_url:
-            raise RuntimeError(f"Still on login page after submit for {account_id}")
+        if "/account/login" in final_url or "recaptcha" in final_url or "challenge" in final_url:
+            raise RuntimeError(f"Still on login/challenge page after submit for {account_id} (url={final_url})")
 
         print(f"[{account_id}] Successfully authenticated! Navigated to: {final_url}")
         storage_state = context.storage_state()
+
+        # Validate session by testing the quota endpoint before returning
+        cookies = storage_state.get("cookies", [])
+        xsrf = ""
+        for target_name in ("XSRF-TOKEN", "__Host-XSRF-TOKEN", "CSRF-TOKEN"):
+            for c in cookies:
+                if c.get("name") == target_name:
+                    xsrf = urllib.parse.unquote(c.get("value", ""))
+                    break
+            if xsrf:
+                break
+        headers = {"content-type": "application/json"}
+        if xsrf:
+            headers["x-xsrf-token"] = xsrf
+
+        test_res = context.request.post(
+            "https://www.kaggle.com/api/i/kernels.KernelsService/GetAcceleratorQuotaStatistics",
+            data="{}",
+            headers=headers,
+            timeout=15000,
+        )
+        if test_res.status != 200:
+            raise RuntimeError(f"Session validation failed immediately after login (HTTP {test_res.status}): {test_res.text()[:200]}")
+
+        print(f"[{account_id}] Session verification PASSED (HTTP 200).")
         return storage_state
     finally:
         try:

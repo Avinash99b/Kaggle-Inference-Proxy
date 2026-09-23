@@ -442,6 +442,44 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             mock_redis.set.assert_called_with("accounts_seeded", "false")
             mock_broadcast.assert_called_once()
 
+    def test_14_try_quota_with_storage_state_request_post_success(self):
+        """Test 14: _try_quota_with_storage_state uses requests.post with XSRF token and parses JSON."""
+        storage_state = {
+            "cookies": [
+                {"name": "CSRF-TOKEN", "value": "csrf_val"},
+                {"name": "XSRF-TOKEN", "value": "xsrf%20token%20val"},
+            ]
+        }
+        mock_res = MagicMock()
+        mock_res.status_code = 200
+        mock_res.ok = True
+        mock_res.text = '{"gpuQuota": {"totalTimeAllowed": "108000s"}}'
+        mock_res.json.return_value = {"gpuQuota": {"totalTimeAllowed": "108000s"}}
+
+        with patch("requests.post", return_value=mock_res) as mock_post:
+            result = self.mgr._try_quota_with_storage_state(storage_state)
+
+        self.assertEqual(result, {"gpuQuota": {"totalTimeAllowed": "108000s"}})
+        mock_post.assert_called_once()
+        args, kwargs = mock_post.call_args
+        self.assertIn("GetAcceleratorQuotaStatistics", args[0])
+        self.assertEqual(kwargs["headers"]["x-xsrf-token"], "xsrf token val")
+        self.assertEqual(kwargs["cookies"]["CSRF-TOKEN"], "csrf_val")
+
+    def test_15_try_quota_with_storage_state_request_post_unauthenticated(self):
+        """Test 15: _try_quota_with_storage_state raises KaggleSessionError on 401 response."""
+        storage_state = {"cookies": []}
+        mock_res = MagicMock()
+        mock_res.status_code = 401
+        mock_res.ok = False
+        mock_res.text = '{"error": "unauthenticated"}'
+
+        with patch("requests.post", return_value=mock_res):
+            with self.assertRaises(KaggleSessionError) as ctx:
+                self.mgr._try_quota_with_storage_state(storage_state)
+
+        self.assertIn("session no longer authenticated (HTTP 401)", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
