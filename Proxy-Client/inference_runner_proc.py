@@ -1768,7 +1768,16 @@ def _extract_conversation_id(job: dict) -> Optional[str]:
 def _extract_chat_formatter_from_closure(handler: Any) -> Optional[Any]:
     """Safely extracts the chat_formatter callable from a completion handler closure
     without executing the completion handler itself."""
-    if handler is None or not hasattr(handler, "__closure__") or not handler.__closure__:
+    if handler is None:
+        return None
+    # If handler is already a formatter (e.g. Jinja2ChatFormatter instance or callable formatter)
+    if hasattr(handler, "template") or hasattr(handler, "add_generation_prompt"):
+        return handler
+    if hasattr(handler, "__self__") and hasattr(handler.__self__, "chat_formatter"):
+        return getattr(handler.__self__, "chat_formatter")
+    if hasattr(handler, "chat_formatter") and callable(getattr(handler, "chat_formatter")):
+        return getattr(handler, "chat_formatter")
+    if not hasattr(handler, "__closure__") or not handler.__closure__:
         return None
     if not hasattr(handler, "__code__") or not hasattr(handler.__code__, "co_freevars"):
         return None
@@ -1819,10 +1828,10 @@ def _call_chat_formatter_safely(
         if current_prompt_mode != add_generation_prompt:
             cls = formatter.__class__
             template = getattr(formatter, "template", None)
-            eos_token = getattr(formatter, "eos_token", None)
-            bos_token = getattr(formatter, "bos_token", None)
+            eos_token = getattr(formatter, "eos_token", "") or ""
+            bos_token = getattr(formatter, "bos_token", "") or ""
             stop_token_ids = getattr(formatter, "stop_token_ids", None)
-            if template is not None and eos_token is not None and bos_token is not None:
+            if template is not None:
                 try:
                     active_formatter = cls(
                         template=template,
@@ -1873,7 +1882,8 @@ def _get_prompt_tokens_for_job(
     if not chat_kwargs:
         return []
 
-    messages = chat_kwargs.get("messages", [])
+    raw_messages = chat_kwargs.get("messages", [])
+    messages = _sanitize_messages_for_template(raw_messages)
     if tools is None:
         tools = chat_kwargs.get("tools")
     tool_choice = chat_kwargs.get("tool_choice")
@@ -1908,8 +1918,17 @@ def _get_prompt_tokens_for_job(
             handler = chat_handlers["chat_template.default"]
         elif len(chat_handlers) == 1:
             handler = next(iter(chat_handlers.values()))
-    elif hasattr(llm, "chat_handler") and getattr(llm, "chat_handler") is not None:
+    if handler is None and hasattr(llm, "chat_handler") and getattr(llm, "chat_handler") is not None:
         handler = getattr(llm, "chat_handler")
+    if handler is None and chat_format:
+        try:
+            import llama_cpp.llama_chat_format as lcf
+            if hasattr(lcf, "get_chat_completion_handler"):
+                handler = lcf.get_chat_completion_handler(chat_format)
+            elif hasattr(lcf, "LlamaChatCompletionHandlerRegistry"):
+                handler = lcf.LlamaChatCompletionHandlerRegistry().get_chat_completion_handler_by_name(chat_format)
+        except Exception:
+            pass
 
     if handler is not None:
         formatter_fn = _extract_chat_formatter_from_closure(handler)
@@ -1925,6 +1944,7 @@ def _get_prompt_tokens_for_job(
                             logger.info("[ssm_checkpoint_debug] selected branch=closure_chat_formatter token_count=%d", len(toks))
                         return toks
             except Exception as e:
+                logger.debug("[_get_prompt_tokens_for_job] branch=closure_chat_formatter error=%s: %s", type(e).__name__, e)
                 if debug_mode:
                     logger.info("[ssm_checkpoint_debug] branch=closure_chat_formatter error=%s: %s", type(e).__name__, e)
                 return []
@@ -1943,11 +1963,47 @@ def _get_prompt_tokens_for_job(
                         logger.info("[ssm_checkpoint_debug] selected branch=_chat_formatter token_count=%d", len(toks))
                     return toks
         except Exception as e:
+            logger.debug("[_get_prompt_tokens_for_job] branch=_chat_formatter error=%s: %s", type(e).__name__, e)
             if debug_mode:
                 logger.info("[ssm_checkpoint_debug] branch=_chat_formatter error=%s: %s", type(e).__name__, e)
             return []
 
-    # 3. Model/tokenizer apply_chat_template API
+    # 3. Model metadata embedded chat template (Jinja2)
+    metadata = getattr(llm, "metadata", {}) or {}
+    template_str = metadata.get("tokenizer.chat_template")
+    if isinstance(template_str, str) and template_str:
+        try:
+            import llama_cpp.llama_chat_format as lcf
+            eos_id = llm.token_eos() if hasattr(llm, "token_eos") else -1
+            bos_id = llm.token_bos() if hasattr(llm, "token_bos") else -1
+            model_obj = getattr(llm, "_model", None) or getattr(llm, "model", None)
+            eos_str = ""
+            bos_str = ""
+            if model_obj and hasattr(model_obj, "token_get_text"):
+                if eos_id != -1:
+                    eos_str = model_obj.token_get_text(eos_id) or ""
+                if bos_id != -1:
+                    bos_str = model_obj.token_get_text(bos_id) or ""
+            jinja_formatter = lcf.Jinja2ChatFormatter(
+                template=template_str,
+                eos_token=eos_str,
+                bos_token=bos_str,
+                add_generation_prompt=add_generation_prompt,
+                stop_token_ids=[eos_id] if eos_id != -1 else None,
+            )
+            res = _call_chat_formatter_safely(jinja_formatter, messages, fmt_kwargs, add_generation_prompt)
+            if res is not None:
+                toks = _tokenize_formatted_prompt(llm, res)
+                if toks:
+                    if debug_mode:
+                        logger.info("[ssm_checkpoint_debug] selected branch=metadata_jinja_formatter token_count=%d", len(toks))
+                    return toks
+        except Exception as e:
+            logger.debug("[_get_prompt_tokens_for_job] branch=metadata_jinja_formatter error=%s: %s", type(e).__name__, e)
+            if debug_mode:
+                logger.info("[ssm_checkpoint_debug] branch=metadata_jinja_formatter error=%s: %s", type(e).__name__, e)
+
+    # 4. Model/tokenizer apply_chat_template API
     if hasattr(llm, "apply_chat_template") and callable(getattr(llm, "apply_chat_template")):
         try:
             template_kwargs = dict(fmt_kwargs)
@@ -1971,7 +2027,7 @@ def _get_prompt_tokens_for_job(
                 logger.info("[ssm_checkpoint_debug] branch=apply_chat_template error=%s: %s", type(e).__name__, e)
             return []
 
-    # 4. llama_chat_format module formatter getter
+    # 5. llama_chat_format module formatter getter
     try:
         import llama_cpp.llama_chat_format as lcf
         cf_getter = getattr(lcf, "get_chat_formatter", None)
@@ -2401,8 +2457,9 @@ def _maybe_save_ssm_checkpoint(
                 logger.info("job %s: missing assistant message for chat history; skipping checkpoint save", job_id)
                 return
 
+            sanitized_asst = _sanitize_messages_for_template([asst_msg])[0]
             post_chat_kwargs = dict(chat_kwargs)
-            post_chat_kwargs["messages"] = list(chat_kwargs["messages"]) + [asst_msg]
+            post_chat_kwargs["messages"] = list(chat_kwargs["messages"]) + [sanitized_asst]
             canonical_tokens = _get_prompt_tokens_for_job(
                 llm, "chat", post_chat_kwargs, None, add_generation_prompt=False
             )

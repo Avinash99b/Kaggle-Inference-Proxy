@@ -35,6 +35,7 @@ from ssm_checkpoint_manager import (
 from inference_runner_proc import (
     _extract_conversation_id,
     _get_prompt_tokens_for_job,
+    _maybe_save_ssm_checkpoint,
 )
 from orchestrator import NotebookGenerator, DeploymentState, OrchestratorConfig
 
@@ -934,6 +935,100 @@ class TestSSMCheckpointStore(unittest.TestCase):
         self.assertIsNotNone(loaded_ckpt)
         self.assertEqual(loaded_pos, 4)
         self.assertEqual(loaded_ckpt.state_bytes, b"np_state_payload")
+
+    def test_chat_checkpoint_saving_handles_tool_calls_and_none_content(self):
+        """Test _maybe_save_ssm_checkpoint and _get_prompt_tokens_for_job with assistant tool calls and content=None."""
+        class MockJinjaChatFormatter:
+            def __init__(self, template="template", eos_token="<eos>", bos_token="", add_generation_prompt=True, stop_token_ids=None):
+                self.template = template
+                self.eos_token = eos_token
+                self.bos_token = bos_token
+                self.add_generation_prompt = add_generation_prompt
+                self.stop_token_ids = stop_token_ids
+
+            def __call__(self, *, messages, **kwargs):
+                # Ensure no message has content=None when rendering
+                for m in messages:
+                    if m.get("content") is None:
+                        raise TypeError("can only concatenate str (not 'NoneType') to str")
+                suffix = "<gen>" if self.add_generation_prompt else "<end>"
+                return MagicMock(prompt=f"<formatted {len(messages)} {suffix}>", added_special=True, prompt_tokens=None)
+
+        mock_formatter = MockJinjaChatFormatter(add_generation_prompt=True)
+
+        def create_handler(formatter):
+            def handler(llama, messages, **kwargs):
+                _ = formatter
+                return {}
+            return handler
+
+        handler = create_handler(mock_formatter)
+
+        class MockLlamaInstance:
+            def __init__(self):
+                self.chat_format = "chat_template.default"
+                self._chat_handlers = {"chat_template.default": handler}
+                self._chat_formatter = None
+                self.chat_handler = None
+                self._is_hybrid = True
+                self.model_path = "test_hybrid_qwen"
+                self.recurrent_state = b"recurrent_state_bytes"
+                self.n_tokens = 4
+                self._input_ids = [10, 20, 30, 40]
+                self.metadata = {"tokenizer.chat_template": "template"}
+
+            def tokenize(self, text_bytes, add_bos=False, special=False):
+                return [10, 20, 30, 40]
+
+            def token_eos(self):
+                return 100
+
+            def token_bos(self):
+                return -1
+
+        llm = MockLlamaInstance()
+        conv_id = "test_conv_tool_calls_none"
+        GLOBAL_CHECKPOINT_STORE.clear_conversation(conv_id)
+
+        chat_kwargs = {
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant"},
+                {"role": "user", "content": "run bash command"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}],
+            "tool_choice": "auto",
+        }
+
+        # Assistant emitted a tool call with content=None and string arguments
+        asst_msg = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_123",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": '{"command": "ls"}',
+                    },
+                }
+            ],
+        }
+
+        _maybe_save_ssm_checkpoint(
+            llm,
+            is_ssm=True,
+            conv_id=conv_id,
+            model_id=llm.model_path,
+            job_id="job_tool_call_test",
+            chat_kwargs=chat_kwargs,
+            asst_msg=asst_msg,
+        )
+
+        ckpts = GLOBAL_CHECKPOINT_STORE.store.get(conv_id, [])
+        self.assertEqual(len(ckpts), 1, "Checkpoint must be saved successfully despite content=None in tool_calls assistant message")
+        self.assertEqual(ckpts[0].pos, 4)
+
 
 
 if __name__ == "__main__":
