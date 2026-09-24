@@ -482,6 +482,112 @@ class TestMtpDraftModelStatistics(unittest.TestCase):
         self.assertLessEqual(llm._scores_shape[0], 512)
         self.assertNotEqual(llm._scores_shape[0], 102400)
 
+    def test_22_patch_llama_eval_and_scores_safe_handles_long_prompts_and_speculation(self):
+        """Scenario 22: Safe eval and scores handles prompts >> n_batch with _logits_all=True."""
+        from model_capabilities import patch_llama_eval_and_scores_safe
+
+        # Create a mock Llama class simulating llama_cpp.Llama
+        class DummyBatch:
+            def __init__(self):
+                self.batches = []
+            def set_batch(self, batch, n_past, logits_all):
+                self.batches.append((list(batch), n_past, logits_all))
+
+        class DummyCtx:
+            def __init__(self, n_vocab=100):
+                self._n_vocab = n_vocab
+                self.latest_logits = None
+            def kv_cache_seq_rm(self, *args):
+                return True
+            def decode(self, batch_obj):
+                last_batch, _, _ = batch_obj.batches[-1]
+                n_tok = len(last_batch)
+                self.latest_logits = (ctypes.c_float * (n_tok * self._n_vocab))()
+            def get_logits(self):
+                return self.latest_logits
+
+        class MockLlama:
+            def __init__(self, n_ctx=8192, n_batch=512, n_vocab=100, logits_all=False, draft_model=None):
+                self.n_ctx_val = n_ctx
+                self.n_batch = n_batch
+                self._n_vocab = n_vocab
+                self._logits_all = True if draft_model is not None else logits_all
+                self.draft_model = draft_model
+                self.n_tokens = 0
+                self._requires_eval = True
+                self.input_ids = np.zeros(n_ctx, dtype=np.intc)
+                # llama-cpp-python default allocation when logits_all=False: shape (n_batch, n_vocab)
+                self.scores = np.ndarray((n_batch if not logits_all else n_ctx, n_vocab), dtype=np.single)
+                self._ctx = DummyCtx(n_vocab)
+                self._batch = DummyBatch()
+
+            def n_vocab(self):
+                return self._n_vocab
+
+            def n_ctx(self):
+                return self.n_ctx_val
+
+            def reset(self):
+                self.n_tokens = 0
+                self._requires_eval = True
+
+            def eval(self, tokens):
+                # Standard unpatched eval that fails on n_past >= n_batch
+                self._ctx.kv_cache_seq_rm(-1, self.n_tokens, -1)
+                for i in range(0, len(tokens), self.n_batch):
+                    batch = tokens[i : min(len(tokens), i + self.n_batch)]
+                    n_past = self.n_tokens
+                    n_tokens = len(batch)
+                    self._batch.set_batch(batch=batch, n_past=n_past, logits_all=self._logits_all)
+                    self._ctx.decode(self._batch)
+                    self.input_ids[n_past : n_past + n_tokens] = batch
+                    if self._logits_all:
+                        rows = n_tokens
+                        cols = self._n_vocab
+                        logits = np.ctypeslib.as_array(self._ctx.get_logits(), shape=(rows * cols,))
+                        # This line raises ValueError when n_past >= len(self.scores)
+                        self.scores[n_past : n_past + n_tokens, :].reshape(-1)[::] = logits
+                    self.n_tokens += n_tokens
+
+            @property
+            def _scores(self):
+                return self.scores[: self.n_tokens, :]
+
+        # Test unpatched behavior fails on long prompt (e.g. 2056 tokens with n_batch=512)
+        unpatched_llm = MockLlama(n_ctx=8192, n_batch=512, n_vocab=100, draft_model=object())
+        prompt_tokens = list(range(1, 2057)) # 2056 tokens
+        with self.assertRaises(ValueError):
+            unpatched_llm.eval(prompt_tokens)
+
+        # Now test patched behavior
+        import sys
+        import types
+        mock_module = types.ModuleType("llama_cpp")
+        mock_module.Llama = MockLlama
+        with unittest.mock.patch.dict(sys.modules, {"llama_cpp": mock_module}):
+            res = patch_llama_eval_and_scores_safe()
+            self.assertTrue(res)
+
+            llm = MockLlama(n_ctx=8192, n_batch=512, n_vocab=100, draft_model=object())
+            # Should evaluate full 2056 tokens without raising ValueError
+            llm.eval(prompt_tokens)
+            self.assertEqual(llm.n_tokens, 2056)
+            self.assertFalse(llm._requires_eval)
+
+            # Check _scores negative indexing for sampling
+            last_token_scores = llm._scores[-1, :]
+            self.assertEqual(last_token_scores.shape, (100,))
+
+            # Single token eval (generation phase)
+            llm.eval([999])
+            self.assertEqual(llm.n_tokens, 2057)
+            self.assertEqual(llm._scores[-1, :].shape, (100,))
+
+            # Reset clears bounded state
+            llm.reset()
+            self.assertEqual(llm.n_tokens, 0)
+            self.assertFalse(getattr(llm, "_bounded_scores", False))
+
 
 if __name__ == "__main__":
     unittest.main()

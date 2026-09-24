@@ -688,6 +688,90 @@ _MTP_LOAD_ENABLED = False
 _MTP_RS_SEQ = 8
 
 
+def patch_llama_eval_and_scores_safe() -> bool:
+    """Patches llama_cpp.Llama.eval, _scores property, and reset to prevent ValueError:
+    'could not broadcast input array from shape (...) into shape (0,)'
+    when speculative decoding / _logits_all is enabled and prompt length or n_past
+    exceeds n_batch, and avoids giant host-RAM allocations on large context windows.
+    """
+    try:
+        import llama_cpp
+        if getattr(llama_cpp.Llama, "_safe_scores_eval_patched", False):
+            return True
+        llama_cpp.Llama._safe_scores_eval_patched = True
+
+        def safe_eval(self, tokens: Any):
+            self._ctx.kv_cache_seq_rm(-1, self.n_tokens, -1)
+            for i in range(0, len(tokens), self.n_batch):
+                batch = tokens[i : min(len(tokens), i + self.n_batch)]
+                n_past = self.n_tokens
+                n_tokens = len(batch)
+                self._batch.set_batch(
+                    batch=batch, n_past=n_past, logits_all=self._logits_all
+                )
+                self._ctx.decode(self._batch)
+                # Save tokens
+                if hasattr(self, "input_ids") and self.input_ids is not None:
+                    if n_past + n_tokens > len(self.input_ids):
+                        new_len = max(len(self.input_ids) * 2, n_past + n_tokens)
+                        self.input_ids = np.resize(self.input_ids, new_len)
+                    self.input_ids[n_past : n_past + n_tokens] = batch
+                # Save logits
+                if self._logits_all:
+                    rows = n_tokens
+                    cols = getattr(self, "_n_vocab", None) or (self.n_vocab() if hasattr(self, "n_vocab") else 0)
+                    raw_logits = self._ctx.get_logits()
+                    if raw_logits and cols > 0:
+                        logits = np.ctypeslib.as_array(
+                            raw_logits, shape=(rows * cols,)
+                        )
+                        target_batch_cap = max(rows, getattr(self, "n_batch", 512))
+                        if (
+                            not hasattr(self, "scores")
+                            or self.scores is None
+                            or getattr(self.scores, "ndim", 0) != 2
+                            or self.scores.shape[0] < rows
+                            or self.scores.shape[1] != cols
+                        ):
+                            self.scores = np.ndarray((target_batch_cap, cols), dtype=np.single)
+
+                        if not getattr(self, "_bounded_scores", False) and (n_past + n_tokens) <= self.scores.shape[0]:
+                            self.scores[n_past : n_past + n_tokens, :].reshape(-1)[::] = logits
+                        else:
+                            self._bounded_scores = True
+                            self.scores[:rows, :].reshape(-1)[::] = logits
+                        self._last_eval_n_tokens = rows
+                # Update n_tokens
+                self.n_tokens += n_tokens
+                self._requires_eval = False
+
+        llama_cpp.Llama.eval = safe_eval
+
+        def safe_scores(self) -> np.ndarray:
+            if not hasattr(self, "scores") or self.scores is None:
+                n_vocab = getattr(self, "_n_vocab", None) or (self.n_vocab() if hasattr(self, "n_vocab") else 0)
+                return np.zeros((0, n_vocab), dtype=np.single)
+            if getattr(self, "_bounded_scores", False) or self.n_tokens > len(self.scores):
+                last_tokens = getattr(self, "_last_eval_n_tokens", 1)
+                valid_len = max(1, min(last_tokens, len(self.scores)))
+                return self.scores[:valid_len, :]
+            return self.scores[: self.n_tokens, :]
+
+        llama_cpp.Llama._scores = property(safe_scores)
+
+        orig_reset = llama_cpp.Llama.reset
+        def safe_reset(self):
+            orig_reset(self)
+            self._bounded_scores = False
+            self._last_eval_n_tokens = 0
+
+        llama_cpp.Llama.reset = safe_reset
+        return True
+    except Exception as e:
+        logger.debug("Could not patch llama_cpp safe eval/scores: %s", e)
+        return False
+
+
 def patch_llama_for_mtp_if_needed(load_mtp: bool = True, n_rs_seq: int = 8):
     """Configures llama-cpp-python internals so models load MTP weights
     and enable recurrent state rollback snapshots.
@@ -695,6 +779,9 @@ def patch_llama_for_mtp_if_needed(load_mtp: bool = True, n_rs_seq: int = 8):
     global _MTP_LOAD_ENABLED, _MTP_RS_SEQ
     _MTP_LOAD_ENABLED = bool(load_mtp)
     _MTP_RS_SEQ = max(_MTP_RS_SEQ, n_rs_seq)
+
+    # Always ensure safe eval and scores are patched
+    patch_llama_eval_and_scores_safe()
 
     try:
         from llama_cpp import _internals
@@ -726,6 +813,7 @@ def patch_llama_for_mtp_if_needed(load_mtp: bool = True, n_rs_seq: int = 8):
 
 def attach_mtp_draft_model(llm: Any) -> Optional[MtpDraftModel]:
     """Attaches an MtpDraftModel to a loaded Llama instance if MTP is supported."""
+    patch_llama_eval_and_scores_safe()
     if not are_mtp_symbols_available():
         logger.warning("llama.cpp shared library does not export native nextn symbols; disabling MTP draft model")
         return None

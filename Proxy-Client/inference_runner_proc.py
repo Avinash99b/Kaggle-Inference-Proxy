@@ -2799,6 +2799,11 @@ def main() -> None:
 
     try:
         from llama_cpp import Llama
+        try:
+            from model_capabilities import patch_llama_eval_and_scores_safe
+            patch_llama_eval_and_scores_safe()
+        except Exception as e:
+            logger.debug("Could not patch safe eval/scores: %s", e)
     except Exception as e:
         _emit({"type": "load_error", "error": f"could not import llama_cpp: {e}"})
         return

@@ -521,6 +521,11 @@ def ensure_llama_cpp_backend():
 ensure_llama_cpp_backend()
 try:
     from llama_cpp import Llama  # noqa: E402
+    try:
+        from model_capabilities import patch_llama_eval_and_scores_safe
+        patch_llama_eval_and_scores_safe()
+    except Exception as e:
+        logger.debug("Could not patch safe eval/scores on import: %s", e)
 except ImportError:
     Llama = None
 
