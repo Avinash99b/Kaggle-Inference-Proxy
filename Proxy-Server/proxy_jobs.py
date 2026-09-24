@@ -213,6 +213,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                                  worker: Any, registry: Optional[Any] = None):
     """True token-by-token SSE stream for jobs delivered over a worker's WebSocket."""
     role_sent = False
+    last_finish_reason = None
     exiting_via_generator_exit = False
     had_fatal_write_error = False
     ping_interval = CONFIG.get("stream_ping_interval_seconds", 1.0)
@@ -286,6 +287,8 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
 
             delta_text = item.get("delta", "") or ""
             finish_reason = item.get("finish_reason")
+            if finish_reason is not None:
+                last_finish_reason = finish_reason
 
             if kind == "chat":
                 if not role_sent:
@@ -334,6 +337,21 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         if job.liveness_task is not None and not job.liveness_task.done():
             job.liveness_task.cancel()
         if not exiting_via_generator_exit and not had_fatal_write_error:
+            if last_finish_reason is None:
+                final_finish = "tool_calls" if getattr(job, "tool_calls", None) else "stop"
+                if kind == "chat":
+                    final_chunk = {
+                        "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
+                        "created": int(time.time()), "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}],
+                    }
+                else:
+                    final_chunk = {
+                        "id": f"cmpl-{job.id}", "object": "text_completion",
+                        "created": int(time.time()), "model": model,
+                        "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": final_finish}],
+                    }
+                yield f"data: {json.dumps(final_chunk)}\n\n"
             yield "data: [DONE]\n\n"
 
 

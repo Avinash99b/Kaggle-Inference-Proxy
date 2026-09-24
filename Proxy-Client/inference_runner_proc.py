@@ -2264,11 +2264,16 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
         model_template = getattr(llm, "metadata", {}).get("tokenizer.chat_template", "") or ""
         model_uses_think = "<think>" in model_template
         emitted_think_prefix = False
+        last_raw_finish_reason = None
+        has_emitted_finish_reason = False
+
         for chunk in gen:
             choice = chunk["choices"][0]
             delta = choice.get("delta", {}) or {}
             text = _coerce_content_text(delta.get("content"))
             finish_reason = choice.get("finish_reason")
+            if finish_reason:
+                last_raw_finish_reason = finish_reason
 
             if text:
                 completion_tokens += 1
@@ -2312,15 +2317,29 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                 for tc_idx, tc in enumerate(new_tool_calls):
                     _emit_tool_call_streaming(job_id, tc, tc_idx)
 
-            if text or finish_reason:
-                _emit(
-                    {
-                        "type": "token",
-                        "job_id": job_id,
-                        "delta": text,
-                        "finish_reason": finish_reason,
-                    }
-                )
+            if streaming_parser is not None:
+                # When parsing tool calls, defer finish_reason until parser finalizes
+                if text:
+                    _emit(
+                        {
+                            "type": "token",
+                            "job_id": job_id,
+                            "delta": text,
+                            "finish_reason": None,
+                        }
+                    )
+            else:
+                if text or finish_reason:
+                    if finish_reason:
+                        has_emitted_finish_reason = True
+                    _emit(
+                        {
+                            "type": "token",
+                            "job_id": job_id,
+                            "delta": text,
+                            "finish_reason": finish_reason,
+                        }
+                    )
 
         # Emit any fully-collected structured (forced) tool calls as token
         # events before finalizing, so the SSE stream carries them.
@@ -2341,21 +2360,44 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
         all_tool_calls = []
         if streaming_parser is not None:
             final_content, final_tool_calls = streaming_parser.finalize()
-            # Only include calls not already emitted during streaming, to avoid
-            # re-delivering via stream_done calls the client already received
-            # as stream_chunk token events.
             emitted_ids = {tc["id"] for tc in streaming_parser.emitted_tool_calls}
             truly_new = [tc for tc in final_tool_calls if tc["id"] not in emitted_ids]
             for tc_idx, tc in enumerate(truly_new):
                 _emit_tool_call_streaming(job_id, tc, tc_idx)
-            # done_result carries the complete canonical list: already-emitted + truly-new
             all_tool_calls = list(streaming_parser.emitted_tool_calls) + truly_new
+
+            # Emit clean terminating token choice for the streaming parser
+            final_finish_reason = "tool_calls" if all_tool_calls else (last_raw_finish_reason or "stop")
+            _emit(
+                {
+                    "type": "token",
+                    "job_id": job_id,
+                    "delta": "",
+                    "finish_reason": final_finish_reason,
+                }
+            )
+            has_emitted_finish_reason = True
+        elif not has_emitted_finish_reason:
+            _emit(
+                {
+                    "type": "token",
+                    "job_id": job_id,
+                    "delta": "",
+                    "finish_reason": last_raw_finish_reason or "stop",
+                }
+            )
+            has_emitted_finish_reason = True
     else:
+        has_emitted_finish_reason = False
+        last_raw_finish_reason = None
         gen = llm(prompt=job["prompt"], stream=True, **gen_kwargs)
         for chunk in gen:
             choice = chunk["choices"][0]
             text = choice.get("text", "") or ""
             finish_reason = choice.get("finish_reason")
+            if finish_reason:
+                last_raw_finish_reason = finish_reason
+                has_emitted_finish_reason = True
             if text:
                 completion_tokens += 1
             if text or finish_reason:
@@ -2367,6 +2409,16 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                         "finish_reason": finish_reason,
                     }
                 )
+        if not has_emitted_finish_reason:
+            _emit(
+                {
+                    "type": "token",
+                    "job_id": job_id,
+                    "delta": "",
+                    "finish_reason": last_raw_finish_reason or "stop",
+                }
+            )
+            has_emitted_finish_reason = True
 
     logger.debug(
         "job %s finished streaming, completion_tokens=%d", job_id, completion_tokens

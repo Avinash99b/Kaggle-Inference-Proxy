@@ -102,6 +102,11 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             return StreamingResponse(
                 real_stream_generator(job, model, "chat", request, worker, reg),
                 media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
 
         payload = {
@@ -117,6 +122,11 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             return StreamingResponse(
                 fake_sse_stream(lambda: to_stream_chat_chunk(job.id, model, result)),
                 media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
         return JSONResponse(response_data)
 
@@ -153,6 +163,11 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             return StreamingResponse(
                 real_stream_generator(job, model, "completion", request, worker, reg),
                 media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
 
         payload = {
@@ -167,6 +182,11 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             return StreamingResponse(
                 fake_sse_stream(lambda: to_stream_text_chunk(job.id, model, result)),
                 media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
         return JSONResponse(response_data)
 
