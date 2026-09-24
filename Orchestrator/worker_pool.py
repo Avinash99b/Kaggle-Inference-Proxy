@@ -682,79 +682,43 @@ class Orchestrator:
         force_login: bool = False,
         manual_refresh: bool = False,
     ) -> Dict[str, bool]:
-        """Refresh GPU quotas for all accounts concurrently using stored Playwright sessions."""
+        """Refresh GPU quotas for all accounts concurrently from Redis snapshots."""
         results_map: Dict[str, bool] = {}
 
         async def _refresh_single(account: AccountState):
             account_id = account.account_id
             try:
-                if not manual_refresh:
-                    snap = self.sessions.get_status_snapshot(account_id)
-                    if snap.get("status") == "SESSION_EXPIRED" or not self.sessions.has_session(account_id):
-                        reloaded = False
-                        if self.sessions.redis and self.sessions.redis.available:
-                            reloaded = self.sessions.reload_session_from_sources(account_id)
-                        snap = self.sessions.get_status_snapshot(account_id)
-                        if not reloaded and (snap.get("status") == "SESSION_EXPIRED" or not self.sessions.has_session(account_id)):
-                            logger.info(
-                                f"Skipping background quota refresh for {account_id}: "
-                                f"session is missing or expired (status={snap.get('status')}). Login is disabled."
-                            )
-                            account.session_status = snap.get("status", "unknown")
-                            account.session_last_verified = snap.get("last_verified")
-                            account.session_next_reauth_after = snap.get("next_reauth_after")
-                            account.session_last_auth_failure = snap.get("last_auth_failure")
-                            results_map[account_id] = False
-                            return
+                quota = None
+                if self.sessions.redis and self.sessions.redis.available:
+                    try:
+                        quota = self.sessions.redis.load_quota(account_id)
+                    except Exception as e:
+                        logger.warning(f"Failed to load quota from Redis for {account_id}: {e}")
 
-                result = await self.kaggle.refresh_quota(
-                    account,
-                    force_login=force_login,
-                    manual_refresh=manual_refresh,
-                )
+                if quota and isinstance(quota, dict):
+                    account.gpu_quota_total_seconds = quota.get("gpu_quota_total_seconds", 0) or 0
+                    account.gpu_quota_used_seconds = quota.get("gpu_quota_used_seconds", 0) or 0
+                    account.gpu_quota_remaining_seconds = quota.get("gpu_quota_remaining_seconds", 0) or 0
+                    account.gpu_quota_refresh_time = quota.get("gpu_quota_refresh_time", "") or ""
+                    account.last_quota_update = quota.get("last_quota_update") or time.time()
+                else:
+                    if not account.last_quota_update:
+                        account.last_quota_update = time.time()
 
                 snapshot = self.sessions.get_status_snapshot(account_id)
-                account.session_status = snapshot["status"]
-                account.session_last_verified = snapshot["last_verified"]
-                account.session_next_reauth_after = snapshot["next_reauth_after"]
-                account.session_last_auth_failure = snapshot["last_auth_failure"]
+                account.session_status = snapshot.get("status", account.session_status)
+                account.session_last_verified = snapshot.get("last_verified", account.session_last_verified)
+                account.session_next_reauth_after = snapshot.get("next_reauth_after", account.session_next_reauth_after)
+                account.session_last_auth_failure = snapshot.get("last_auth_failure", account.session_last_auth_failure)
 
-                if result is None:
-                    logger.info(
-                        f"Skipping quota update for {account_id} this cycle "
-                        f"(session unavailable/expired; status={account.session_status})."
-                    )
-                    results_map[account_id] = False
-                    return
-
-                total, used, remaining, refresh_time = result
-                account.gpu_quota_total_seconds = total
-                account.gpu_quota_used_seconds = used
-                account.gpu_quota_remaining_seconds = remaining
-                account.gpu_quota_refresh_time = refresh_time
-                account.last_quota_update = time.time()
-
-                if self.sessions.redis is not None:
-                    try:
-                        self.sessions.redis.save_quota(account_id, {
-                            "gpu_quota_total_seconds": total,
-                            "gpu_quota_used_seconds": used,
-                            "gpu_quota_remaining_seconds": remaining,
-                            "gpu_quota_refresh_time": refresh_time,
-                            "last_quota_update": time.time(),
-                        })
-                        logger.info(f"[QUOTA_PERSIST] account={account_id} result=success")
-                    except Exception as e:
-                        logger.error(f"[QUOTA_PERSIST] account={account_id} result=failure: {e}")
-
-                logger.info(f"Updated quota for {account_id}: {remaining}s remaining")
+                logger.info(f"Updated quota for {account_id}: {account.gpu_quota_remaining_seconds}s remaining")
 
                 await self.websocket.broadcast({
                     "event": "quota_update",
                     "account_id": account_id,
-                    "gpu_quota_remaining_seconds": remaining,
-                    "gpu_quota_total_seconds": total,
-                    "gpu_quota_used_seconds": used,
+                    "gpu_quota_remaining_seconds": account.gpu_quota_remaining_seconds,
+                    "gpu_quota_total_seconds": account.gpu_quota_total_seconds,
+                    "gpu_quota_used_seconds": account.gpu_quota_used_seconds,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
                 results_map[account_id] = True
@@ -1062,7 +1026,6 @@ class Orchestrator:
             acc for acc in self.accounts.values()
             if acc.account_id not in previous_failed_accounts
             and acc.kaggle_api_token
-            and acc.gpu_quota_remaining_seconds >= quota_needed
         ]
         candidate_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
 
@@ -1162,11 +1125,6 @@ class Orchestrator:
             )
 
         quota_needed = estimated_hours * 3600
-        if account.gpu_quota_remaining_seconds < quota_needed:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Insufficient quota. Need {quota_needed}s, have {account.gpu_quota_remaining_seconds}s"
-            )
 
         if account.deployment:
             live_deployment_id = await self._reconcile_account_deployment(account)

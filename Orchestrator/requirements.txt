@@ -11,9 +11,6 @@ requests>=2.31.0
 # Kaggle Integration
 kaggle>=1.5.13
 
-# Kaggle Quota Scraping / Browser Automation
-playwright>=1.57.0
-
 # WebSocket / SSE Support
 websockets>=12.0
 sse-starlette>=3.4.5

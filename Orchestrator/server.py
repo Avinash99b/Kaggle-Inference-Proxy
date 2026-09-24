@@ -183,47 +183,43 @@ async def refresh_all_accounts():
 
 
 async def refresh_account(account_id: str):
-    """Refresh quota and session for a single account."""
+    """Refresh quota and session for a single account from Redis."""
     orch = get_orchestrator()
     if account_id not in orch.accounts:
         raise HTTPException(status_code=404, detail="Account not found")
 
     account = orch.accounts[account_id]
-    result = await orch.kaggle.refresh_quota(account, manual_refresh=True)
+    quota = None
+    if orch.sessions.redis and orch.sessions.redis.available:
+        try:
+            quota = orch.sessions.redis.load_quota(account.account_id)
+        except Exception as e:
+            logger.warning(f"Failed to load quota from Redis for {account.account_id}: {e}")
 
-    snapshot = orch.sessions.get_status_snapshot(account.account_id)
-    account.session_status = snapshot["status"]
-    account.session_last_verified = snapshot["last_verified"]
-    account.session_next_reauth_after = snapshot["next_reauth_after"]
-    account.session_last_auth_failure = snapshot["last_auth_failure"]
+    if quota and isinstance(quota, dict):
+        total = quota.get("gpu_quota_total_seconds", 0) or 0
+        used = quota.get("gpu_quota_used_seconds", 0) or 0
+        remaining = quota.get("gpu_quota_remaining_seconds", 0) or 0
+        refresh_time = quota.get("gpu_quota_refresh_time", "") or ""
+        last_update = quota.get("last_quota_update") or time.time()
+    else:
+        total = account.gpu_quota_total_seconds
+        used = account.gpu_quota_used_seconds
+        remaining = account.gpu_quota_remaining_seconds
+        refresh_time = account.gpu_quota_refresh_time
+        last_update = time.time()
 
-    if result is None:
-        orch.state.save(orch.accounts, orch.deployments)
-        logger.error(f"[REFRESH_COMPLETE] account={account_id} result=failure status={account.session_status}")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to refresh quota for account {account_id}: session expired or reauthentication failed (status={account.session_status})"
-        )
-
-    total, used, remaining, refresh_time = result
     account.gpu_quota_total_seconds = total
     account.gpu_quota_used_seconds = used
     account.gpu_quota_remaining_seconds = remaining
     account.gpu_quota_refresh_time = refresh_time
-    account.last_quota_update = time.time()
+    account.last_quota_update = last_update
 
-    if orch.sessions.redis is not None:
-        try:
-            orch.sessions.redis.save_quota(account.account_id, {
-                "gpu_quota_total_seconds": total,
-                "gpu_quota_used_seconds": used,
-                "gpu_quota_remaining_seconds": remaining,
-                "gpu_quota_refresh_time": refresh_time,
-                "last_quota_update": time.time(),
-            })
-            logger.info(f"[QUOTA_PERSIST] account={account_id} result=success")
-        except Exception as e:
-            logger.error(f"[QUOTA_PERSIST] account={account_id} result=failure: {e}")
+    snapshot = orch.sessions.get_status_snapshot(account.account_id)
+    account.session_status = snapshot.get("status", account.session_status)
+    account.session_last_verified = snapshot.get("last_verified", account.session_last_verified)
+    account.session_next_reauth_after = snapshot.get("next_reauth_after", account.session_next_reauth_after)
+    account.session_last_auth_failure = snapshot.get("last_auth_failure", account.session_last_auth_failure)
 
     logger.info(f"Updated quota for {account.account_id}: {remaining}s remaining")
 
@@ -732,7 +728,6 @@ async def set_workers_count(body: dict):
             acc for acc in orch.accounts.values()
             if acc.deployment is None
             and acc.kaggle_api_token
-            and acc.gpu_quota_remaining_seconds >= (estimated_hours * 3600)
         ]
         available_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
 
@@ -772,6 +767,13 @@ async def set_workers_count(body: dict):
         "created_deployments": created_deployments,
         "stopped_deployments": stopped_deployments,
     }
+
+
+async def scale_deployments(body: Optional[dict] = None, **kwargs):
+    """Alias for set_workers_count supporting both dict body and keyword arguments."""
+    payload = dict(body or {})
+    payload.update(kwargs)
+    return await set_workers_count(payload)
 
 
 async def websocket_endpoint(websocket: WebSocket):

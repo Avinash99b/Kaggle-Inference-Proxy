@@ -358,7 +358,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isOverQuota || !modelFile || !repo) return;
+    if (!modelFile || !repo) return;
 
     createDeployment.mutate(
       {
@@ -553,7 +553,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
             </Button>
             <Button
               type="submit"
-              disabled={isOverQuota || !modelFile || !repo || createDeployment.isPending}
+              disabled={!modelFile || !repo || createDeployment.isPending}
               data-testid="button-submit-deploy"
             >
               {createDeployment.isPending && (

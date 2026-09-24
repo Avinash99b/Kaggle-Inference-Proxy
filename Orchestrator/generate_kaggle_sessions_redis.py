@@ -267,7 +267,14 @@ def load_creds_from_redis(redis_client: Redis, key_suffix: str = DEFAULT_KEY_SUF
     return []
 
 
-def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> dict:
+def login_account(
+    playwright,
+    account: dict,
+    headed: bool,
+    timeout_sec: int,
+    redis_client: Optional[Any] = None,
+    key_suffix: str = DEFAULT_KEY_SUFFIX,
+) -> dict:
     """Logs into Kaggle using Playwright and returns storage_state dict."""
     username = account.get("username")
     password = account.get("password")
@@ -366,6 +373,42 @@ def login_account(playwright, account: dict, headed: bool, timeout_sec: int) -> 
             raise RuntimeError(f"Session validation failed immediately after login (HTTP {test_res.status}): {test_res.text()[:200]}")
 
         print(f"[{account_id}] Session verification PASSED (HTTP 200).")
+
+        try:
+            quota_json = test_res.json()
+            gpu_quota = quota_json.get("gpuQuota", {})
+            total_val = gpu_quota.get("totalTimeAllowed", "0s")
+            used_val = gpu_quota.get("timeUsed", "0s")
+
+            def _parse_time(s: Any) -> int:
+                if isinstance(s, str):
+                    stripped = s.strip()
+                    if stripped.endswith("s"):
+                        return int(float(stripped[:-1]))
+                    return int(round(float(stripped) * 3600))
+                elif isinstance(s, (int, float)):
+                    return int(s)
+                return 0
+
+            total_sec = _parse_time(total_val)
+            used_sec = _parse_time(used_val)
+            remaining_sec = max(0, total_sec - used_sec)
+            refresh_time = quota_json.get("quotaRefreshTime", "") or ""
+
+            quota_snapshot = {
+                "gpu_quota_total_seconds": total_sec,
+                "gpu_quota_used_seconds": used_sec,
+                "gpu_quota_remaining_seconds": remaining_sec,
+                "gpu_quota_refresh_time": refresh_time,
+                "last_quota_update": time.time(),
+            }
+            if redis_client is not None:
+                quota_redis_key = f"kaggle-quota-{key_suffix}:{account_id}"
+                redis_client.set(quota_redis_key, json.dumps(quota_snapshot), ex=SESSION_TTL_SECONDS)
+                print(f"[{account_id}] Saved quota snapshot to Redis key '{quota_redis_key}': {remaining_sec}s remaining.")
+        except Exception as e:
+            print(f"[{account_id}] Warning: Failed to parse/save quota snapshot to Redis: {e}", file=sys.stderr)
+
         return storage_state
     finally:
         try:
@@ -432,7 +475,14 @@ def main():
             print(f" Processing Account: {account_id}")
             print(f"==================================================")
             try:
-                storage_state = login_account(pw, acc, args.headed, args.timeout)
+                storage_state = login_account(
+                    pw,
+                    acc,
+                    args.headed,
+                    args.timeout,
+                    redis_client=r,
+                    key_suffix=args.key_suffix,
+                )
 
                 now_dt = datetime.now(timezone.utc)
                 now_iso = now_dt.isoformat()

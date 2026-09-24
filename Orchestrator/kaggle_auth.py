@@ -1,9 +1,9 @@
 """
 kaggle_auth.py
 
-Kaggle authentication, API integration, and Playwright session management:
+Kaggle authentication, API integration, and session management:
 - KaggleSessionError: Raised for session-auth issues.
-- KaggleSessionManager: Headless Playwright storage_state manager for scraping GPU quotas.
+- KaggleSessionManager: Storage_state and session manager for Kaggle accounts.
 - KaggleService: Official Kaggle API client (kernel push/status/delete/list) with lazy per-call auth.
 """
 
@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import concurrent.futures
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -22,8 +21,6 @@ import random
 import sys
 import threading
 from typing import Any, Dict, List, Optional, Set
-from urllib.parse import unquote
-import requests
 
 from fastapi import HTTPException
 
@@ -39,10 +36,8 @@ try:
         DeploymentState,
         OrchestratorConfig,
         KAGGLE_BASE,
-        KAGGLE_HOMEPAGE_URL,
         KERNELS_WORKDIR,
         NOTEBOOK_SLUG_PREFIX,
-        QUOTA_ENDPOINT,
         REAUTH_MAX_DAYS,
         REAUTH_MIN_DAYS,
         SESSIONS_ENV_VAR,
@@ -57,10 +52,8 @@ except (ImportError, ValueError):
         DeploymentState,
         OrchestratorConfig,
         KAGGLE_BASE,
-        KAGGLE_HOMEPAGE_URL,
         KERNELS_WORKDIR,
         NOTEBOOK_SLUG_PREFIX,
-        QUOTA_ENDPOINT,
         REAUTH_MAX_DAYS,
         REAUTH_MIN_DAYS,
         SESSIONS_ENV_VAR,
@@ -79,25 +72,17 @@ class KaggleSessionError(Exception):
 
 class KaggleSessionManager:
     """
-    Owns every account's Playwright `storage_state` in memory.
+    Owns every account's storage_state in memory.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._sessions: Dict[str, dict] = {}
         self._loaded = False
-        self._playwright = None
-        self._browser = None
-        self._browser_lock = threading.Lock()
         self.redis: Optional[RedisStore] = None
-        self._pw_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="kaggle-playwright"
-        )
 
-    def _run_on_playwright_thread(self, fn, *args, **kwargs):
-        """Runs `fn(*args, **kwargs)` on the single dedicated Playwright thread."""
-        future = self._pw_executor.submit(fn, *args, **kwargs)
-        return future.result()
+    def close(self):
+        pass
 
     # -- Loading -------------------------------------------------------
 
@@ -263,159 +248,6 @@ class KaggleSessionManager:
     def _format_iso(dt: datetime) -> str:
         return dt.astimezone(timezone.utc).isoformat()
 
-    # -- Playwright plumbing ---------------------------------------------
-
-    def _ensure_playwright(self):
-        if self._playwright is None:
-            from playwright.sync_api import sync_playwright
-            self._playwright = sync_playwright().start()
-        return self._playwright
-
-    def _get_browser(self):
-        """
-        Maintains a SINGLE persistent headless Chromium instance across all sessions
-        to eliminate process churn and prevent memory/CPU exhaustion in low-resource environments.
-        """
-        with self._browser_lock:
-            if self._browser is None or not self._browser.is_connected():
-                pw = self._ensure_playwright()
-                launch_args = [
-                    "--headless=new",
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-software-rasterizer",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                    "--mute-audio",
-                ]
-                self._browser = pw.chromium.launch(
-                    headless=True,
-                    args=launch_args,
-                )
-                logger.info("KaggleSessionManager: Launched single persistent headless Chromium instance.")
-            return self._browser
-
-    def close(self):
-        def _stop():
-            with self._browser_lock:
-                if self._browser is not None:
-                    try:
-                        self._browser.close()
-                    except Exception:
-                        pass
-                    self._browser = None
-            if self._playwright is not None:
-                try:
-                    self._playwright.stop()
-                except Exception:
-                    pass
-                self._playwright = None
-
-        try:
-            self._pw_executor.submit(_stop).result(timeout=10)
-        except Exception:
-            pass
-
-        self._pw_executor.shutdown(wait=False, cancel_futures=True)
-
-    @contextmanager
-    def _browser_context(self, storage_state: Optional[dict]):
-        """Creates an isolated context in the single shared Chromium browser instance."""
-        browser = self._get_browser()
-        context = browser.new_context(
-            storage_state=storage_state if storage_state else None,
-            viewport={"width": 1280, "height": 800},
-            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        )
-        context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = { runtime: {} };
-        """)
-        try:
-            yield context
-        finally:
-            try:
-                context.close()
-            except Exception:
-                pass
-
-    # -- Quota scraping using a stored session ---------------------------
-
-    @staticmethod
-    def _get_xsrf_token(page) -> str:
-        token = page.evaluate(
-            """
-            () => {
-            const cookies = document.cookie.split(';').map(c => c.trim());
-            const pick = (name) => {
-                const hit = cookies.find(c => c.startsWith(name + '='));
-                return hit ? hit.slice(name.length + 1) : '';
-            };
-            return pick('XSRF-TOKEN') || pick('CSRF-TOKEN') || pick('__Host-XSRF-TOKEN');
-            }
-            """
-        )
-        if not token:
-            return ""
-        try:
-            return unquote(token)
-        except Exception:
-            return token
-
-    def _try_quota_with_storage_state(self, storage_state: dict) -> dict:
-        cookies = storage_state.get("cookies", []) if isinstance(storage_state, dict) else []
-        xsrf = ""
-        for target_name in ("XSRF-TOKEN", "__Host-XSRF-TOKEN", "CSRF-TOKEN"):
-            for c in cookies:
-                if c.get("name") == target_name:
-                    xsrf = unquote(c.get("value", ""))
-                    break
-            if xsrf:
-                break
-
-        cookie_dict = {c["name"]: c["value"] for c in cookies if "name" in c and "value" in c}
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        }
-        if xsrf:
-            headers["x-xsrf-token"] = xsrf
-
-        try:
-            resp = requests.post(
-                f"{KAGGLE_BASE}{QUOTA_ENDPOINT}",
-                json={},
-                cookies=cookie_dict,
-                headers=headers,
-                timeout=15,
-            )
-        except Exception as e:
-            raise KaggleSessionError(f"Quota network request failed: {e}")
-
-        if resp.status_code in (401, 403):
-            raise KaggleSessionError(
-                f"Quota endpoint rejected the request -- session no longer authenticated (HTTP {resp.status_code})"
-            )
-
-        text = resp.text.strip()
-        if text.startswith("<!doctype") or text.startswith("<html") or "recaptcha" in text.lower():
-            raise KaggleSessionError("Kaggle returned bot challenge HTML -- session is expired or invalid")
-
-        if not resp.ok:
-            raise KaggleSessionError(f"Quota endpoint returned HTTP {resp.status_code}: {text[:150]}")
-
-        try:
-            quota_json = resp.json()
-        except Exception:
-            raise KaggleSessionError(f"Failed to parse quota JSON (HTTP {resp.status_code}): {text[:150]}")
-
-        if not isinstance(quota_json, dict):
-            raise KaggleSessionError(f"Quota endpoint returned unexpected shape (not a JSON object): {quota_json!r}")
-
-        return quota_json
-
     def reload_session_from_sources(self, account_id: str) -> bool:
         """
         Attempts to reload a fresh storage_state for `account_id` from
@@ -510,65 +342,11 @@ class KaggleSessionManager:
         account: AccountState,
         force_login: bool = False,
         manual_refresh: bool = False,
-    ) -> dict:
-        """Main entry point used by KaggleService.refresh_quota."""
-        account_id = account.account_id
-        logger.info(f"[REFRESH_REQUEST] account={account_id} force_login={force_login} manual={manual_refresh}")
-
+    ) -> Optional[dict]:
+        """Reads quota snapshot from Redis if available."""
         if self.redis and self.redis.available:
-            self.reload_session_from_sources(account_id)
-
-        with self._lock:
-            entry = self._sessions.get(account_id)
-
-        if entry is None:
-            self.reload_session_from_sources(account_id)
-            with self._lock:
-                entry = self._sessions.get(account_id)
-
-        storage_state = entry.get("storage_state") if (entry and isinstance(entry, dict)) else None
-        last_error: Optional[Exception] = None
-
-        if storage_state:
-            logger.info(f"[SESSION_LOAD] account={account_id} source=in_memory")
-            for attempt in (1, 2):
-                try:
-                    logger.info(f"[QUOTA_REQUEST] account={account_id} attempt={attempt}")
-                    quota_json = self._try_quota_with_storage_state(storage_state)
-                    logger.info(f"[SESSION_VALIDATION] account={account_id} result=valid")
-                    logger.info(f"[QUOTA_RESULT] account={account_id} result=success")
-                    self._mark_verified(account_id)
-                    return quota_json
-                except KaggleSessionError as e:
-                    last_error = e
-                    logger.warning(f"[SESSION_VALIDATION] account={account_id} attempt={attempt}/2 result=error: {e}")
-                except Exception as e:
-                    last_error = e
-                    logger.warning(f"[SESSION_VALIDATION] account={account_id} attempt={attempt}/2 unexpected: {e}")
-
-            logger.info(f"[SESSION_VALIDATION] account={account_id} result=invalid -- attempting reload from storage")
-            reloaded = self.reload_session_from_sources(account_id)
-            if reloaded:
-                with self._lock:
-                    entry = self._sessions.get(account_id)
-                new_storage_state = entry.get("storage_state") if entry else None
-                if new_storage_state and new_storage_state != storage_state:
-                    try:
-                        logger.info(f"[QUOTA_REQUEST] account={account_id} with_reloaded_session")
-                        quota_json = self._try_quota_with_storage_state(new_storage_state)
-                        logger.info(f"[SESSION_VALIDATION] account={account_id} reloaded_result=valid")
-                        logger.info(f"[QUOTA_RESULT] account={account_id} result=success")
-                        self._mark_verified(account_id)
-                        return quota_json
-                    except Exception as e:
-                        last_error = e
-                        logger.warning(f"[SESSION_VALIDATION] account={account_id} reloaded_result=failed: {e}")
-
-        # Missing or expired session; orchestrator never attempts Playwright login
-        err_msg = str(last_error) if last_error else "Session missing or expired"
-        logger.warning(f"[SESSION_EXPIRED] account={account_id}: {err_msg}. Login is disabled in orchestrator.")
-        self._mark_expired(account_id, err_msg)
-        raise KaggleSessionError(f"Session for {account_id} is missing or expired; login is disabled in orchestrator")
+            return self.redis.load_quota(account.account_id)
+        return None
 
     def load_fallback_for_missing(self, missing_account_ids: Set[str]) -> Set[str]:
         """Loads KAGGLE_SESSIONS_JSON fallback for missing account sessions."""
@@ -787,43 +565,35 @@ class KaggleService:
         account: AccountState,
         force_login: bool = False,
         manual_refresh: bool = False,
-    ) -> Optional[tuple]:
-        """Fetches GPU quota for `account` using Playwright via KaggleSessionManager."""
-        if self.session_manager is None:
-            logger.error(
-                f"refresh_quota: KaggleSessionManager not initialized; cannot fetch quota for {account.account_id}."
-            )
-            return None
+    ) -> tuple[int, int, int, str]:
+        """Reads GPU quota for `account` from Redis snapshot (purely informational)."""
+        if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
+            try:
+                quota = self.session_manager.redis.load_quota(account.account_id)
+                if isinstance(quota, dict):
+                    def _to_sec(v: Any) -> int:
+                        if isinstance(v, str):
+                            stripped = v.strip()
+                            if stripped.endswith("s"):
+                                return int(float(stripped[:-1]))
+                            return int(round(float(stripped) * 3600))
+                        elif isinstance(v, (int, float)):
+                            return int(v)
+                        return 0
 
-        future = self.session_manager._pw_executor.submit(
-            self.session_manager.get_quota,
-            account,
-            force_login,
-            manual_refresh,
-        )
+                    total = _to_sec(quota.get("gpu_quota_total_seconds", 0))
+                    used = _to_sec(quota.get("gpu_quota_used_seconds", 0))
+                    remaining = _to_sec(quota.get("gpu_quota_remaining_seconds", total - used))
+                    refresh_time = str(quota.get("gpu_quota_refresh_time") or "")
+                    return total, used, remaining, refresh_time
+            except Exception as e:
+                logger.warning(f"refresh_quota: failed to read quota from Redis for {account.account_id}: {e}")
 
-        try:
-            quota = await asyncio.wrap_future(future)
-        except KaggleSessionError as e:
-            logger.warning(f"refresh_quota: skipping {account.account_id}: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"refresh_quota: unexpected error for {account.account_id}: {e}", exc_info=True)
-            return None
-
-        try:
-            gpu_quota = quota["gpuQuota"]
-            total = self._parse_seconds(gpu_quota["totalTimeAllowed"])
-            used = self._parse_seconds(gpu_quota["timeUsed"])
-            remaining = total - used
-            refresh_time = quota.get("quotaRefreshTime") or ""
-            return total, used, remaining, refresh_time
-        except Exception as e:
-            logger.error(
-                f"refresh_quota: quota JSON for {account.account_id} had unexpected "
-                f"shape: {e}. Raw: {quota!r}"
-            )
-            return None
+        total = getattr(account, "gpu_quota_total_seconds", 0) or 0
+        used = getattr(account, "gpu_quota_used_seconds", 0) or 0
+        remaining = getattr(account, "gpu_quota_remaining_seconds", 0) or 0
+        refresh_time = getattr(account, "gpu_quota_refresh_time", "") or ""
+        return total, used, remaining, refresh_time
 
     async def upload_notebook(
         self,

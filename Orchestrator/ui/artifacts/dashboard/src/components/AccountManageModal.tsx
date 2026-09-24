@@ -253,7 +253,7 @@ export function AccountManageModal({
                 </button>
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Used for automated headless Playwright login & quota synchronization.
+                Used for offline session seeding and account authentication.
               </p>
             </div>
 

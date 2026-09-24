@@ -93,7 +93,7 @@ Orchestrator/
 ├── accounts.py          # Redis-backed AccountRepository, legacy migration, secret masking
 ├── state.py             # Persistent state storage (RedisStore, StateManager)
 ├── deployment.py        # Notebook generation (NotebookGenerator) & HuggingFace integration
-├── kaggle_auth.py       # Kaggle API (KaggleService) & Playwright session management (KaggleSessionManager)
+├── kaggle_auth.py       # Kaggle API (KaggleService) & session state management (KaggleSessionManager)
 ├── worker_pool.py       # Orchestrator core engine, account lifecycle, failover & status loops
 ├── server.py            # FastAPI application factory, REST settings/accounts endpoints, WebSocket, and SPA UI serving
 ├── ui/                  # Native dashboard frontend workspace (React/Vite pnpm workspace)

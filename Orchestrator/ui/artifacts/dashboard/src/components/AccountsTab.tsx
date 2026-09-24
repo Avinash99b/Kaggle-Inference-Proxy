@@ -308,7 +308,6 @@ export function AccountsTab() {
                         variant="secondary"
                         className="border-primary/20 hover:border-primary/40 hover:bg-primary hover:text-primary-foreground"
                         onClick={() => setSelectedAccountId(account.account_id)}
-                        disabled={account.gpu_quota_remaining_seconds <= 0}
                         data-testid={`button-deploy-${account.account_id}`}
                       >
                         <Rocket className="w-4 h-4 mr-1.5" /> Deploy Model

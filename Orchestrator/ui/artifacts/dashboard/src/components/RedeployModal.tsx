@@ -81,7 +81,7 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deployment || !selectedAccountId || isOverQuota) return;
+    if (!deployment || !selectedAccountId) return;
 
     createDeployment.mutate(
       {
@@ -189,8 +189,7 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
                 ) : (
                   accounts.map((account) => {
                     const busy = account.has_deployment;
-                    const noQuota = account.gpu_quota_remaining_seconds <= 0;
-                    const disabled = busy || noQuota;
+                    const disabled = busy;
                     const remainingH = (account.gpu_quota_remaining_seconds / 3600).toFixed(1);
                     return (
                       <SelectItem
@@ -235,7 +234,7 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
             </Button>
             <Button
               type="submit"
-              disabled={!selectedAccountId || isOverQuota || createDeployment.isPending}
+              disabled={!selectedAccountId || createDeployment.isPending}
               data-testid="button-submit-redeploy"
             >
               {createDeployment.isPending ? (
