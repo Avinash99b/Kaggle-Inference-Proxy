@@ -1595,34 +1595,50 @@ def _sanitize_tool_calls_for_template(tool_calls: list) -> list:
     Incoming entries are OpenAI-shaped: {"id": ..., "type": "function",
     "function": {"name": ..., "arguments": "<json string>"}}. The
     template unwraps `.function` itself and then iterates
-    `.arguments|items`, so arguments must be a real dict (or a JSON
-    object parseable into one).
+    `.arguments|items`, so arguments must ALWAYS be a real dict/mapping.
     """
     sanitized = []
     for tc in tool_calls:
         if not isinstance(tc, dict):
             sanitized.append(tc)
             continue
-        fn = tc.get("function")
-        if not isinstance(fn, dict):
-            sanitized.append(tc)
-            continue
-        arguments = fn.get("arguments")
-        if isinstance(arguments, str) and arguments.strip():
-            try:
-                parsed = json.loads(arguments)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                fn = {**fn, "arguments": parsed}
-                sanitized.append({**tc, "function": fn})
-                continue
-            elif isinstance(parsed, (list, str, int, float, bool)):
-                # Template needs a mapping; wrap scalar/array JSON.
-                fn = {**fn, "arguments": {"value": parsed}}
-                sanitized.append({**tc, "function": fn})
-                continue
-        sanitized.append(tc)
+        tc_copy = dict(tc)
+        fn = tc_copy.get("function")
+        if isinstance(fn, dict):
+            fn_copy = dict(fn)
+            args = fn_copy.get("arguments")
+            if isinstance(args, str):
+                if not args.strip():
+                    parsed = {}
+                else:
+                    try:
+                        parsed = json.loads(args)
+                    except Exception:
+                        try:
+                            decoder = json.JSONDecoder()
+                            parsed, _ = decoder.raw_decode(args.strip())
+                        except Exception:
+                            parsed = {"raw": args}
+                if isinstance(parsed, dict):
+                    fn_copy["arguments"] = parsed
+                elif isinstance(parsed, (list, str, int, float, bool)):
+                    fn_copy["arguments"] = {"value": parsed}
+                else:
+                    fn_copy["arguments"] = {"raw": str(args)}
+            elif not isinstance(args, dict):
+                fn_copy["arguments"] = {"value": args} if args is not None else {}
+            tc_copy["function"] = fn_copy
+        elif "arguments" in tc_copy:
+            args = tc_copy.get("arguments")
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                except Exception:
+                    parsed = {"raw": args}
+                tc_copy["arguments"] = parsed if isinstance(parsed, dict) else {"value": parsed}
+            elif not isinstance(args, dict):
+                tc_copy["arguments"] = {"value": args} if args is not None else {}
+        sanitized.append(tc_copy)
     return sanitized
 
 
