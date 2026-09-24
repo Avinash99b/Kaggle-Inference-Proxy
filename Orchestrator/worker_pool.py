@@ -466,7 +466,10 @@ class Orchestrator:
                             self.deployments[dep_id] = deployment
                             acc_id = deployment.account_id
                             if acc_id in self.accounts:
-                                self.accounts[acc_id].deployment = deployment
+                                if deployment.notebook_status not in ("stopped", "completed", "error"):
+                                    self.accounts[acc_id].deployment = deployment
+                                else:
+                                    self.accounts[acc_id].deployment = None
                         except Exception as e:
                             logger.warning(f"Failed to load deployment {dep_id} from Redis: {e}")
                     logger.info(f"Loaded {len(self.deployments)} deployment(s) from Redis.")
@@ -626,7 +629,10 @@ class Orchestrator:
                 )
 
             self.deployments[deployment_id] = deployment
-            account.deployment = deployment
+            if live_status in ("completed", "complete", "error", "stopped"):
+                account.deployment = None
+            else:
+                account.deployment = deployment
 
             logger.info(f"Reconciled deployment: {deployment_id} (status={live_status})")
             return deployment_id
@@ -670,6 +676,8 @@ class Orchestrator:
 
         for account in self.accounts.values():
             if account.deployment and account.deployment.deployment_id not in confirmed_deployment_ids:
+                account.deployment = None
+            elif account.deployment and getattr(account.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"):
                 account.deployment = None
 
         logger.info(
@@ -933,7 +941,12 @@ class Orchestrator:
                                    f"{old_status} -> {deployment.notebook_status}")
 
                         if deployment.account_id in self.accounts:
-                            self.accounts[deployment.account_id].deployment = deployment
+                            acc = self.accounts[deployment.account_id]
+                            if deployment.notebook_status in ("completed", "complete", "error", "stopped"):
+                                if acc.deployment is not None and (acc.deployment == deployment or acc.deployment.deployment_id == deployment.deployment_id):
+                                    acc.deployment = None
+                            else:
+                                acc.deployment = deployment
 
                         await self.websocket.broadcast({
                             "event": "deployment_status_changed",
@@ -1026,6 +1039,7 @@ class Orchestrator:
             acc for acc in self.accounts.values()
             if acc.account_id not in previous_failed_accounts
             and acc.kaggle_api_token
+            and (acc.deployment is None or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"))
         ]
         candidate_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
 
@@ -1034,7 +1048,10 @@ class Orchestrator:
         for candidate_acc in candidate_accounts:
             try:
                 live_dep_id = await self._reconcile_account_deployment(candidate_acc)
-                if live_dep_id or candidate_acc.deployment is not None:
+                if (
+                    candidate_acc.deployment is not None
+                    and getattr(candidate_acc.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
+                ):
                     continue
 
                 logger.info(
@@ -1127,8 +1144,11 @@ class Orchestrator:
         quota_needed = estimated_hours * 3600
 
         if account.deployment:
-            live_deployment_id = await self._reconcile_account_deployment(account)
-            if live_deployment_id and account.deployment:
+            await self._reconcile_account_deployment(account)
+            if (
+                account.deployment
+                and getattr(account.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Account already has active deployment: {account.deployment.deployment_id}"
@@ -1244,6 +1264,14 @@ class Orchestrator:
             account = self.accounts.get(deployment.account_id)
             deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
             deployment.last_status_check = time.time()
+
+            if deployment.account_id in self.accounts:
+                acc = self.accounts[deployment.account_id]
+                if deployment.notebook_status in ("completed", "complete", "error", "stopped"):
+                    if acc.deployment is not None and (acc.deployment == deployment or acc.deployment.deployment_id == deployment.deployment_id):
+                        acc.deployment = None
+                elif old_status != deployment.notebook_status:
+                    acc.deployment = deployment
 
             if old_status != deployment.notebook_status:
                 await self.websocket.broadcast({

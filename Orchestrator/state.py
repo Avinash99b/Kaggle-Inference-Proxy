@@ -331,7 +331,11 @@ class StateManager:
                             deployment_data["notebook_status"]
                         )
                     filtered_dep_data = {k: v for k, v in deployment_data.items() if k in dep_fields}
-                    account.deployment = DeploymentState(**filtered_dep_data)
+                    loaded_dep = DeploymentState(**filtered_dep_data)
+                    if loaded_dep.notebook_status not in ("stopped", "completed", "complete", "error"):
+                        account.deployment = loaded_dep
+                    else:
+                        account.deployment = None
 
                 accounts[account_id] = account
 

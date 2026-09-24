@@ -48,6 +48,7 @@ def account_to_safe_dict(account: AccountState) -> dict:
     """
     has_password = bool(account.password and account.password.strip())
     has_token = bool(account.kaggle_api_token and account.kaggle_api_token.strip())
+    has_active = account.deployment is not None and getattr(account.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
 
     return {
         "account_id": account.account_id,
@@ -67,7 +68,7 @@ def account_to_safe_dict(account: AccountState) -> dict:
         "session_last_verified": getattr(account, "session_last_verified", None),
         "session_next_reauth_after": getattr(account, "session_next_reauth_after", None),
         "session_last_auth_failure": getattr(account, "session_last_auth_failure", None),
-        "has_deployment": account.deployment is not None,
+        "has_deployment": has_active,
     }
 
 
@@ -226,7 +227,7 @@ class AccountRepository:
                     gpu_quota_remaining_seconds=existing.gpu_quota_remaining_seconds if existing else 0,
                     gpu_quota_refresh_time=existing.gpu_quota_refresh_time if existing else "",
                     last_quota_update=existing.last_quota_update if existing else 0,
-                    deployment=existing.deployment if existing else None,
+                    deployment=existing.deployment if (existing and existing.deployment and getattr(existing.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")) else None,
                     session_status=existing.session_status if existing else "unknown",
                     session_last_verified=existing.session_last_verified if existing else None,
                     session_next_reauth_after=existing.session_next_reauth_after if existing else None,
