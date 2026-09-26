@@ -1301,86 +1301,159 @@ class StreamingToolCallParser:
     fully detected, allowing streaming responses to include tool calls.
     """
 
+    _OPEN = "<tool_call"
+    _BLOCK_RE = re.compile(r"<tool_call\b.*?</tool_call\s*>", re.IGNORECASE | re.DOTALL)
+
     def __init__(self, tools: Any, job_id: str):
         self.tools = tools
         self.job_id = job_id
         self.buffer = ""
         self.emitted_tool_calls: list[dict] = []
-        self.parser_states: dict[str, Any] = {}
+        # Stable, monotonically increasing index per emitted call. This is the
+        # OpenAI streaming `index` the client uses as the accumulation key.
+        # It must never be re-based per feed() call, otherwise two distinct
+        # calls can both be emitted at index 0 and the client concatenates
+        # their arguments into invalid JSON ("Extra data" parse errors).
+        self.next_index = 0
 
-    def feed(self, chunk: str) -> list[dict]:
-        """Feed a text chunk and return any newly completed tool calls."""
-        if not chunk:
-            return []
-
-        self.buffer += chunk
-        new_calls = []
-
-        # Try each parser on the current buffer
+    def _parse_call_region(self, text: str) -> Optional[ParsedToolCalls]:
+        """Return the first parser result for `text`, or None."""
+        if not text:
+            return None
         for parser in TOOL_CALL_PARSERS:
             try:
-                result = parser.parse(self.buffer, self.tools, self.job_id)
+                result = parser.parse(text, self.tools, self.job_id)
             except Exception as e:
                 logger.debug("streaming parser %s raised: %s", parser.name, e)
                 continue
-
             if result is not None and result.tool_calls:
-                # Check if these are new calls (not already emitted)
-                for tc in result.tool_calls:
-                    tc_id = tc["id"]
-                    if tc_id not in [c["id"] for c in self.emitted_tool_calls]:
-                        new_calls.append(tc)
-                        self.emitted_tool_calls.append(tc)
+                return result
+        return None
 
-                if new_calls:
-                    # Trim the buffer to start just after the end of the last matched
-                    # call block. We do this by finding the last occurrence of the
-                    # closing tag sequence we know each parser format uses, rather
-                    # than the tool name (which appears at the opening, not closing).
-                    # Fall back to clearing the buffer entirely if we can't locate a
-                    # known closing marker — better to discard than to re-emit.
-                    trimmed = False
-                    for closing_marker in ("</tool_call>", "</function>"):
-                        pos = self.buffer.rfind(closing_marker)
-                        if pos >= 0:
-                            self.buffer = self.buffer[pos + len(closing_marker):]
-                            trimmed = True
-                            break
-                    if not trimmed:
-                        # GenericJSONParser / OpenAIJSONParser: no tag markers.
-                        # Find the last complete JSON object boundary in the buffer.
-                        # Safest fallback: clear everything up to and including the
-                        # last known fully-emitted call's argument string.
-                        last_args = new_calls[-1]["function"]["arguments"]
-                        if last_args:
-                            pos = self.buffer.rfind(last_args)
-                            if pos >= 0:
-                                self.buffer = self.buffer[pos + len(last_args):]
-                                trimmed = True
-                    if not trimmed:
+    def _register(self, tc: dict, new_calls: list) -> None:
+        # Each complete block/region is parsed exactly once (consumed or
+        # cleared from the buffer), so every detected call is a genuinely new
+        # one -- even two identical parallel calls must both be emitted. Assign
+        # a fresh stable index and a unique id; never re-base the index, or the
+        # client will concatenate distinct calls' arguments under one key.
+        index = self.next_index
+        self.next_index += 1
+        tc = dict(tc)
+        tc["id"] = f"{tc.get('id', 'call')}_i{index}"
+        self.emitted_tool_calls.append(tc)
+        new_calls.append((index, tc))
+
+    @staticmethod
+    def _strip_control_tags(text: str) -> str:
+        if not text:
+            return text
+        text = re.sub(
+            r"<tool_call\b.*?</tool_call\s*>", "", text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        text = re.sub(r"<tool_call\b.*$", "", text, flags=re.IGNORECASE | re.DOTALL)
+        return text
+
+    def _earliest_opener_index(self, text: str) -> Optional[int]:
+        """Index of the earliest complete `<tool_call` opener, or a trailing
+        partial opener (e.g. `"<tool_cal"`), whichever comes first. Returns
+        None when no opener is present anywhere. Withholding the partial
+        opener is what prevents tag fragments leaking into delta.content."""
+        lower = text.lower()
+        best: Optional[int] = None
+        complete = lower.find(self._OPEN)
+        if complete >= 0:
+            best = complete
+        for plen in range(1, len(self._OPEN)):
+            if lower.endswith(self._OPEN[:plen]):
+                start = len(text) - plen
+                if best is None or start < best:
+                    best = start
+        return best
+
+    def feed(self, chunk: str) -> tuple[str, list]:
+        """Feed a text chunk and return (safe_content, [(index, call), ...]).
+
+        Safe content excludes everything inside a (possibly still in-progress)
+        <tool_call> block, so control tags never leak into delta.content.
+        """
+        if not chunk:
+            return "", []
+
+        self.buffer += chunk
+        content_parts: list[str] = []
+        new_calls: list = []
+
+        # Consume every complete <tool_call>...</tool_call> block in order.
+        while True:
+            match = self._BLOCK_RE.search(self.buffer)
+            if not match:
+                break
+            content_parts.append(self.buffer[: match.start()])
+            result = self._parse_call_region(self.buffer[match.start(): match.end()])
+            if result is not None:
+                for tc in result.tool_calls:
+                    self._register(tc, new_calls)
+            self.buffer = self.buffer[match.end():]
+
+        # No complete block remains. Withhold any opener (complete or trailing
+        # partial) and everything after it so its tags are not streamed.
+        cut = self._earliest_opener_index(self.buffer)
+        if cut is not None:
+            content_parts.append(self.buffer[:cut])
+            self.buffer = self.buffer[cut:]
+        else:
+            # Tagless formats (OpenAIJSONParser / GenericJSONParser): a call is
+            # raw JSON with no tags. Release leading prose, then try to parse
+            # the JSON candidate that starts at the first brace/bracket. If it
+            # doesn't parse yet it may still be arriving, so withhold it; if it
+            # parses to valid JSON that isn't a tool call, release it as content.
+            brace = min(
+                (i for i in (self.buffer.find("{"), self.buffer.find("[")) if i >= 0),
+                default=-1,
+            )
+            if brace < 0:
+                content_parts.append(self.buffer)
+                self.buffer = ""
+            else:
+                content_parts.append(self.buffer[:brace])
+                region = self.buffer[brace:]
+                result = self._parse_call_region(region)
+                if result is not None:
+                    content_parts.append(result.content or "")
+                    for tc in result.tool_calls:
+                        self._register(tc, new_calls)
+                    self.buffer = ""
+                else:
+                    try:
+                        json.loads(region)
+                    except Exception:
+                        # Incomplete JSON; wait for more chunks.
+                        self.buffer = region
+                    else:
+                        content_parts.append(region)
                         self.buffer = ""
 
-        return new_calls
+        return "".join(content_parts), new_calls
 
-    def finalize(self) -> tuple[str, list[dict]]:
-        """Return remaining content and all tool calls after stream ends."""
-        # Do a final parse on the complete buffer
-        final_calls = []
-        final_content = self.buffer
-
-        for parser in TOOL_CALL_PARSERS:
-            try:
-                result = parser.parse(self.buffer, self.tools, self.job_id)
-            except Exception as e:
-                logger.debug("finalize parser %s raised: %s", parser.name, e)
-                continue
-
-            if result is not None and result.tool_calls:
-                final_calls = result.tool_calls
-                final_content = result.content
-                break
-
-        return final_content, final_calls
+    def finalize(self) -> tuple[str, list]:
+        """Return (safe_content, [(index, call), ...]) for anything left."""
+        final_content = ""
+        new_calls: list = []
+        leftover = self.buffer
+        self.buffer = ""
+        if leftover:
+            result = self._parse_call_region(leftover)
+            if result is not None:
+                final_content = self._strip_control_tags(result.content or "")
+                for tc in result.tool_calls:
+                    self._register(tc, new_calls)
+            else:
+                cut = self._earliest_opener_index(leftover)
+                final_content = self._strip_control_tags(
+                    leftover[:cut] if cut is not None else leftover
+                )
+        return final_content, new_calls
 
 
 def normalize_model_output(
@@ -2327,20 +2400,21 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
                     entry["name"] = function["name"]
                 entry["arguments"] += _coerce_content_text(function.get("arguments"))
 
-            # If tool calling is requested, feed text to streaming parser
+            # If tool calling is requested, feed text to streaming parser.
+            # The parser returns (safe_content, [(stable_index, call), ...]);
+            # safe_content has tool-call control tags stripped so they never
+            # leak into delta.content, and the index is stable per call so
+            # clients accumulate arguments under distinct keys.
             if streaming_parser is not None and text:
-                new_tool_calls = streaming_parser.feed(text)
-                for tc_idx, tc in enumerate(new_tool_calls):
+                safe_content, new_tool_calls = streaming_parser.feed(text)
+                for tc_idx, tc in new_tool_calls:
                     _emit_tool_call_streaming(job_id, tc, tc_idx)
-
-            if streaming_parser is not None:
-                # When parsing tool calls, defer finish_reason until parser finalizes
-                if text:
+                if safe_content:
                     _emit(
                         {
                             "type": "token",
                             "job_id": job_id,
-                            "delta": text,
+                            "delta": safe_content,
                             "finish_reason": None,
                         }
                     )
@@ -2375,12 +2449,10 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
         # Finalize tool calls at end of stream
         all_tool_calls = []
         if streaming_parser is not None:
-            final_content, final_tool_calls = streaming_parser.finalize()
-            emitted_ids = {tc["id"] for tc in streaming_parser.emitted_tool_calls}
-            truly_new = [tc for tc in final_tool_calls if tc["id"] not in emitted_ids]
-            for tc_idx, tc in enumerate(truly_new):
+            final_content, new_final_calls = streaming_parser.finalize()
+            for tc_idx, tc in new_final_calls:
                 _emit_tool_call_streaming(job_id, tc, tc_idx)
-            all_tool_calls = list(streaming_parser.emitted_tool_calls) + truly_new
+            all_tool_calls = list(streaming_parser.emitted_tool_calls)
 
             # Emit clean terminating token choice for the streaming parser
             final_finish_reason = "tool_calls" if all_tool_calls else (last_raw_finish_reason or "stop")
@@ -2484,6 +2556,8 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
     if kind == "chat":
         asst_content = "".join(streamed_text_parts)
         if all_tool_calls:
+            if streaming_parser is not None and "final_content" in locals():
+                asst_content = final_content
             asst_msg = {"role": "assistant", "content": asst_content, "tool_calls": all_tool_calls}
         else:
             asst_msg = {"role": "assistant", "content": asst_content}
