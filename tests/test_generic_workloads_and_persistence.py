@@ -150,6 +150,49 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
         self.assertNotIn("Entering keep-alive loop...", full_text)
 
 
+    def test_live_quota_view_and_redis_save(self):
+        """Verify api.quota_view parsing and Redis saving with time.time()."""
+        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
+        from datetime import datetime, timedelta, timezone
+
+        mock_redis = MagicMock()
+        mock_redis.available = True
+        mgr = KaggleSessionManager()
+        mgr.redis = mock_redis
+        service = KaggleService(session_manager=mgr)
+
+        mock_quota_resp = MagicMock()
+        mock_quota_resp.quota_refresh_time = datetime(2026, 10, 3, 0, 0, 0, tzinfo=timezone.utc)
+        mock_gpu_quota = MagicMock()
+        mock_gpu_quota.total_time_allowed = timedelta(hours=30)
+        mock_gpu_quota.time_used = timedelta(hours=1.23)
+        mock_quota_resp.gpu_quota = mock_gpu_quota
+
+        acc = AccountState(
+            account_id="test-acc",
+            username="u1",
+            password="p1",
+            kaggle_username="test-acc",
+            kaggle_api_token="KGAT_test",
+        )
+
+        with patch.object(service, "_authenticated_api") as mock_auth_ctx:
+            mock_api = MagicMock()
+            mock_api.quota_view.return_value = mock_quota_resp
+            mock_auth_ctx.return_value.__enter__.return_value = mock_api
+
+            total, used, remaining, refresh_str = asyncio.run(service.refresh_quota(acc))
+
+            self.assertEqual(total, 108000)
+            self.assertEqual(used, 4428)
+            self.assertEqual(remaining, 103572)
+            self.assertIn("2026-10-03", refresh_str)
+            mock_redis.save_quota.assert_called_once()
+            saved_dict = mock_redis.save_quota.call_args[0][1]
+            self.assertIn("last_quota_update", saved_dict)
+            self.assertIsInstance(saved_dict["last_quota_update"], float)
+
+
 class TestSessionLifetimeAndRotation(unittest.TestCase):
     """Tests covering session lifetime calculation and rotation coordinator logic."""
 
