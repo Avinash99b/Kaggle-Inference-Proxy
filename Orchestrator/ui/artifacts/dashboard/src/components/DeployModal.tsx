@@ -27,6 +27,11 @@ import {
   Star,
   Search,
   Eye,
+  FileCode,
+  Layers,
+  Repeat,
+  Activity,
+  Upload,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -40,13 +45,8 @@ function formatSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-/**
- * Extract the quantisation label from a GGUF filename.
- * Examples: "model-Q4_K_M.gguf" → "Q4_K_M", "Qwen3-8B-F16.gguf" → "F16"
- */
 function extractQuant(filename: string | undefined): string | null {
   if (!filename) return null;
-  // Strip directory prefix, look for quant tag just before .gguf
   const base = filename.split('/').pop() ?? filename;
   const m = base.match(/[-._]((?:IQ|Q|F|BF)\d+[\w]*)\.gguf$/i);
   return m ? m[1].toUpperCase() : null;
@@ -67,7 +67,6 @@ interface ModelFilePickerProps {
   placeholder: string;
 }
 
-/** Single row rendered inside the dropdown list. */
 function FileRow({
   file,
   isSelected,
@@ -122,10 +121,10 @@ function FileRow({
           )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0 text-[11px] text-muted-foreground/70 font-mono">
-          <HardDrive className="w-3 h-3 opacity-50" />
+        <span className="text-[10px] text-muted-foreground/60 font-mono flex items-center gap-1">
+          <HardDrive className="w-2.5 h-2.5" />
           {formatSize(file.size)}
-        </div>
+        </span>
       </div>
     </button>
   );
@@ -141,21 +140,22 @@ function ModelFilePicker({
 }: ModelFilePickerProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const selected = useMemo(() => files.find((f) => f.path === value) ?? null, [files, value]);
+  useEffect(() => {
+    function onClickOutside(e: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', onClickOutside);
+    return () => document.removeEventListener('mousedown', onClickOutside);
+  }, []);
 
-  const filtered = useMemo(() => {
-    if (!search.trim()) return files;
-    const q = search.toLowerCase();
-    return files.filter((f) => f.path.toLowerCase().includes(q));
-  }, [files, search]);
-
-  const handleSelect = (path: string) => {
-    onChange(path === value ? '' : path);
-    setOpen(false);
+  const handleOpen = () => {
+    if (disabled) return;
     setSearch('');
+    setOpen((prev) => !prev);
   };
 
   const handleClose = () => {
@@ -163,90 +163,83 @@ function ModelFilePicker({
     setSearch('');
   };
 
-  // Close dropdown on outside click/tap or Escape. `mousedown` alone never
-  // fires from a touch tap on Android, so outside-taps left the dropdown
-  // stuck open, its list capturing/absorbing subsequent scroll gestures —
-  // that's what actually looked like "broken scrolling" on mobile.
-  useEffect(() => {
-    if (!open) return;
-    const handleOutside = (e: MouseEvent | TouchEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        handleClose();
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleClose();
-    };
-    document.addEventListener('mousedown', handleOutside);
-    document.addEventListener('touchstart', handleOutside);
-    document.addEventListener('keydown', handleKey);
-    return () => {
-      document.removeEventListener('mousedown', handleOutside);
-      document.removeEventListener('touchstart', handleOutside);
-      document.removeEventListener('keydown', handleKey);
-    };
-  }, [open]);
+  const handleSelect = (path: string) => {
+    onChange(path);
+    handleClose();
+  };
 
-  const listContent = (
-    <>
-      {filtered.length === 0 ? (
-        <div className="py-8 text-center text-sm text-muted-foreground">
-          {files.length === 0 ? 'No files.' : 'No matching files.'}
-        </div>
-      ) : (
-        filtered.map((file) => (
-          <FileRow
-            key={file.path}
-            file={file}
-            isSelected={file.path === value}
-            onSelect={handleSelect}
-          />
-        ))
-      )}
-    </>
-  );
+  const filtered = useMemo(() => {
+    if (!search) return files;
+    const lower = search.toLowerCase();
+    return files.filter((f) => f.path.toLowerCase().includes(lower));
+  }, [files, search]);
+
+  const selected = files.find((f) => f.path === value);
+  const displayName = selected ? (selected.path.split('/').pop() ?? selected.path) : null;
+  const quant = selected ? extractQuant(selected.path) : null;
+
+  let listContent = null;
+  if (isLoading) {
+    listContent = (
+      <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
+        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        <span>Fetching files from HuggingFace…</span>
+      </div>
+    );
+  } else if (files.length === 0) {
+    listContent = (
+      <div className="py-6 text-center text-xs text-muted-foreground/70">
+        No matching files found in this repo
+      </div>
+    );
+  } else if (filtered.length === 0) {
+    listContent = (
+      <div className="py-6 text-center text-xs text-muted-foreground/70">
+        No files match &ldquo;{search}&rdquo;
+      </div>
+    );
+  } else {
+    listContent = filtered.map((file) => (
+      <FileRow
+        key={file.path}
+        file={file}
+        isSelected={file.path === value}
+        onSelect={handleSelect}
+      />
+    ));
+  }
 
   return (
     <div ref={containerRef} className="relative">
       <button
-        ref={triggerRef}
         type="button"
         disabled={disabled}
-        data-testid="select-modelfile"
+        onClick={handleOpen}
         className={cn(
-          'flex w-full items-center justify-between rounded-md border bg-background px-3 py-2',
-          'text-sm ring-offset-background transition-colors',
-          'focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2',
-          'disabled:cursor-not-allowed disabled:opacity-50',
-          'border-border hover:border-border/80',
-          open && 'ring-2 ring-ring ring-offset-2',
+          'flex h-10 w-full items-center justify-between rounded-md border border-border bg-background px-3 py-2 text-sm',
+          'hover:bg-accent/50 focus:outline-none focus:ring-1 focus:ring-ring transition-colors',
+          disabled && 'cursor-not-allowed opacity-50',
+          open && 'ring-1 ring-ring',
         )}
-        onClick={() => !disabled && setOpen((v) => !v)}
       >
-        <span
-          className={cn(
-            'truncate font-mono text-xs text-left',
-            !selected && 'text-muted-foreground font-sans',
-          )}
-        >
-          {isLoading ? (
-            <span className="flex items-center gap-2 text-muted-foreground font-sans">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" /> Loading files…
-            </span>
-          ) : selected ? (
-            selected.path.split('/').pop()
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          {selected ? (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-mono text-xs text-foreground truncate">{displayName}</span>
+              {quant && (
+                <span className="inline-flex items-center text-[9px] font-bold px-1 py-0.5 rounded bg-secondary text-muted-foreground shrink-0 font-mono">
+                  {quant}
+                </span>
+              )}
+            </div>
           ) : (
-            placeholder
+            <span className="text-muted-foreground text-xs">{placeholder}</span>
           )}
-        </span>
+        </div>
 
-        <div className="flex items-center gap-1.5 shrink-0 ml-2">
-          {selected && (
-            <span className="text-[10px] text-muted-foreground/70 font-mono">
-              {formatSize(selected.size)}
-            </span>
-          )}
-          <ChevronDown className={cn('w-4 h-4 text-muted-foreground/60 transition-transform', open && 'rotate-180')} />
+        <div className="flex items-center gap-1 shrink-0 ml-2">
+          {isLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-muted-foreground" />}
+          <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', open && 'rotate-180')} />
         </div>
       </button>
 
@@ -308,7 +301,12 @@ interface DeployModalProps {
   accountId: string;
 }
 
+type WorkloadTab = 'model' | 'script' | 'notebook';
+
 export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
+  const [activeTab, setActiveTab] = useState<WorkloadTab>('model');
+
+  // Model Tab States
   const [repo, setRepo] = useState('');
   const [debouncedRepo, setDebouncedRepo] = useState('');
   const [modelFile, setModelFile] = useState('');
@@ -316,6 +314,24 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const [modelName, setModelName] = useState('');
   const [hours, setHours] = useState('1');
   const [llamaConfig, setLlamaConfig] = useState(DEFAULT_LLAMA_CONFIG);
+
+  // Script Tab States
+  const [scriptSource, setScriptSource] = useState("print('Hello from Kaggle Workload!')\n");
+  const [scriptName, setScriptName] = useState('my-python-task');
+  const [scriptRequirements, setScriptRequirements] = useState('');
+  const [scriptEnvVars, setScriptEnvVars] = useState('');
+
+  // Notebook Tab States
+  const [notebookJson, setNotebookJson] = useState<any>(null);
+  const [notebookFileName, setNotebookFileName] = useState('');
+  const [notebookName, setNotebookName] = useState('my-notebook-task');
+  const [notebookRequirements, setNotebookRequirements] = useState('');
+  const [notebookEnvVars, setNotebookEnvVars] = useState('');
+
+  // Persistent & Keep-Alive Global Settings
+  const [isPersistent, setIsPersistent] = useState(false);
+  const [keepAlive, setKeepAlive] = useState(false);
+  const [rotationStrategy, setRotationStrategy] = useState<'drain' | 'stop_then_start'>('drain');
 
   const { toast } = useToast();
   const { invalidateAll } = useQueryInvalidation();
@@ -356,22 +372,116 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const isOverQuota = requestedSeconds > remainingSeconds;
   const isWarnQuota = requestedSeconds > remainingSeconds * 0.8;
 
+  const parseKeyValPairs = (text: string): Record<string, string> => {
+    const res: Record<string, string> = {};
+    text.split('\n').forEach((line) => {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) return;
+      const idx = trimmed.indexOf('=');
+      if (idx !== -1) {
+        const k = trimmed.substring(0, idx).trim();
+        const v = trimmed.substring(idx + 1).trim();
+        if (k) res[k] = v;
+      }
+    });
+    return res;
+  };
+
+  const handleScriptFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const content = evt.target?.result;
+      if (typeof content === 'string') {
+        setScriptSource(content);
+        setScriptName(file.name.replace('.py', ''));
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleNotebookFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const content = evt.target?.result;
+      if (typeof content === 'string') {
+        try {
+          const parsed = JSON.parse(content);
+          if (!parsed.cells) throw new Error('Missing cells in notebook JSON');
+          setNotebookJson(parsed);
+          setNotebookFileName(file.name);
+          setNotebookName(file.name.replace('.ipynb', ''));
+        } catch (err: any) {
+          toast({
+            variant: 'destructive',
+            title: 'Invalid notebook file',
+            description: err?.message || 'Could not parse JSON',
+          });
+        }
+      }
+    };
+    reader.readAsText(file);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!modelFile || !repo) return;
+
+    let payload: any = {
+      account_id: accountId,
+      workload_type: activeTab,
+      estimated_quota_hours: parseFloat(hours),
+      is_persistent: isPersistent,
+      keep_alive: keepAlive,
+      rotation_strategy: rotationStrategy,
+    };
+
+    if (activeTab === 'model') {
+      if (!modelFile || !repo) return;
+      payload = {
+        ...payload,
+        model_repo: repo,
+        model_file: modelFile,
+        mmproj_file: mmprojFile || undefined,
+        model_name: modelName || modelFile.split('/').pop()?.replace('.gguf', '') || modelFile,
+        config: buildConfigFromState(llamaConfig),
+      };
+    } else if (activeTab === 'script') {
+      if (!scriptSource.trim()) return;
+      const reqs = scriptRequirements.split(/[\n,]/).map((r) => r.trim()).filter(Boolean);
+      const envVars = parseKeyValPairs(scriptEnvVars);
+      payload = {
+        ...payload,
+        model_name: scriptName || 'python-script',
+        workload_spec: {
+          script_source: scriptSource,
+          entrypoint: 'main.py',
+          requirements: reqs,
+          env_vars: envVars,
+          keep_alive: keepAlive,
+        },
+      };
+    } else if (activeTab === 'notebook') {
+      if (!notebookJson) return;
+      const reqs = notebookRequirements.split(/[\n,]/).map((r) => r.trim()).filter(Boolean);
+      const envVars = parseKeyValPairs(notebookEnvVars);
+      payload = {
+        ...payload,
+        model_name: notebookName || 'jupyter-notebook',
+        workload_spec: {
+          notebook_json: notebookJson,
+          filename: notebookFileName || 'notebook.ipynb',
+          requirements: reqs,
+          env_vars: envVars,
+          keep_alive: keepAlive,
+        },
+      };
+    }
 
     createDeployment.mutate(
-      {
-        data: {
-          account_id: accountId,
-          model_repo: repo,
-          model_file: modelFile,
-          mmproj_file: mmprojFile || undefined,
-          model_name: modelName || modelFile.split('/').pop()?.replace('.gguf', '') || modelFile,
-          estimated_quota_hours: parseFloat(hours),
-          config: buildConfigFromState(llamaConfig),
-        },
-      },
+      { data: payload },
       {
         onSuccess: (data) => {
           toast({
@@ -394,7 +504,6 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
     );
   };
 
-  // Picker disabled state + placeholder
   const pickerDisabled = !debouncedRepo || isFetchingFiles;
   const pickerPlaceholder = filesError
     ? 'Error loading files'
@@ -402,122 +511,305 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
     ? 'No .gguf files found'
     : 'Select a model file';
 
+  const isSubmitDisabled =
+    createDeployment.isPending ||
+    (activeTab === 'model' && (!modelFile || !repo)) ||
+    (activeTab === 'script' && !scriptSource.trim()) ||
+    (activeTab === 'notebook' && !notebookJson);
+
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
       <DialogContent
-        className="sm:max-w-[480px] border-border bg-card shadow-xl shadow-black/20"
+        className="sm:max-w-[540px] max-h-[90vh] overflow-y-auto border-border bg-card shadow-xl shadow-black/20"
         data-testid="modal-deploy"
       >
         <DialogHeader>
-          <DialogTitle className="text-foreground">Deploy Model</DialogTitle>
+          <DialogTitle className="text-foreground flex items-center gap-2">
+            <Layers className="w-5 h-5 text-primary" />
+            Deploy Workload
+          </DialogTitle>
           <DialogDescription>
-            Configure your LLM deployment for account{' '}
-            <strong className="font-mono text-primary">{account?.username}</strong>
+            Target Account: <strong className="font-mono text-primary">{account?.username}</strong>
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="space-y-4 pt-4">
-          {/* HuggingFace Repo */}
-          <div className="space-y-1.5">
-            <Label className="text-foreground text-sm">HuggingFace Repo ID</Label>
-            <Input
-              placeholder="e.g. Qwen/Qwen3-8B-GGUF"
-              value={repo}
-              onChange={(e) => setRepo(e.target.value)}
-              className="bg-background font-mono text-sm border-border"
-              data-testid="input-repo"
-            />
-          </div>
-
-          {/* Model file picker */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <Label className="text-foreground text-sm">Model File (.gguf)</Label>
-              {isFetchingFiles && (
-                <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                  <Loader2 className="w-3 h-3 animate-spin" /> Fetching…
-                </span>
-              )}
-              {!isFetchingFiles && modelCandidates.length > 0 && (
-                <span className="text-xs text-muted-foreground font-mono">
-                  {modelCandidates.length} file{modelCandidates.length !== 1 ? 's' : ''}
-                </span>
-              )}
-            </div>
-
-            <ModelFilePicker
-              files={modelCandidates}
-              value={modelFile}
-              onChange={setModelFile}
-              disabled={pickerDisabled || modelCandidates.length === 0}
-              isLoading={isFetchingFiles}
-              placeholder={pickerPlaceholder}
-            />
-
-            {filesError && (
-              <p className="text-sm text-destructive flex items-center gap-1.5 mt-1 animate-in fade-in">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                {filesError.message}
-              </p>
+        {/* Workload Type Switcher */}
+        <div className="grid grid-cols-3 gap-1 bg-muted/60 p-1 rounded-lg border border-border/40 mt-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('model')}
+            className={cn(
+              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all',
+              activeTab === 'model'
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground',
             )}
-          </div>
+          >
+            <Layers className="w-3.5 h-3.5" />
+            LLM Model
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('script')}
+            className={cn(
+              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all',
+              activeTab === 'script'
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <FileCode className="w-3.5 h-3.5" />
+            Python Script
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('notebook')}
+            className={cn(
+              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all',
+              activeTab === 'notebook'
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Notebook (.ipynb)
+          </button>
+        </div>
 
-          {/* Multimodal Projector (mmproj) Picker - displayed when repo has vision projectors */}
-          {mmprojCandidates.length > 0 && (
-            <div className="space-y-1.5 p-3 rounded-lg border border-primary/20 bg-primary/5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5">
-                  <Eye className="w-4 h-4 text-primary" />
-                  <Label className="text-foreground text-sm font-medium">
-                    Vision Projector (MMPROJ File)
-                  </Label>
-                </div>
-                <span className="text-[11px] font-medium text-primary font-mono">
-                  {mmprojCandidates.length} candidate{mmprojCandidates.length !== 1 ? 's' : ''}
-                </span>
+        <form onSubmit={handleSubmit} className="space-y-4 pt-2">
+          {/* TAB 1: MODEL */}
+          {activeTab === 'model' && (
+            <div className="space-y-3.5">
+              <div className="space-y-1.5">
+                <Label className="text-foreground text-xs">HuggingFace Repo ID</Label>
+                <Input
+                  placeholder="e.g. Qwen/Qwen3-8B-GGUF"
+                  value={repo}
+                  onChange={(e) => setRepo(e.target.value)}
+                  className="bg-background font-mono text-xs border-border"
+                  data-testid="input-repo"
+                />
               </div>
-              <p className="text-xs text-muted-foreground">
-                Vision projector GGUF for multimodal / image understanding. Select a projector or leave empty for text-only mode.
-              </p>
 
-              <ModelFilePicker
-                files={mmprojCandidates}
-                value={mmprojFile}
-                onChange={setMmprojFile}
-                disabled={pickerDisabled}
-                isLoading={isFetchingFiles}
-                placeholder="None (Text Only - no vision)"
-              />
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label className="text-foreground text-xs">Model File (.gguf)</Label>
+                  {isFetchingFiles && (
+                    <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                      <Loader2 className="w-3 h-3 animate-spin" /> Fetching…
+                    </span>
+                  )}
+                </div>
+
+                <ModelFilePicker
+                  files={modelCandidates}
+                  value={modelFile}
+                  onChange={setModelFile}
+                  disabled={pickerDisabled || modelCandidates.length === 0}
+                  isLoading={isFetchingFiles}
+                  placeholder={pickerPlaceholder}
+                />
+              </div>
+
+              {mmprojCandidates.length > 0 && (
+                <div className="space-y-1.5 p-2.5 rounded-lg border border-primary/20 bg-primary/5">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5 text-primary" />
+                      <Label className="text-foreground text-xs font-medium">Vision Projector (MMPROJ)</Label>
+                    </div>
+                  </div>
+                  <ModelFilePicker
+                    files={mmprojCandidates}
+                    value={mmprojFile}
+                    onChange={setMmprojFile}
+                    disabled={pickerDisabled}
+                    isLoading={isFetchingFiles}
+                    placeholder="None (Text Only)"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label className="text-foreground text-xs">Deployment Name (optional)</Label>
+                <Input
+                  placeholder={modelFile ? modelFile.split('/').pop()?.replace('.gguf', '') : 'My model'}
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  className="bg-background text-xs border-border"
+                />
+              </div>
+
+              <LlamaConfigFields value={llamaConfig} onChange={setLlamaConfig} />
             </div>
           )}
 
-          {/* Deployment Name */}
-          <div className="space-y-1.5">
-            <Label className="text-foreground text-sm">
-              Deployment Name{' '}
-              <span className="text-muted-foreground font-normal">(optional)</span>
-            </Label>
-            <Input
-              placeholder={
-                modelFile
-                  ? modelFile.split('/').pop()?.replace('.gguf', '') || 'My awesome model'
-                  : 'My awesome model'
-              }
-              value={modelName}
-              onChange={(e) => setModelName(e.target.value)}
-              className="bg-background border-border"
-              data-testid="input-modelname"
-            />
+          {/* TAB 2: PYTHON SCRIPT */}
+          {activeTab === 'script' && (
+            <div className="space-y-3.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-foreground text-xs">Python Script Source (.py)</Label>
+                <label className="cursor-pointer text-[11px] font-medium text-primary hover:underline flex items-center gap-1">
+                  <Upload className="w-3 h-3" /> Upload .py file
+                  <input type="file" accept=".py" className="hidden" onChange={handleScriptFileUpload} />
+                </label>
+              </div>
+
+              <textarea
+                value={scriptSource}
+                onChange={(e) => setScriptSource(e.target.value)}
+                placeholder="# Enter Python script here..."
+                rows={7}
+                className="w-full rounded-md border border-border bg-background p-2.5 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+              />
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <Label className="text-foreground text-xs">Workload Name</Label>
+                  <Input
+                    value={scriptName}
+                    onChange={(e) => setScriptName(e.target.value)}
+                    className="bg-background text-xs border-border"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-foreground text-xs">Pip Dependencies (comma separated)</Label>
+                  <Input
+                    placeholder="e.g. pandas, requests, torch"
+                    value={scriptRequirements}
+                    onChange={(e) => setScriptRequirements(e.target.value)}
+                    className="bg-background text-xs border-border font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-foreground text-xs">Environment Variables (KEY=VALUE per line)</Label>
+                <textarea
+                  value={scriptEnvVars}
+                  onChange={(e) => setScriptEnvVars(e.target.value)}
+                  placeholder="API_KEY=xyz&#10;BATCH_SIZE=32"
+                  rows={2}
+                  className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: NOTEBOOK */}
+          {activeTab === 'notebook' && (
+            <div className="space-y-3.5">
+              <div className="space-y-1.5">
+                <Label className="text-foreground text-xs">Upload Jupyter Notebook (.ipynb)</Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="file"
+                    accept=".ipynb"
+                    onChange={handleNotebookFileUpload}
+                    className="bg-background text-xs border-border"
+                  />
+                </div>
+                {notebookFileName && (
+                  <p className="text-[11px] text-green-400 font-mono flex items-center gap-1 mt-1">
+                    <Check className="w-3 h-3" /> Loaded {notebookFileName} ({notebookJson?.cells?.length || 0} cells)
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1.5">
+                  <Label className="text-foreground text-xs">Workload Name</Label>
+                  <Input
+                    value={notebookName}
+                    onChange={(e) => setNotebookName(e.target.value)}
+                    className="bg-background text-xs border-border"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-foreground text-xs">Extra Pip Packages</Label>
+                  <Input
+                    placeholder="e.g. matplotlib, scipy"
+                    value={notebookRequirements}
+                    onChange={(e) => setNotebookRequirements(e.target.value)}
+                    className="bg-background text-xs border-border font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-foreground text-xs">Environment Variables (KEY=VALUE per line)</Label>
+                <textarea
+                  value={notebookEnvVars}
+                  onChange={(e) => setNotebookEnvVars(e.target.value)}
+                  placeholder="MODE=train&#10;DEBUG=1"
+                  rows={2}
+                  className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* PERSISTENT & EXECUTION SETTINGS (Common) */}
+          <div className="p-3 rounded-lg border border-border/70 bg-muted/30 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="space-y-0.5">
+                <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                  <Repeat className="w-3.5 h-3.5 text-blue-400" />
+                  Persistent Deployment (Auto-Rotation)
+                </Label>
+                <p className="text-[10px] text-muted-foreground">
+                  Continuously rotates sessions before the 12-hour limit expires across available accounts.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={isPersistent}
+                onChange={(e) => setIsPersistent(e.target.checked)}
+                className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
+              />
+            </div>
+
+            {isPersistent && (
+              <div className="pt-2 border-t border-border/40 grid grid-cols-2 gap-2 text-xs">
+                <div className="space-y-1">
+                  <Label className="text-[10px] text-muted-foreground">Rotation Strategy</Label>
+                  <select
+                    value={rotationStrategy}
+                    onChange={(e: any) => setRotationStrategy(e.target.value)}
+                    className="w-full bg-background border border-border rounded px-2 py-1 text-xs"
+                  >
+                    <option value="drain">Drain (Zero-Downtime Overlap)</option>
+                    <option value="stop_then_start">Stop-Then-Start (Cold)</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-1 border-t border-border/40">
+              <div className="space-y-0.5">
+                <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                  Keep Alive Daemons
+                </Label>
+                <p className="text-[10px] text-muted-foreground">
+                  Keeps container running after script/notebook execution completes.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={keepAlive}
+                onChange={(e) => setKeepAlive(e.target.checked)}
+                className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
+              />
+            </div>
           </div>
 
-          {/* Hours */}
+          {/* Quota & Hours */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <Label className="text-foreground text-sm">Estimated Usage (Hours)</Label>
-              <span className="text-xs text-muted-foreground font-mono">
-                {remainingSeconds > 0
-                  ? `${(remainingSeconds / 3600).toFixed(1)}h remaining`
-                  : 'No quota'}
+              <Label className="text-foreground text-xs">Estimated Usage (Hours)</Label>
+              <span className="text-[10px] text-muted-foreground font-mono">
+                {remainingSeconds > 0 ? `${(remainingSeconds / 3600).toFixed(1)}h quota remaining` : 'No quota'}
               </span>
             </div>
             <Input
@@ -526,40 +818,23 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
               min="0.1"
               value={hours}
               onChange={(e) => setHours(e.target.value)}
-              className="bg-background font-mono border-border"
-              data-testid="input-hours"
+              className="bg-background font-mono text-xs border-border"
             />
             {isOverQuota && (
-              <p className="text-sm text-destructive flex items-center gap-1.5 mt-1 animate-in fade-in">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                Exceeds remaining quota
-              </p>
-            )}
-            {!isOverQuota && isWarnQuota && (
-              <p className="text-sm text-amber-500 flex items-center gap-1.5 mt-1 animate-in fade-in">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                Uses over 80% of remaining quota
+              <p className="text-xs text-destructive flex items-center gap-1.5 mt-1">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Exceeds remaining GPU quota
               </p>
             )}
           </div>
 
-          {/* llama.cpp / GPU settings */}
-          <LlamaConfigFields value={llamaConfig} onChange={setLlamaConfig} />
-
-          {/* Actions */}
+          {/* Form Actions */}
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={onClose} data-testid="button-cancel">
+            <Button type="button" variant="outline" size="sm" onClick={onClose}>
               Cancel
             </Button>
-            <Button
-              type="submit"
-              disabled={!modelFile || !repo || createDeployment.isPending}
-              data-testid="button-submit-deploy"
-            >
-              {createDeployment.isPending && (
-                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-              )}
-              Deploy
+            <Button type="submit" size="sm" disabled={isSubmitDisabled}>
+              {createDeployment.isPending && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
+              Deploy {activeTab === 'model' ? 'Model' : activeTab === 'script' ? 'Script' : 'Notebook'}
             </Button>
           </div>
         </form>

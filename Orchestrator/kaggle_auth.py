@@ -566,21 +566,85 @@ class KaggleService:
         force_login: bool = False,
         manual_refresh: bool = False,
     ) -> tuple[int, int, int, str]:
-        """Reads GPU quota for `account` from Redis snapshot (purely informational)."""
+        """
+        Fetches live GPU quota directly from Kaggle API using api.quota_view(),
+        falling back to Redis snapshot or account state on failure.
+        Returns: (total_seconds, used_seconds, remaining_seconds, refresh_time_iso)
+        """
+        def _to_sec(v: Any) -> int:
+            if v is None:
+                return 0
+            if hasattr(v, "total_seconds"):
+                return int(round(v.total_seconds()))
+            if isinstance(v, (int, float)):
+                return int(round(v))
+            if isinstance(v, str):
+                stripped = v.strip()
+                if stripped.endswith("s"):
+                    try:
+                        return int(float(stripped[:-1]))
+                    except ValueError:
+                        return 0
+                try:
+                    return int(round(float(stripped) * 3600))
+                except ValueError:
+                    return 0
+            return 0
+
+        # 1. Try live API call if account has kaggle_api_token configured
+        if account.kaggle_api_token:
+            def _fetch_live():
+                with self._authenticated_api(account) as api:
+                    if hasattr(api, "quota_view"):
+                        return api.quota_view()
+                    return None
+
+            try:
+                quota_resp = await asyncio.get_event_loop().run_in_executor(None, _fetch_live)
+                if quota_resp is not None:
+                    gpu_quota = getattr(quota_resp, "gpu_quota", None) or getattr(quota_resp, "gpuQuota", None)
+                    if gpu_quota is not None:
+                        total_sec = _to_sec(
+                            getattr(gpu_quota, "total_time_allowed", None)
+                            or getattr(gpu_quota, "totalTimeAllowed", None)
+                            or 0
+                        )
+                        used_sec = _to_sec(
+                            getattr(gpu_quota, "time_used", None)
+                            or getattr(gpu_quota, "timeUsed", None)
+                            or 0
+                        )
+                        remaining_sec = max(0, total_sec - used_sec)
+                        ref_time = getattr(quota_resp, "quota_refresh_time", None) or getattr(quota_resp, "quotaRefreshTime", None)
+                        ref_time_str = ref_time.isoformat() if hasattr(ref_time, "isoformat") else str(ref_time or "")
+
+                        logger.info(
+                            f"[QUOTA_VIEW] Live quota for {account.account_id}: "
+                            f"total={total_sec}s, used={used_sec}s, remaining={remaining_sec}s, refreshAt={ref_time_str}"
+                        )
+
+                        # Update Redis cache if available
+                        if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
+                            try:
+                                self.session_manager.redis.save_quota(account.account_id, {
+                                    "gpu_quota_total_seconds": total_sec,
+                                    "gpu_quota_used_seconds": used_sec,
+                                    "gpu_quota_remaining_seconds": remaining_sec,
+                                    "gpu_quota_refresh_time": ref_time_str,
+                                    "last_quota_update": time.time(),
+                                })
+                            except Exception as e:
+                                logger.warning(f"Failed to persist live quota to Redis for {account.account_id}: {e}")
+
+                        return total_sec, used_sec, remaining_sec, ref_time_str
+            except Exception as e:
+                logger.info(f"Direct Kaggle quota_view for account {account.account_id} not available or failed: {e}. Falling back to cached snapshot.")
+
+        # 2. Fallback to Redis snapshot
         if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
             try:
                 quota = self.session_manager.redis.load_quota(account.account_id)
                 if isinstance(quota, dict):
-                    def _to_sec(v: Any) -> int:
-                        if isinstance(v, str):
-                            stripped = v.strip()
-                            if stripped.endswith("s"):
-                                return int(float(stripped[:-1]))
-                            return int(round(float(stripped) * 3600))
-                        elif isinstance(v, (int, float)):
-                            return int(v)
-                        return 0
-
                     total = _to_sec(quota.get("gpu_quota_total_seconds", 0))
                     used = _to_sec(quota.get("gpu_quota_used_seconds", 0))
                     remaining = _to_sec(quota.get("gpu_quota_remaining_seconds", total - used))

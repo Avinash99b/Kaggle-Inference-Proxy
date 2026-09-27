@@ -83,16 +83,23 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
     e.preventDefault();
     if (!deployment || !selectedAccountId) return;
 
+    const isModel = !deployment.workload_type || deployment.workload_type === 'model';
+
     createDeployment.mutate(
       {
         data: {
           account_id: selectedAccountId,
-          model_repo: deployment.model_repo,
-          model_file: deployment.model_file,
+          workload_type: deployment.workload_type || 'model',
+          workload_spec: deployment.workload_spec || undefined,
+          model_repo: deployment.model_repo || undefined,
+          model_file: deployment.model_file || undefined,
           mmproj_file: deployment.mmproj_file || undefined,
-          model_name: deployment.model_name,
+          model_name: deployment.model_name || undefined,
           estimated_quota_hours: hours,
-          config: buildConfigFromState(llamaConfig),
+          config: isModel ? buildConfigFromState(llamaConfig) : (deployment.config || undefined),
+          keep_alive: deployment.keep_alive || undefined,
+          is_persistent: deployment.is_persistent || undefined,
+          rotation_strategy: (deployment.rotation_strategy as any) || undefined,
         },
       },
       {
@@ -134,21 +141,21 @@ export function RedeployModal({ isOpen, onClose, deployment }: RedeployModalProp
           {/* Model config summary (read-only) */}
           <div className="rounded-md bg-background/50 border border-border/50 p-3 space-y-1.5">
             <div className="flex justify-between items-center text-xs">
-              <span className="text-muted-foreground">Model</span>
-              <span className="font-mono text-foreground font-medium truncate max-w-[260px]" title={deployment?.model_name}>
-                {deployment?.model_name}
+              <span className="text-muted-foreground">Model / Name</span>
+              <span className="font-mono text-foreground font-medium truncate max-w-[260px]" title={deployment?.model_name || ''}>
+                {deployment?.model_name || 'Workload'}
               </span>
             </div>
             <div className="flex justify-between items-center text-xs">
-              <span className="text-muted-foreground">Repo</span>
-              <span className="font-mono text-foreground font-medium truncate max-w-[260px]" title={deployment?.model_repo}>
-                {deployment?.model_repo}
+              <span className="text-muted-foreground">Repo / Type</span>
+              <span className="font-mono text-foreground font-medium truncate max-w-[260px]" title={deployment?.model_repo || ''}>
+                {deployment?.model_repo || deployment?.workload_type || 'workload'}
               </span>
             </div>
             <div className="flex justify-between items-center text-xs">
               <span className="text-muted-foreground">File</span>
-              <span className="font-mono text-foreground font-medium truncate max-w-[260px]" title={deployment?.model_file}>
-                {deployment?.model_file}
+              <span className="font-mono text-foreground font-medium truncate max-w-[260px]" title={deployment?.model_file || ''}>
+                {deployment?.model_file || '-'}
               </span>
             </div>
             {deployment?.mmproj_file && (

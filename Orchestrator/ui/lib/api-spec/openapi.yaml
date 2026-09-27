@@ -525,16 +525,22 @@ components:
         account_id:
           type: string
         model_repo:
-          type: string
+          type:
+          - string
+          - 'null'
         model_file:
-          type: string
+          type:
+          - string
+          - 'null'
         mmproj_file:
           type:
           - string
           - 'null'
           description: Optional multimodal projector GGUF file for vision models.
         model_name:
-          type: string
+          type:
+          - string
+          - 'null'
         notebook_url:
           type:
           - string
@@ -570,14 +576,42 @@ components:
         kill_locked:
           type: boolean
         config:
-          $ref: '#/components/schemas/DeploymentConfig'
+          type: object
+          additionalProperties: true
+        workload_type:
+          type: string
+          enum:
+          - model
+          - script
+          - notebook
+        workload_spec:
+          type: object
+          additionalProperties: true
+        keep_alive:
+          type: boolean
+        is_persistent:
+          type: boolean
+        rotation_status:
+          type: string
+        rotation_target_id:
+          type:
+          - string
+          - 'null'
+        rotation_strategy:
+          type:
+          - string
+          - 'null'
+        rotation_threshold_minutes:
+          type:
+          - number
+          - 'null'
+        last_rotation_result:
+          type:
+          - string
+          - 'null'
       required:
       - deployment_id
       - account_id
-      - model_repo
-      - model_file
-      - model_name
-      - notebook_url
       - status
       - created_at
     DeploymentConfig:
@@ -718,26 +752,49 @@ components:
       properties:
         account_id:
           type: string
+        workload_type:
+          type: string
+          enum:
+          - model
+          - script
+          - notebook
+        workload_spec:
+          type: object
+          additionalProperties: true
         model_repo:
-          type: string
+          type:
+          - string
+          - 'null'
         model_file:
-          type: string
+          type:
+          - string
+          - 'null'
         mmproj_file:
           type:
           - string
           - 'null'
           description: Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
         model_name:
-          type: string
+          type:
+          - string
+          - 'null'
         estimated_quota_hours:
           type: number
         config:
           $ref: '#/components/schemas/DeploymentConfig'
+        keep_alive:
+          type: boolean
+        is_persistent:
+          type: boolean
+        rotation_strategy:
+          type: string
+          enum:
+          - drain
+          - stop_then_start
+        rotation_threshold_minutes:
+          type: number
       required:
       - account_id
-      - model_repo
-      - model_file
-      - model_name
       - estimated_quota_hours
     DeploymentResult:
       type: object
@@ -756,6 +813,10 @@ components:
           type:
           - string
           - 'null'
+        workload_type:
+          type: string
+        is_persistent:
+          type: boolean
       required:
       - deployment_id
       - account_id

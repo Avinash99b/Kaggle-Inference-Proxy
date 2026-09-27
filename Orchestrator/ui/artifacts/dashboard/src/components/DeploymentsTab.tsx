@@ -315,11 +315,23 @@ export function DeploymentsTab() {
                       {formatDistanceToNow(new Date(dep.created_at * 1000), { addSuffix: true })}
                     </span>
                   </div>
-                  <CardTitle className="text-base truncate text-foreground" title={dep.model_name}>
-                    {dep.model_name}
+                  <CardTitle className="text-base truncate text-foreground flex items-center justify-between" title={dep.model_name || ''}>
+                    <span className="truncate">{dep.model_name || 'Workload'}</span>
+                    <div className="flex items-center gap-1 shrink-0 ml-2">
+                      {dep.workload_type && dep.workload_type !== 'model' && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-primary/10 text-primary border border-primary/20">
+                          {dep.workload_type}
+                        </span>
+                      )}
+                      {dep.is_persistent && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-blue-500/10 text-blue-400 border border-blue-500/20" title={`Rotation status: ${dep.rotation_status || 'active'}`}>
+                          persistent
+                        </span>
+                      )}
+                    </div>
                   </CardTitle>
-                  <CardDescription className="text-xs font-mono truncate text-muted-foreground" title={dep.model_repo}>
-                    {dep.model_repo}
+                  <CardDescription className="text-xs font-mono truncate text-muted-foreground" title={dep.model_repo || ''}>
+                    {dep.model_repo || dep.workload_type || 'workload'}
                   </CardDescription>
                 </CardHeader>
 
@@ -329,15 +341,25 @@ export function DeploymentsTab() {
                       <span className="text-muted-foreground">Account</span>
                       <span className="font-mono text-foreground font-medium">{dep.account_id}</span>
                     </div>
-                    <div className="flex justify-between items-center text-xs">
-                      <span className="text-muted-foreground">File</span>
-                      <span
-                        className="font-mono text-foreground font-medium truncate max-w-[160px]"
-                        title={dep.model_file}
-                      >
-                        {dep.model_file}
-                      </span>
-                    </div>
+                    {dep.model_file && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-muted-foreground">File</span>
+                        <span
+                          className="font-mono text-foreground font-medium truncate max-w-[160px]"
+                          title={dep.model_file}
+                        >
+                          {dep.model_file}
+                        </span>
+                      </div>
+                    )}
+                    {dep.is_persistent && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-muted-foreground">Rotation</span>
+                        <span className="font-mono text-blue-400 font-medium">
+                          {dep.rotation_status === 'draining' ? 'Draining…' : dep.rotation_status === 'provisioning' ? 'Rotating…' : 'Active (45m lead)'}
+                        </span>
+                      </div>
+                    )}
                     {dep.mmproj_file && (
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-muted-foreground flex items-center gap-1">
@@ -360,19 +382,19 @@ export function DeploymentsTab() {
                         </span>
                       </div>
                     )}
-                    {dep.config?.gpu && (
+                    {(dep.config as any)?.gpu && (
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-muted-foreground">Split</span>
                         <span className="font-mono text-foreground font-medium">
-                          {dep.config.gpu.attempt_dual_gpu_split === false ? 'single' : dep.config.gpu.split_mode ?? 'tensor'}
+                          {(dep.config as any).gpu.attempt_dual_gpu_split === false ? 'single' : (dep.config as any).gpu.split_mode ?? 'tensor'}
                         </span>
                       </div>
                     )}
-                    {dep.config?.gpu && (
+                    {(dep.config as any)?.gpu && (
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-muted-foreground">n_ctx / batch</span>
                         <span className="font-mono text-foreground font-medium">
-                          {String(dep.config.gpu.n_ctx ?? 'max')} / {String(dep.config.gpu.n_batch ?? 1024)}
+                          {String((dep.config as any).gpu.n_ctx ?? 'max')} / {String((dep.config as any).gpu.n_batch ?? 1024)}
                         </span>
                       </div>
                     )}

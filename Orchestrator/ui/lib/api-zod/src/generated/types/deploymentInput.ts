@@ -6,17 +6,29 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { DeploymentConfig } from './deploymentConfig';
+import type { DeploymentInputRotationStrategy } from './deploymentInputRotationStrategy';
+import type { DeploymentInputWorkloadSpec } from './deploymentInputWorkloadSpec';
+import type { DeploymentInputWorkloadType } from './deploymentInputWorkloadType';
 
 export interface DeploymentInput {
   account_id: string;
-  model_repo: string;
-  model_file: string;
+  workload_type?: DeploymentInputWorkloadType;
+  workload_spec?: DeploymentInputWorkloadSpec;
+  /** @nullable */
+  model_repo?: string | null;
+  /** @nullable */
+  model_file?: string | null;
   /**
      * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
      * @nullable
      */
   mmproj_file?: string | null;
-  model_name: string;
+  /** @nullable */
+  model_name?: string | null;
   estimated_quota_hours: number;
   config?: DeploymentConfig;
+  keep_alive?: boolean;
+  is_persistent?: boolean;
+  rotation_strategy?: DeploymentInputRotationStrategy;
+  rotation_threshold_minutes?: number;
 }

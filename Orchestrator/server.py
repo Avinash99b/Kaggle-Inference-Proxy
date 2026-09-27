@@ -183,37 +183,19 @@ async def refresh_all_accounts():
 
 
 async def refresh_account(account_id: str):
-    """Refresh quota and session for a single account from Redis."""
+    """Refresh quota and session for a single account from live API / Redis."""
     orch = get_orchestrator()
     if account_id not in orch.accounts:
         raise HTTPException(status_code=404, detail="Account not found")
 
     account = orch.accounts[account_id]
-    quota = None
-    if orch.sessions.redis and orch.sessions.redis.available:
-        try:
-            quota = orch.sessions.redis.load_quota(account.account_id)
-        except Exception as e:
-            logger.warning(f"Failed to load quota from Redis for {account.account_id}: {e}")
-
-    if quota and isinstance(quota, dict):
-        total = quota.get("gpu_quota_total_seconds", 0) or 0
-        used = quota.get("gpu_quota_used_seconds", 0) or 0
-        remaining = quota.get("gpu_quota_remaining_seconds", 0) or 0
-        refresh_time = quota.get("gpu_quota_refresh_time", "") or ""
-        last_update = quota.get("last_quota_update") or time.time()
-    else:
-        total = account.gpu_quota_total_seconds
-        used = account.gpu_quota_used_seconds
-        remaining = account.gpu_quota_remaining_seconds
-        refresh_time = account.gpu_quota_refresh_time
-        last_update = time.time()
+    total, used, remaining, refresh_time = await orch.kaggle.refresh_quota(account, manual_refresh=True)
 
     account.gpu_quota_total_seconds = total
     account.gpu_quota_used_seconds = used
     account.gpu_quota_remaining_seconds = remaining
     account.gpu_quota_refresh_time = refresh_time
-    account.last_quota_update = last_update
+    account.last_quota_update = time.time()
 
     snapshot = orch.sessions.get_status_snapshot(account.account_id)
     account.session_status = snapshot.get("status", account.session_status)
@@ -267,6 +249,15 @@ async def list_deployments():
                 "quota_reserved_seconds": d.quota_reserved_seconds,
                 "kill_locked": d.kill_locked,
                 "config": d.config,
+                "workload_type": getattr(d, "workload_type", "model"),
+                "workload_spec": getattr(d, "workload_spec", None),
+                "keep_alive": getattr(d, "keep_alive", False),
+                "is_persistent": getattr(d, "is_persistent", False),
+                "rotation_status": getattr(d, "rotation_status", "none"),
+                "rotation_target_id": getattr(d, "rotation_target_id", None),
+                "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
+                "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
+                "last_rotation_result": getattr(d, "last_rotation_result", None),
             }
             for d in orch.deployments.values()
         ]
@@ -298,6 +289,15 @@ async def get_deployment(deployment_id: str):
         "quota_reserved_seconds": d.quota_reserved_seconds,
         "kill_locked": d.kill_locked,
         "config": d.config,
+        "workload_type": getattr(d, "workload_type", "model"),
+        "workload_spec": getattr(d, "workload_spec", None),
+        "keep_alive": getattr(d, "keep_alive", False),
+        "is_persistent": getattr(d, "is_persistent", False),
+        "rotation_status": getattr(d, "rotation_status", "none"),
+        "rotation_target_id": getattr(d, "rotation_target_id", None),
+        "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
+        "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
+        "last_rotation_result": getattr(d, "last_rotation_result", None),
     }
 
 
@@ -477,22 +477,42 @@ async def update_proxy_settings(body: dict):
 
 
 async def deploy(body: dict):
-    """Create new deployment."""
+    """Create new deployment (Model, Script, or Notebook)."""
     orch = get_orchestrator()
     try:
         account_id = body.get("account_id")
+        if not account_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required field: account_id"
+            )
+
+        workload_type = body.get("workload_type") or "model"
+        workload_spec = body.get("workload_spec")
         model_repo = body.get("model_repo")
         model_file = body.get("model_file")
         mmproj_file = body.get("mmproj_file") or (body.get("config", {}) or {}).get("mmproj_file")
         model_name = body.get("model_name")
         estimated_hours = body.get("estimated_quota_hours", 1)
         deploy_config = body.get("config")
+        keep_alive = bool(body.get("keep_alive", False))
+        is_persistent = bool(body.get("is_persistent", False))
+        rotation_strategy = body.get("rotation_strategy") or "drain"
+        rotation_threshold_minutes = float(body.get("rotation_threshold_minutes") or 45.0)
 
-        if not all([account_id, model_repo, model_file, model_name]):
-            raise HTTPException(
-                status_code=400,
-                detail="Missing required fields: account_id, model_repo, model_file, model_name"
-            )
+        if workload_type == "model":
+            if workload_spec and isinstance(workload_spec, dict):
+                model_repo = model_repo or workload_spec.get("model_repo")
+                model_file = model_file or workload_spec.get("model_file")
+                model_name = model_name or workload_spec.get("model_name") or model_file or "default-model"
+                mmproj_file = mmproj_file or workload_spec.get("mmproj_file")
+                deploy_config = deploy_config or workload_spec.get("config")
+
+            if not all([model_repo, model_file, model_name]):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required fields for model deployment: account_id, model_repo, model_file, model_name"
+                )
 
         if deploy_config is not None and not isinstance(deploy_config, dict):
             raise HTTPException(
@@ -502,12 +522,18 @@ async def deploy(body: dict):
 
         deployment = await orch.create_deployment(
             account_id=account_id,
+            workload_type=workload_type,
+            workload_spec=workload_spec,
             model_repo=model_repo,
             model_file=model_file,
             model_name=model_name,
             estimated_hours=estimated_hours,
             config=deploy_config,
             mmproj_file=mmproj_file,
+            keep_alive=keep_alive,
+            is_persistent=is_persistent,
+            rotation_strategy=rotation_strategy,
+            rotation_threshold_minutes=rotation_threshold_minutes,
         )
 
         return {
@@ -516,6 +542,8 @@ async def deploy(body: dict):
             "notebook_url": deployment.notebook_url,
             "status": deployment.notebook_status,
             "worker_id": deployment.worker_id,
+            "workload_type": deployment.workload_type,
+            "is_persistent": deployment.is_persistent,
         }
 
     except HTTPException:
@@ -621,6 +649,15 @@ async def dashboard_json():
             "quota_reserved_seconds": d.quota_reserved_seconds,
             "kill_locked": d.kill_locked,
             "config": d.config,
+            "workload_type": getattr(d, "workload_type", "model"),
+            "workload_spec": getattr(d, "workload_spec", None),
+            "keep_alive": getattr(d, "keep_alive", False),
+            "is_persistent": getattr(d, "is_persistent", False),
+            "rotation_status": getattr(d, "rotation_status", "none"),
+            "rotation_target_id": getattr(d, "rotation_target_id", None),
+            "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
+            "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
+            "last_rotation_result": getattr(d, "last_rotation_result", None),
         })
 
     return {

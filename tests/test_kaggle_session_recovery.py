@@ -70,6 +70,7 @@ from Orchestrator.orchestrator import (
     refresh_account,
     refresh_all_accounts,
     scale_deployments,
+    set_orchestrator,
     orch,
 )
 
@@ -78,6 +79,7 @@ class TestKaggleSessionRecovery(unittest.TestCase):
     """Test suite covering session loading, Redis quota snapshots, and non-blocking quota behavior."""
 
     def setUp(self):
+        set_orchestrator(orch)
         self.mgr = KaggleSessionManager()
         self.account_healthy = AccountState(
             account_id="user2",

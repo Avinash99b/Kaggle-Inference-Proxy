@@ -14,4 +14,6 @@ export interface DeploymentResult {
   status: string;
   /** @nullable */
   worker_id?: string | null;
+  workload_type?: string;
+  is_persistent?: boolean;
 }

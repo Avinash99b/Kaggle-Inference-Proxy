@@ -43,9 +43,9 @@ function DeploymentRow({ dep }: { dep: Deployment }) {
           <div className="flex items-center gap-1.5 min-w-0">
             <p
               className="text-sm font-semibold text-foreground truncate leading-tight"
-              title={dep.model_name}
+              title={dep.model_name || ''}
             >
-              {dep.model_name}
+              {dep.model_name || dep.workload_type || 'Workload'}
             </p>
             {dep.kill_locked && (
               <span title="Worker Kill Lock active">

@@ -1,0 +1,530 @@
+"""
+rotation.py
+
+Session lifetime calculation and Blue-Green session rotation coordinator
+for Persistent Deployments on Kaggle.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import logging
+import math
+import sys
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+# Alias in sys.modules for dual-import compatibility
+if __name__ == "rotation":
+    sys.modules.setdefault("Orchestrator.rotation", sys.modules["rotation"])
+elif __name__ == "Orchestrator.rotation":
+    sys.modules.setdefault("rotation", sys.modules["Orchestrator.rotation"])
+
+try:
+    from Orchestrator.config import (
+        AccountState,
+        DeploymentState,
+        DEFAULT_DRAIN_TIMEOUT_SECONDS,
+        DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        ROTATION_LOCK_TTL_SECONDS,
+        ROTATION_STRATEGY_DRAIN,
+        ROTATION_STRATEGY_STOP_THEN_START,
+        WORKLOAD_TYPE_MODEL,
+    )
+except (ImportError, ValueError):
+    from config import (  # type: ignore
+        AccountState,
+        DeploymentState,
+        DEFAULT_DRAIN_TIMEOUT_SECONDS,
+        DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        ROTATION_LOCK_TTL_SECONDS,
+        ROTATION_STRATEGY_DRAIN,
+        ROTATION_STRATEGY_STOP_THEN_START,
+        WORKLOAD_TYPE_MODEL,
+    )
+
+logger = logging.getLogger(__name__)
+
+MAX_ROTATION_ATTEMPTS = 3
+PROVISIONING_TIMEOUT_SECONDS = 900.0  # 15 minutes
+
+
+class SessionLifetimeCalculator:
+    """
+    Pure and testable calculation of remaining execution lifetime and rotation eligibility.
+    Accounts for wall-clock limits, account GPU quota, queue delays, and runtime limits.
+    """
+
+    @staticmethod
+    def calculate_remaining_seconds(
+        deployment: DeploymentState,
+        account: Optional[AccountState] = None,
+        now: Optional[float] = None,
+        session_limit_hours: float = 11.0,
+    ) -> float:
+        """
+        Calculates the true effective remaining runtime in seconds.
+        Effective Remaining = min(Session Ceiling - Elapsed, Account Remaining Quota)
+        """
+        now_ts = now if now is not None else time.time()
+        start_time = deployment.started_at if deployment.started_at is not None else deployment.created_at
+        if start_time is None:
+            start_time = now_ts
+
+        elapsed = max(0.0, now_ts - start_time)
+        session_max_seconds = max(3600.0, float(session_limit_hours) * 3600.0)
+        time_based_remaining = max(0.0, session_max_seconds - elapsed)
+
+        if account is not None:
+            quota_remaining = getattr(account, "gpu_quota_remaining_seconds", None)
+            if quota_remaining is not None and quota_remaining > 0:
+                return min(time_based_remaining, float(quota_remaining))
+
+        return time_based_remaining
+
+    @staticmethod
+    def is_rotation_due(
+        deployment: DeploymentState,
+        account: Optional[AccountState] = None,
+        now: Optional[float] = None,
+        session_limit_hours: float = 11.0,
+    ) -> bool:
+        """
+        Determines whether a persistent deployment should initiate session rotation.
+        """
+        if not getattr(deployment, "is_persistent", False):
+            return False
+
+        if deployment.notebook_status not in ("running", "created", "creating", "idle"):
+            return False
+
+        active_rotating_states = {
+            "triggered",
+            "provisioning",
+            "validating",
+            "handover",
+            "draining",
+            "retiring",
+        }
+        if getattr(deployment, "rotation_status", "none") in active_rotating_states:
+            return False
+
+        remaining = SessionLifetimeCalculator.calculate_remaining_seconds(
+            deployment=deployment,
+            account=account,
+            now=now,
+            session_limit_hours=session_limit_hours,
+        )
+
+        threshold_mins = deployment.rotation_threshold_minutes or DEFAULT_ROTATION_THRESHOLD_MINUTES
+        threshold_seconds = threshold_mins * 60.0
+
+        return remaining <= threshold_seconds
+
+
+class SessionRotationCoordinator:
+    """
+    Coordinates Blue-Green session rotations for persistent workloads across Kaggle accounts.
+    Manages state persistence, candidate account selection, pre-flight validation,
+    traffic handover, connection draining, and old-session retirement.
+    """
+
+    def __init__(self):
+        self._local_locks: Set[str] = set()
+        self._evaluating = False
+
+    def _acquire_rotation_lock(self, deployment_id: str, orchestrator: Any) -> bool:
+        """Acquires a distributed rotation lock via Redis or fallback local set."""
+        if deployment_id in self._local_locks:
+            return False
+
+        if orchestrator.sessions.redis and orchestrator.sessions.redis.available:
+            try:
+                lock_key = f"lock:rotation:{deployment_id}"
+                client = orchestrator.sessions.redis._connect()
+                if client is not None:
+                    acquired = client.set(lock_key, str(time.time()), nx=True, ex=ROTATION_LOCK_TTL_SECONDS)
+                    if not acquired:
+                        return False
+            except Exception as e:
+                logger.warning(f"Failed to acquire Redis rotation lock for {deployment_id}: {e}")
+
+        self._local_locks.add(deployment_id)
+        return True
+
+    def _release_rotation_lock(self, deployment_id: str, orchestrator: Any) -> None:
+        """Releases the rotation lock."""
+        self._local_locks.discard(deployment_id)
+        if orchestrator.sessions.redis and orchestrator.sessions.redis.available:
+            try:
+                lock_key = f"lock:rotation:{deployment_id}"
+                orchestrator.sessions.redis.delete(lock_key)
+            except Exception as e:
+                logger.warning(f"Failed to delete Redis rotation lock for {deployment_id}: {e}")
+
+    def select_candidate_account(
+        self,
+        orchestrator: Any,
+        current_account_id: str,
+        excluded_account_ids: Optional[Set[str]] = None,
+        estimated_hours: int = 1,
+    ) -> Optional[AccountState]:
+        """
+        Selects the optimal target account for replacement session.
+        Prefers accounts with the highest remaining quota, valid API token,
+        and no conflicting active deployments.
+        """
+        excluded = set(excluded_account_ids or [])
+        quota_needed = estimated_hours * 3600
+
+        # Candidate pool: accounts with API tokens, sufficient quota, and not excluded
+        candidates = [
+            acc for acc in orchestrator.accounts.values()
+            if acc.account_id not in excluded
+            and acc.kaggle_api_token
+            and getattr(acc, "enabled", True)
+            and acc.gpu_quota_remaining_seconds >= quota_needed
+            and (
+                acc.deployment is None
+                or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error")
+            )
+        ]
+
+        if not candidates:
+            # Fallback: if multi-account candidates are unavailable, check if current account is eligible
+            if (
+                current_account_id not in excluded
+                and current_account_id in orchestrator.accounts
+            ):
+                curr_acc = orchestrator.accounts[current_account_id]
+                if (
+                    curr_acc.kaggle_api_token
+                    and getattr(curr_acc, "enabled", True)
+                    and curr_acc.gpu_quota_remaining_seconds >= quota_needed
+                ):
+                    return curr_acc
+            return None
+
+        # Sort by remaining GPU quota descending
+        candidates.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
+        return candidates[0]
+
+    async def evaluate_deployments(self, orchestrator: Any) -> None:
+        """
+        Periodic evaluation loop called by deployment_status_loop.
+        Checks expiration thresholds and executes blue-green state machine transitions.
+        """
+        if self._evaluating:
+            return
+        self._evaluating = True
+
+        try:
+            session_limit_hours = (
+                orchestrator.runtime_settings.session_limit_hours
+                if orchestrator.runtime_settings else 11.0
+            )
+            now = time.time()
+
+            for deployment in list(orchestrator.deployments.values()):
+                if not getattr(deployment, "is_persistent", False):
+                    continue
+
+                account = orchestrator.accounts.get(deployment.account_id)
+                status = getattr(deployment, "rotation_status", "none")
+
+                # Phase 1: Trigger Rotation when threshold reached
+                if status in ("none", "active") and SessionLifetimeCalculator.is_rotation_due(
+                    deployment=deployment,
+                    account=account,
+                    now=now,
+                    session_limit_hours=session_limit_hours,
+                ):
+                    if self._acquire_rotation_lock(deployment.deployment_id, orchestrator):
+                        await self._start_rotation(deployment, orchestrator)
+
+                # Phase 2: Validate Provisioning / Handover
+                elif status in ("triggered", "provisioning", "validating"):
+                    await self._monitor_replacement(deployment, orchestrator)
+
+                # Phase 3: Drain & Retirement
+                elif status == "draining":
+                    await self._handle_draining(deployment, orchestrator)
+
+        except Exception as e:
+            logger.error(f"Error in SessionRotationCoordinator.evaluate_deployments: {e}", exc_info=True)
+        finally:
+            self._evaluating = False
+
+    async def _start_rotation(self, deployment: DeploymentState, orchestrator: Any) -> None:
+        """Initiates a new rotation cycle for the given deployment."""
+        deployment_id = deployment.deployment_id
+        deployment.rotation_status = "triggered"
+        deployment.rotation_started_at = time.time()
+        deployment.rotation_attempt += 1
+
+        logger.info(
+            f"[PERSISTENT_ROTATION] Triggered rotation for deployment {deployment_id} "
+            f"(attempt {deployment.rotation_attempt}/{MAX_ROTATION_ATTEMPTS})"
+        )
+
+        await orchestrator.websocket.broadcast({
+            "event": "persistent_rotation_triggered",
+            "deployment_id": deployment_id,
+            "account_id": deployment.account_id,
+            "attempt": deployment.rotation_attempt,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+        # Select candidate account
+        failed_accounts = set(deployment.failed_account_ids or [])
+        failed_accounts.add(deployment.account_id)  # Prefer alternate account for blue-green
+
+        candidate_acc = self.select_candidate_account(
+            orchestrator=orchestrator,
+            current_account_id=deployment.account_id,
+            excluded_account_ids=failed_accounts,
+            estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
+        )
+
+        if candidate_acc is None:
+            # Try allowing current account if alternate accounts have no quota
+            candidate_acc = self.select_candidate_account(
+                orchestrator=orchestrator,
+                current_account_id=deployment.account_id,
+                excluded_account_ids=set(deployment.failed_account_ids or []),
+                estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
+            )
+
+        if candidate_acc is None:
+            logger.warning(
+                f"[PERSISTENT_ROTATION] No candidate account available for {deployment_id}. "
+                f"Holding current session active until retry or expiration."
+            )
+            if deployment.rotation_attempt >= MAX_ROTATION_ATTEMPTS:
+                deployment.rotation_status = "failed"
+                deployment.last_rotation_result = "Exhausted all available accounts"
+                self._release_rotation_lock(deployment_id, orchestrator)
+                await orchestrator.websocket.broadcast({
+                    "event": "persistent_rotation_failed",
+                    "deployment_id": deployment_id,
+                    "error": "No available accounts with sufficient GPU quota",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            else:
+                deployment.rotation_status = "active"
+                self._release_rotation_lock(deployment_id, orchestrator)
+            orchestrator.save_state()
+            return
+
+        # Provision replacement session
+        try:
+            deployment.rotation_status = "provisioning"
+            strategy = getattr(deployment, "rotation_strategy", ROTATION_STRATEGY_DRAIN)
+
+            if strategy == ROTATION_STRATEGY_STOP_THEN_START:
+                logger.info(f"[PERSISTENT_ROTATION] Strategy=stop_then_start: Terminating old session {deployment_id} first...")
+                try:
+                    await orchestrator.delete_deployment(deployment_id)
+                except Exception as e:
+                    logger.warning(f"Error stopping old deployment before start: {e}")
+
+            logger.info(
+                f"[PERSISTENT_ROTATION] Provisioning replacement for {deployment_id} on account {candidate_acc.account_id}..."
+            )
+
+            new_deployment = await orchestrator.create_deployment(
+                account_id=candidate_acc.account_id,
+                workload_type=getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL),
+                workload_spec=deployment.workload_spec,
+                model_repo=deployment.model_repo,
+                model_file=deployment.model_file,
+                model_name=deployment.model_name,
+                mmproj_file=deployment.mmproj_file,
+                estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
+                config=deployment.config,
+                keep_alive=getattr(deployment, "keep_alive", False),
+                is_persistent=True,
+                rotation_strategy=strategy,
+                rotation_threshold_minutes=deployment.rotation_threshold_minutes,
+                rotation_parent_id=deployment_id,
+                failed_account_ids=list(failed_accounts),
+            )
+
+            deployment.rotation_target_id = new_deployment.deployment_id
+            deployment.rotation_status = "validating"
+            orchestrator.save_state()
+
+            logger.info(
+                f"[PERSISTENT_ROTATION] Replacement deployed: {new_deployment.deployment_id} "
+                f"on {candidate_acc.account_id}. Validating health..."
+            )
+
+            await orchestrator.websocket.broadcast({
+                "event": "persistent_rotation_started",
+                "old_deployment_id": deployment_id,
+                "new_deployment_id": new_deployment.deployment_id,
+                "target_account_id": candidate_acc.account_id,
+                "strategy": strategy,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
+        except Exception as e:
+            logger.error(f"[PERSISTENT_ROTATION] Failed to launch replacement session for {deployment_id}: {e}")
+            failed_list = list(deployment.failed_account_ids or [])
+            failed_list.append(candidate_acc.account_id)
+            deployment.failed_account_ids = failed_list
+
+            if deployment.rotation_attempt >= MAX_ROTATION_ATTEMPTS:
+                deployment.rotation_status = "failed"
+                deployment.last_rotation_result = f"Failed to provision replacement: {e}"
+                self._release_rotation_lock(deployment_id, orchestrator)
+                await orchestrator.websocket.broadcast({
+                    "event": "persistent_rotation_failed",
+                    "deployment_id": deployment_id,
+                    "error": str(e),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            else:
+                deployment.rotation_status = "active"
+                self._release_rotation_lock(deployment_id, orchestrator)
+            orchestrator.save_state()
+
+    async def _monitor_replacement(self, deployment: DeploymentState, orchestrator: Any) -> None:
+        """Monitors replacement deployment health and performs handover when healthy."""
+        target_id = deployment.rotation_target_id
+        if not target_id or target_id not in orchestrator.deployments:
+            logger.warning(f"[PERSISTENT_ROTATION] Replacement {target_id} disappeared. Resetting rotation state.")
+            deployment.rotation_status = "active"
+            deployment.rotation_target_id = None
+            self._release_rotation_lock(deployment.deployment_id, orchestrator)
+            orchestrator.save_state()
+            return
+
+        target_dep = orchestrator.deployments[target_id]
+        status = target_dep.notebook_status
+
+        # Check for timeout
+        elapsed_provisioning = time.time() - (deployment.rotation_started_at or time.time())
+        if elapsed_provisioning > PROVISIONING_TIMEOUT_SECONDS and status != "running":
+            logger.warning(
+                f"[PERSISTENT_ROTATION] Replacement {target_id} provisioning timed out ({elapsed_provisioning:.0f}s > {PROVISIONING_TIMEOUT_SECONDS}s)."
+            )
+            status = "error"
+            target_dep.notebook_status = "error"
+            target_dep.error_message = "Provisioning timed out before healthy startup"
+
+        if status == "running":
+            logger.info(
+                f"[PERSISTENT_ROTATION] Replacement {target_id} is healthy & RUNNING! Executing handover..."
+            )
+            deployment.rotation_status = "handover"
+            strategy = getattr(deployment, "rotation_strategy", ROTATION_STRATEGY_DRAIN)
+
+            if strategy == ROTATION_STRATEGY_DRAIN:
+                deployment.rotation_status = "draining"
+                deployment.draining_since = time.time()
+                logger.info(
+                    f"[PERSISTENT_ROTATION] Old session {deployment.deployment_id} entering draining state "
+                    f"(timeout={deployment.drain_timeout_seconds}s)..."
+                )
+            else:
+                # Immediate retirement
+                deployment.rotation_status = "retiring"
+                await self._retire_old_deployment(deployment, orchestrator)
+
+            target_dep.rotation_status = "none"
+            target_dep.is_persistent = True
+            orchestrator.save_state()
+
+            await orchestrator.websocket.broadcast({
+                "event": "persistent_rotation_handover",
+                "old_deployment_id": deployment.deployment_id,
+                "new_deployment_id": target_id,
+                "strategy": strategy,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
+        elif status in ("error", "stopped", "completed"):
+            logger.warning(
+                f"[PERSISTENT_ROTATION] Replacement {target_id} failed with status {status}: {target_dep.error_message}"
+            )
+            failed_list = list(deployment.failed_account_ids or [])
+            failed_list.append(target_dep.account_id)
+            deployment.failed_account_ids = failed_list
+
+            try:
+                await orchestrator.delete_deployment(target_id)
+            except Exception as e:
+                logger.warning(f"Error cleaning up failed replacement {target_id}: {e}")
+
+            deployment.rotation_target_id = None
+            if deployment.rotation_attempt >= MAX_ROTATION_ATTEMPTS:
+                deployment.rotation_status = "failed"
+                deployment.last_rotation_result = f"Candidate {target_id} failed with {status}"
+                self._release_rotation_lock(deployment.deployment_id, orchestrator)
+                await orchestrator.websocket.broadcast({
+                    "event": "persistent_rotation_failed",
+                    "deployment_id": deployment.deployment_id,
+                    "error": target_dep.error_message or f"Replacement failed with status {status}",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            else:
+                deployment.rotation_status = "active"
+                self._release_rotation_lock(deployment.deployment_id, orchestrator)
+
+            orchestrator.save_state()
+
+    async def _handle_draining(self, deployment: DeploymentState, orchestrator: Any) -> None:
+        """Handles graceful draining of in-flight work before deleting old kernel."""
+        draining_elapsed = time.time() - (deployment.draining_since or time.time())
+        drain_limit = deployment.drain_timeout_seconds or DEFAULT_DRAIN_TIMEOUT_SECONDS
+
+        if draining_elapsed >= drain_limit or deployment.notebook_status in ("stopped", "completed", "error"):
+            logger.info(
+                f"[PERSISTENT_ROTATION] Draining complete for {deployment.deployment_id} "
+                f"({draining_elapsed:.1f}s elapsed). Retiring session..."
+            )
+            deployment.rotation_status = "retiring"
+            await self._retire_old_deployment(deployment, orchestrator)
+
+    async def _retire_old_deployment(self, deployment: DeploymentState, orchestrator: Any) -> None:
+        """Retires the old session and finalizes rotation."""
+        dep_id = deployment.deployment_id
+        target_id = deployment.rotation_target_id
+
+        try:
+            await orchestrator.delete_deployment(dep_id)
+        except Exception as e:
+            logger.warning(f"[PERSISTENT_ROTATION] Error stopping old kernel for {dep_id}: {e}")
+
+        deployment.rotation_status = "completed"
+        deployment.last_rotation_result = f"Successfully rotated to {target_id}"
+        self._release_rotation_lock(dep_id, orchestrator)
+        orchestrator.save_state()
+
+        logger.info(f"[PERSISTENT_ROTATION] Rotation cycle completed: {dep_id} -> {target_id}")
+
+        await orchestrator.websocket.broadcast({
+            "event": "persistent_rotation_completed",
+            "old_deployment_id": dep_id,
+            "new_deployment_id": target_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+    def recover_in_flight_rotations(self, orchestrator: Any) -> None:
+        """
+        Startup reconciliation: resumes tracking of rotations that were in-flight
+        prior to orchestrator restart.
+        """
+        for deployment in orchestrator.deployments.values():
+            if not getattr(deployment, "is_persistent", False):
+                continue
+
+            status = getattr(deployment, "rotation_status", "none")
+            if status in ("triggered", "provisioning", "validating", "draining", "handover"):
+                logger.info(
+                    f"[PERSISTENT_ROTATION] Recovered in-flight rotation for deployment {deployment.deployment_id} "
+                    f"(status={status}, target={deployment.rotation_target_id})"
+                )
+                self._acquire_rotation_lock(deployment.deployment_id, orchestrator)

@@ -5,23 +5,28 @@
  * Orchestrator Dashboard API — proxies to the remote orchestrator
  * OpenAPI spec version: 0.1.0
  */
-import type { DeploymentConfig } from './deploymentConfig';
+import type { DeploymentConfigProperty } from './deploymentConfigProperty';
 import type { DeploymentNotebookStatus } from './deploymentNotebookStatus';
 import type { DeploymentStatus } from './deploymentStatus';
+import type { DeploymentWorkloadSpec } from './deploymentWorkloadSpec';
+import type { DeploymentWorkloadType } from './deploymentWorkloadType';
 
 export interface Deployment {
   deployment_id: string;
   account_id: string;
-  model_repo: string;
-  model_file: string;
+  /** @nullable */
+  model_repo?: string | null;
+  /** @nullable */
+  model_file?: string | null;
   /**
      * Optional multimodal projector GGUF file for vision models.
      * @nullable
      */
   mmproj_file?: string | null;
-  model_name: string;
   /** @nullable */
-  notebook_url: string | null;
+  model_name?: string | null;
+  /** @nullable */
+  notebook_url?: string | null;
   status: DeploymentStatus;
   created_at: number;
   /** @nullable */
@@ -31,5 +36,18 @@ export interface Deployment {
   notebook_status?: DeploymentNotebookStatus;
   quota_reserved_seconds?: number;
   kill_locked?: boolean;
-  config?: DeploymentConfig;
+  config?: DeploymentConfigProperty;
+  workload_type?: DeploymentWorkloadType;
+  workload_spec?: DeploymentWorkloadSpec;
+  keep_alive?: boolean;
+  is_persistent?: boolean;
+  rotation_status?: string;
+  /** @nullable */
+  rotation_target_id?: string | null;
+  /** @nullable */
+  rotation_strategy?: string | null;
+  /** @nullable */
+  rotation_threshold_minutes?: number | null;
+  /** @nullable */
+  last_rotation_result?: string | null;
 }

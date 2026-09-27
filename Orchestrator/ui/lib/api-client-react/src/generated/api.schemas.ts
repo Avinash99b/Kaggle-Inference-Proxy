@@ -79,6 +79,60 @@ export const DeploymentNotebookStatus = {
   completed: 'completed',
 } as const;
 
+export type DeploymentConfigProperty = { [key: string]: unknown };
+
+export type DeploymentWorkloadType = typeof DeploymentWorkloadType[keyof typeof DeploymentWorkloadType];
+
+
+export const DeploymentWorkloadType = {
+  model: 'model',
+  script: 'script',
+  notebook: 'notebook',
+} as const;
+
+export type DeploymentWorkloadSpec = { [key: string]: unknown };
+
+export interface Deployment {
+  deployment_id: string;
+  account_id: string;
+  /** @nullable */
+  model_repo?: string | null;
+  /** @nullable */
+  model_file?: string | null;
+  /**
+     * Optional multimodal projector GGUF file for vision models.
+     * @nullable
+     */
+  mmproj_file?: string | null;
+  /** @nullable */
+  model_name?: string | null;
+  /** @nullable */
+  notebook_url?: string | null;
+  status: DeploymentStatus;
+  created_at: number;
+  /** @nullable */
+  started_at?: number | null;
+  /** @nullable */
+  error_message?: string | null;
+  notebook_status?: DeploymentNotebookStatus;
+  quota_reserved_seconds?: number;
+  kill_locked?: boolean;
+  config?: DeploymentConfigProperty;
+  workload_type?: DeploymentWorkloadType;
+  workload_spec?: DeploymentWorkloadSpec;
+  keep_alive?: boolean;
+  is_persistent?: boolean;
+  rotation_status?: string;
+  /** @nullable */
+  rotation_target_id?: string | null;
+  /** @nullable */
+  rotation_strategy?: string | null;
+  /** @nullable */
+  rotation_threshold_minutes?: number | null;
+  /** @nullable */
+  last_rotation_result?: string | null;
+}
+
 /**
  * tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.
  */
@@ -202,47 +256,50 @@ export interface DeploymentConfig {
   [key: string]: unknown;
  }
 
-export interface Deployment {
-  deployment_id: string;
-  account_id: string;
-  model_repo: string;
-  model_file: string;
-  /**
-     * Optional multimodal projector GGUF file for vision models.
-     * @nullable
-     */
-  mmproj_file?: string | null;
-  model_name: string;
-  /** @nullable */
-  notebook_url: string | null;
-  status: DeploymentStatus;
-  created_at: number;
-  /** @nullable */
-  started_at?: number | null;
-  /** @nullable */
-  error_message?: string | null;
-  notebook_status?: DeploymentNotebookStatus;
-  quota_reserved_seconds?: number;
-  kill_locked?: boolean;
-  config?: DeploymentConfig;
-}
-
 export interface DeploymentsResponse {
   deployments: Deployment[];
 }
 
+export type DeploymentInputWorkloadType = typeof DeploymentInputWorkloadType[keyof typeof DeploymentInputWorkloadType];
+
+
+export const DeploymentInputWorkloadType = {
+  model: 'model',
+  script: 'script',
+  notebook: 'notebook',
+} as const;
+
+export type DeploymentInputWorkloadSpec = { [key: string]: unknown };
+
+export type DeploymentInputRotationStrategy = typeof DeploymentInputRotationStrategy[keyof typeof DeploymentInputRotationStrategy];
+
+
+export const DeploymentInputRotationStrategy = {
+  drain: 'drain',
+  stop_then_start: 'stop_then_start',
+} as const;
+
 export interface DeploymentInput {
   account_id: string;
-  model_repo: string;
-  model_file: string;
+  workload_type?: DeploymentInputWorkloadType;
+  workload_spec?: DeploymentInputWorkloadSpec;
+  /** @nullable */
+  model_repo?: string | null;
+  /** @nullable */
+  model_file?: string | null;
   /**
      * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
      * @nullable
      */
   mmproj_file?: string | null;
-  model_name: string;
+  /** @nullable */
+  model_name?: string | null;
   estimated_quota_hours: number;
   config?: DeploymentConfig;
+  keep_alive?: boolean;
+  is_persistent?: boolean;
+  rotation_strategy?: DeploymentInputRotationStrategy;
+  rotation_threshold_minutes?: number;
 }
 
 export interface DeploymentResult {
@@ -253,6 +310,8 @@ export interface DeploymentResult {
   status: string;
   /** @nullable */
   worker_id?: string | null;
+  workload_type?: string;
+  is_persistent?: boolean;
 }
 
 export interface StopResult {

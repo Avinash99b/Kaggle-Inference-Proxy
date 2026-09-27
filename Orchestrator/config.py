@@ -62,6 +62,26 @@ WS_CLOSE_POLICY_VIOLATION = 1008
 REAUTH_MIN_DAYS = 2.0
 REAUTH_MAX_DAYS = 5.0
 
+DEFAULT_ROTATION_THRESHOLD_MINUTES = 45.0
+DEFAULT_DRAIN_TIMEOUT_SECONDS = 300.0
+ROTATION_LOCK_TTL_SECONDS = 1800
+
+WORKLOAD_TYPE_MODEL = "model"
+WORKLOAD_TYPE_SCRIPT = "script"
+WORKLOAD_TYPE_NOTEBOOK = "notebook"
+VALID_WORKLOAD_TYPES = {
+    WORKLOAD_TYPE_MODEL,
+    WORKLOAD_TYPE_SCRIPT,
+    WORKLOAD_TYPE_NOTEBOOK,
+}
+
+ROTATION_STRATEGY_DRAIN = "drain"
+ROTATION_STRATEGY_STOP_THEN_START = "stop_then_start"
+VALID_ROTATION_STRATEGIES = {
+    ROTATION_STRATEGY_DRAIN,
+    ROTATION_STRATEGY_STOP_THEN_START,
+}
+
 REDIS_KEY_SUFFIX = os.environ.get("REDIS_KEY_SUFFIX", "llama-cpp")
 SESSION_REDIS_KEY_PREFIX = f"kaggle-session-{REDIS_KEY_SUFFIX}"
 QUOTA_REDIS_KEY_PREFIX = f"kaggle-quota-{REDIS_KEY_SUFFIX}"
@@ -149,14 +169,14 @@ class DeploymentState:
 
     deployment_id: str
     account_id: str
-    model_name: str
-    model_repo: str
-    model_file: str
-    notebook_id: str
-    notebook_url: str
-    notebook_status: str
-    worker_id: str
-    created_at: float
+    model_name: str = ""
+    model_repo: str = ""
+    model_file: str = ""
+    notebook_id: str = ""
+    notebook_url: str = ""
+    notebook_status: str = "unknown"
+    worker_id: str = ""
+    created_at: float = field(default_factory=time.time)
     mmproj_file: Optional[str] = None
     started_at: Optional[float] = None
     last_status_check: float = field(default_factory=time.time)
@@ -166,6 +186,20 @@ class DeploymentState:
     idle_since: Optional[float] = None
     kill_locked: bool = False
     failed_account_ids: List[str] = field(default_factory=list)
+    workload_type: str = WORKLOAD_TYPE_MODEL
+    workload_spec: Optional[dict] = None
+    keep_alive: bool = False
+    is_persistent: bool = False
+    rotation_status: str = "none"  # "none" | "active" | "triggered" | "provisioning" | "validating" | "handover" | "draining" | "retiring" | "completed" | "failed"
+    rotation_target_id: Optional[str] = None
+    rotation_parent_id: Optional[str] = None
+    rotation_attempt: int = 0
+    rotation_started_at: Optional[float] = None
+    last_rotation_result: Optional[str] = None
+    rotation_strategy: str = ROTATION_STRATEGY_DRAIN
+    rotation_threshold_minutes: float = DEFAULT_ROTATION_THRESHOLD_MINUTES
+    drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS
+    draining_since: Optional[float] = None
 
 
 @dataclass

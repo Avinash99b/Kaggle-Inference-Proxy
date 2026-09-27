@@ -40,15 +40,22 @@ try:
         _load_source_file,
         _normalize_status,
         load_orchestrator_config,
+        WORKLOAD_TYPE_MODEL,
+        WORKLOAD_TYPE_SCRIPT,
+        WORKLOAD_TYPE_NOTEBOOK,
+        VALID_WORKLOAD_TYPES,
+        ROTATION_STRATEGY_DRAIN,
+        DEFAULT_ROTATION_THRESHOLD_MINUTES,
     )
     from Orchestrator.accounts import (
         AccountRepository,
         account_to_safe_dict,
         mask_secret,
     )
-    from Orchestrator.deployment import HuggingFaceService, NotebookGenerator
+    from Orchestrator.deployment import HuggingFaceService, NotebookGenerator, validate_script_source, validate_notebook_json
     from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
     from Orchestrator.state import RedisStore, StateManager
+    from Orchestrator.rotation import SessionLifetimeCalculator, SessionRotationCoordinator
 except (ImportError, ValueError):
     from config import (  # type: ignore
         AccountState,
@@ -61,15 +68,22 @@ except (ImportError, ValueError):
         _load_source_file,
         _normalize_status,
         load_orchestrator_config,
+        WORKLOAD_TYPE_MODEL,
+        WORKLOAD_TYPE_SCRIPT,
+        WORKLOAD_TYPE_NOTEBOOK,
+        VALID_WORKLOAD_TYPES,
+        ROTATION_STRATEGY_DRAIN,
+        DEFAULT_ROTATION_THRESHOLD_MINUTES,
     )
     from accounts import (  # type: ignore
         AccountRepository,
         account_to_safe_dict,
         mask_secret,
     )
-    from deployment import HuggingFaceService, NotebookGenerator  # type: ignore
+    from deployment import HuggingFaceService, NotebookGenerator, validate_script_source, validate_notebook_json  # type: ignore
     from kaggle_auth import KaggleService, KaggleSessionManager  # type: ignore
     from state import RedisStore, StateManager  # type: ignore
+    from rotation import SessionLifetimeCalculator, SessionRotationCoordinator  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +131,7 @@ class Orchestrator:
         self.kaggle = KaggleService(session_manager=self.sessions)
         self.hf = HuggingFaceService()
         self.generator: Optional[NotebookGenerator] = None
+        self.rotation_coordinator: SessionRotationCoordinator = SessionRotationCoordinator()
         self.background_tasks: List[asyncio.Task] = []
         self.scheduled_auto_kill_enabled: bool = False
         self.scheduled_auto_kill_time: str = "03:00"
@@ -680,6 +695,8 @@ class Orchestrator:
             elif account.deployment and getattr(account.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"):
                 account.deployment = None
 
+        self.rotation_coordinator.recover_in_flight_rotations(self)
+
         logger.info(
             f"Startup reconciliation complete: {restored_count} deployments restored, "
             f"{stale_removed_count} stale deployments removed"
@@ -690,28 +707,21 @@ class Orchestrator:
         force_login: bool = False,
         manual_refresh: bool = False,
     ) -> Dict[str, bool]:
-        """Refresh GPU quotas for all accounts concurrently from Redis snapshots."""
+        """Refresh GPU quotas for all accounts concurrently (live via Kaggle API with Redis fallback)."""
         results_map: Dict[str, bool] = {}
 
         async def _refresh_single(account: AccountState):
             account_id = account.account_id
             try:
-                quota = None
-                if self.sessions.redis and self.sessions.redis.available:
-                    try:
-                        quota = self.sessions.redis.load_quota(account_id)
-                    except Exception as e:
-                        logger.warning(f"Failed to load quota from Redis for {account_id}: {e}")
+                total, used, remaining, refresh_time = await self.kaggle.refresh_quota(
+                    account, force_login=force_login, manual_refresh=manual_refresh
+                )
 
-                if quota and isinstance(quota, dict):
-                    account.gpu_quota_total_seconds = quota.get("gpu_quota_total_seconds", 0) or 0
-                    account.gpu_quota_used_seconds = quota.get("gpu_quota_used_seconds", 0) or 0
-                    account.gpu_quota_remaining_seconds = quota.get("gpu_quota_remaining_seconds", 0) or 0
-                    account.gpu_quota_refresh_time = quota.get("gpu_quota_refresh_time", "") or ""
-                    account.last_quota_update = quota.get("last_quota_update") or time.time()
-                else:
-                    if not account.last_quota_update:
-                        account.last_quota_update = time.time()
+                account.gpu_quota_total_seconds = total
+                account.gpu_quota_used_seconds = used
+                account.gpu_quota_remaining_seconds = remaining
+                account.gpu_quota_refresh_time = refresh_time
+                account.last_quota_update = time.time()
 
                 snapshot = self.sessions.get_status_snapshot(account_id)
                 account.session_status = snapshot.get("status", account.session_status)
@@ -981,6 +991,7 @@ class Orchestrator:
                 await self._cleanup_expired_deployments()
                 self._purge_stale_deployment_records()
                 await self._check_scheduled_auto_kill()
+                await self.rotation_coordinator.evaluate_deployments(self)
 
                 self.save_state()
 
@@ -1059,6 +1070,8 @@ class Orchestrator:
                 )
                 new_deployment = await self.create_deployment(
                     account_id=candidate_acc.account_id,
+                    workload_type=getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL),
+                    workload_spec=deployment.workload_spec,
                     model_repo=deployment.model_repo,
                     model_file=deployment.model_file,
                     model_name=deployment.model_name,
@@ -1066,6 +1079,10 @@ class Orchestrator:
                     config=deployment.config,
                     mmproj_file=deployment.mmproj_file,
                     failed_account_ids=list(previous_failed_accounts),
+                    keep_alive=getattr(deployment, "keep_alive", False),
+                    is_persistent=getattr(deployment, "is_persistent", False),
+                    rotation_strategy=getattr(deployment, "rotation_strategy", ROTATION_STRATEGY_DRAIN),
+                    rotation_threshold_minutes=deployment.rotation_threshold_minutes,
                 )
                 logger.info(
                     f"Successfully duplicated deployment {old_dep_id} -> {new_deployment.deployment_id} on account {candidate_acc.account_id}"
@@ -1105,30 +1122,87 @@ class Orchestrator:
     async def create_deployment(
         self,
         account_id: str,
-        model_repo: str,
-        model_file: str,
-        model_name: str,
-        estimated_hours: int,
+        workload_type: str = WORKLOAD_TYPE_MODEL,
+        workload_spec: Optional[dict] = None,
+        model_repo: Optional[str] = None,
+        model_file: Optional[str] = None,
+        model_name: Optional[str] = None,
+        estimated_hours: int = 1,
         config: Optional[dict] = None,
         mmproj_file: Optional[str] = None,
         failed_account_ids: Optional[List[str]] = None,
+        keep_alive: bool = False,
+        is_persistent: bool = False,
+        rotation_strategy: str = ROTATION_STRATEGY_DRAIN,
+        rotation_threshold_minutes: float = DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        rotation_parent_id: Optional[str] = None,
     ) -> DeploymentState:
-        """Create and deploy a new inference server."""
+        """Create and deploy a new workload (Model, Python Script, or Jupyter Notebook)."""
 
-        if mmproj_file:
-            cfg = config or {}
-            mtp_explicit = (
-                cfg.get("enable_mtp") in (True, "1", "true", "True") or
-                str(cfg.get("spec_type", "")).lower() in ("mtp", "draft-mtp")
+        if workload_type not in VALID_WORKLOAD_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid workload_type '{workload_type}'. Must be one of: {sorted(VALID_WORKLOAD_TYPES)}"
             )
-            if mtp_explicit:
+
+        # Workload-specific validation and field normalization
+        if workload_type == WORKLOAD_TYPE_MODEL:
+            if workload_spec:
+                model_repo = model_repo or workload_spec.get("model_repo")
+                model_file = model_file or workload_spec.get("model_file")
+                model_name = model_name or workload_spec.get("model_name") or model_file or "default-model"
+                mmproj_file = mmproj_file or workload_spec.get("mmproj_file")
+                config = config or workload_spec.get("config")
+
+            if not model_repo or not model_file:
                 raise HTTPException(
                     status_code=400,
-                    detail="This model provides MTP/speculative decoding capabilities, which are incompatible with the configured vision projector (--mmproj). Disable MTP or deploy without --mmproj."
+                    detail="Missing required fields for model workload: model_repo, model_file"
                 )
-            if config is None:
-                config = {}
-            config["enable_mtp"] = False
+            model_name = model_name or model_file
+
+            if mmproj_file:
+                cfg = config or {}
+                mtp_explicit = (
+                    cfg.get("enable_mtp") in (True, "1", "true", "True") or
+                    str(cfg.get("spec_type", "")).lower() in ("mtp", "draft-mtp")
+                )
+                if mtp_explicit:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="This model provides MTP/speculative decoding capabilities, which are incompatible with the configured vision projector (--mmproj). Disable MTP or deploy without --mmproj."
+                    )
+                if config is None:
+                    config = {}
+                config["enable_mtp"] = False
+
+        elif workload_type == WORKLOAD_TYPE_SCRIPT:
+            spec = workload_spec or {}
+            script_src = spec.get("script_source") or spec.get("script")
+            if not script_src:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required field for python script workload: workload_spec.script_source"
+                )
+            validate_script_source(script_src)
+            model_name = model_name or spec.get("name") or spec.get("entrypoint") or "python-script"
+            model_repo = model_repo or "python-script"
+            model_file = model_file or spec.get("entrypoint") or "main.py"
+            keep_alive = keep_alive or bool(spec.get("keep_alive", False))
+
+        elif workload_type == WORKLOAD_TYPE_NOTEBOOK:
+            spec = workload_spec or {}
+            nb_raw = spec.get("notebook_json") or spec.get("notebook")
+            if not nb_raw:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required field for notebook workload: workload_spec.notebook_json"
+                )
+            validate_notebook_json(nb_raw)
+            model_name = model_name or spec.get("name") or spec.get("filename") or "jupyter-notebook"
+            model_repo = model_repo or "jupyter-notebook"
+            model_file = model_file or spec.get("filename") or "notebook.ipynb"
+            keep_alive = keep_alive or bool(spec.get("keep_alive", False))
 
         if account_id not in self.accounts:
             raise HTTPException(status_code=404, detail="Account not found")
@@ -1160,9 +1234,9 @@ class Orchestrator:
             deployment = DeploymentState(
                 deployment_id=deployment_id,
                 account_id=account_id,
-                model_name=model_name,
-                model_repo=model_repo,
-                model_file=model_file,
+                model_name=model_name or "workload",
+                model_repo=model_repo or "repo",
+                model_file=model_file or "file",
                 mmproj_file=mmproj_file,
                 notebook_id="",
                 notebook_url="",
@@ -1172,9 +1246,17 @@ class Orchestrator:
                 quota_reserved_seconds=quota_needed,
                 config=config,
                 failed_account_ids=failed_account_ids or [],
+                workload_type=workload_type,
+                workload_spec=workload_spec,
+                keep_alive=keep_alive,
+                is_persistent=is_persistent,
+                rotation_status="none",
+                rotation_strategy=rotation_strategy,
+                rotation_threshold_minutes=rotation_threshold_minutes,
+                rotation_parent_id=rotation_parent_id,
             )
 
-            logger.info(f"Generating notebook for {deployment_id}...")
+            logger.info(f"Generating notebook for {deployment_id} (type={workload_type})...")
             notebook_json = self.generator.generate(deployment, self.config)
 
             logger.info(f"Uploading notebook for {deployment_id}...")
@@ -1194,12 +1276,14 @@ class Orchestrator:
 
             self.state.save(self.accounts, self.deployments)
 
-            logger.info(f"Created deployment {deployment_id}: {notebook_url}")
+            logger.info(f"Created deployment {deployment_id}: {notebook_url} (type={workload_type})")
 
             await self.websocket.broadcast({
                 "event": "deployment_created",
                 "deployment_id": deployment_id,
                 "account_id": account_id,
+                "workload_type": workload_type,
+                "is_persistent": is_persistent,
                 "notebook_url": notebook_url,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             })
