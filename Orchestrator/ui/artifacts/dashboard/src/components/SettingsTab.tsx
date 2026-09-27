@@ -412,14 +412,14 @@ export function SettingsTab() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {accountsList.map((acc: any) => (
                     <div
-                      key={acc.account_id}
+                      key={acc.username}
                       className="rounded-lg border border-border/60 bg-background/50 p-4 flex flex-col justify-between space-y-3 hover:border-primary/40 transition-colors"
                     >
                       <div className="flex items-start justify-between">
                         <div>
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-semibold text-sm font-mono text-foreground">
-                              {acc.account_id}
+                              {acc.username}
                             </span>
                             {acc.enabled === false ? (
                               <Badge variant="secondary" className="text-[10px] bg-muted/60 text-muted-foreground">
@@ -469,8 +469,8 @@ export function SettingsTab() {
                               setSelectedAccountToEdit(acc);
                               setAccountModalOpen(true);
                             }}
-                            title="Edit Account Credentials"
-                            data-testid={`button-edit-account-${acc.account_id}`}
+                            title="Edit Account Token"
+                            data-testid={`button-edit-account-${acc.username}`}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </Button>
@@ -478,9 +478,9 @@ export function SettingsTab() {
                             size="icon"
                             variant="ghost"
                             className="h-7 w-7 text-muted-foreground hover:text-destructive"
-                            onClick={() => handleDeleteAccount(acc.account_id)}
+                            onClick={() => handleDeleteAccount(acc.username)}
                             title="Delete Account"
-                            data-testid={`button-delete-account-${acc.account_id}`}
+                            data-testid={`button-delete-account-${acc.username}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </Button>
@@ -490,9 +490,9 @@ export function SettingsTab() {
                       {/* Credentials masked status */}
                       <div className="grid grid-cols-2 gap-2 text-[11px] font-mono bg-card/60 rounded p-2 border border-border/40">
                         <div>
-                          <span className="text-muted-foreground block">Password:</span>
-                          <span className={acc.password_configured ? 'text-foreground' : 'text-muted-foreground'}>
-                            {acc.password_configured ? '••••••••' : 'Not Set'}
+                          <span className="text-muted-foreground block">Username:</span>
+                          <span className="text-foreground">
+                            {acc.username}
                           </span>
                         </div>
                         <div>

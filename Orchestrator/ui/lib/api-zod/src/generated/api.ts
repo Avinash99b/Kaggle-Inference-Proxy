@@ -23,9 +23,7 @@ export const HealthCheckResponse = zod.object({
  */
 export const ListAccountsResponse = zod.object({
   "accounts": zod.array(zod.object({
-  "account_id": zod.string(),
   "username": zod.string(),
-  "kaggle_username": zod.string().optional(),
   "gpu_quota_total_seconds": zod.number(),
   "gpu_quota_used_seconds": zod.number(),
   "gpu_quota_remaining_seconds": zod.number(),
@@ -83,6 +81,7 @@ export const ListDeploymentsResponse = zod.object({
   "config": zod.record(zod.string(), zod.unknown()).optional(),
   "workload_type": zod.enum(['model', 'script', 'notebook']).optional(),
   "workload_spec": zod.record(zod.string(), zod.unknown()).optional(),
+  "enable_gpu": zod.boolean().optional(),
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
   "rotation_status": zod.string().optional(),
@@ -137,6 +136,7 @@ export const CreateDeploymentBody = zod.object({
   "max_tokens": zod.number().nullish()
 }).optional().describe('Default generation sampling settings.')
 }).optional().describe('Optional per-deployment worker\/llama.cpp settings. Each section is merged key-by-key over the worker\'s DEFAULT_CONFIG at notebook run time (see the worker\'s load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker\'s inference_server_config.json shape.\n'),
+  "enable_gpu": zod.boolean().optional(),
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
   "rotation_strategy": zod.enum(['drain', 'stop_then_start']).optional(),
@@ -150,6 +150,7 @@ export const CreateDeploymentResponse = zod.object({
   "status": zod.string(),
   "worker_id": zod.string().nullish(),
   "workload_type": zod.string().optional(),
+  "enable_gpu": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional()
 })
 
@@ -205,11 +206,8 @@ export const ListOrchestratorSettingsAccountsResponse = zod.object({
  * @summary Add a new Kaggle account
  */
 export const CreateOrchestratorSettingsAccountBody = zod.object({
-  "account_id": zod.string().optional(),
   "username": zod.string(),
-  "password": zod.string().optional(),
-  "kaggle_username": zod.string().optional(),
-  "kaggle_api_token": zod.string().optional(),
+  "kaggle_api_token": zod.string(),
   "enabled": zod.boolean().optional()
 })
 
@@ -225,8 +223,6 @@ export const UpdateOrchestratorSettingsAccountParams = zod.object({
 
 export const UpdateOrchestratorSettingsAccountBody = zod.object({
   "username": zod.string().optional(),
-  "password": zod.string().optional(),
-  "kaggle_username": zod.string().optional(),
   "kaggle_api_token": zod.string().optional(),
   "enabled": zod.boolean().optional()
 })

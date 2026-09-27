@@ -307,6 +307,7 @@ class StateManager:
             for account_id, account_data in data.get("accounts", {}).items():
                 deployment_data = account_data.pop("deployment", None)
 
+                account_data["username"] = account_data.get("username") or account_data.get("kaggle_username") or account_data.get("account_id") or account_id
                 account_data["gpu_quota_total_seconds"] = 0
                 account_data["gpu_quota_used_seconds"] = 0
                 account_data["gpu_quota_remaining_seconds"] = 0

@@ -16,18 +16,13 @@ export interface ErrorResponse {
 export interface OrchestratorSettingsInput { [key: string]: unknown }
 
 export interface OrchestratorAccountInput {
-  account_id?: string;
   username: string;
-  password?: string;
-  kaggle_username?: string;
-  kaggle_api_token?: string;
+  kaggle_api_token: string;
   enabled?: boolean;
 }
 
 export interface OrchestratorAccountUpdateInput {
   username?: string;
-  password?: string;
-  kaggle_username?: string;
   kaggle_api_token?: string;
   enabled?: boolean;
 }
@@ -35,9 +30,7 @@ export interface OrchestratorAccountUpdateInput {
 export interface ProxySettingsInput { [key: string]: unknown }
 
 export interface Account {
-  account_id: string;
   username: string;
-  kaggle_username?: string;
   gpu_quota_total_seconds: number;
   gpu_quota_used_seconds: number;
   gpu_quota_remaining_seconds: number;
@@ -120,6 +113,7 @@ export interface Deployment {
   config?: DeploymentConfigProperty;
   workload_type?: DeploymentWorkloadType;
   workload_spec?: DeploymentWorkloadSpec;
+  enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
   rotation_status?: string;
@@ -296,6 +290,7 @@ export interface DeploymentInput {
   model_name?: string | null;
   estimated_quota_hours: number;
   config?: DeploymentConfig;
+  enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
   rotation_strategy?: DeploymentInputRotationStrategy;
@@ -311,6 +306,7 @@ export interface DeploymentResult {
   /** @nullable */
   worker_id?: string | null;
   workload_type?: string;
+  enable_gpu?: boolean;
   is_persistent?: boolean;
 }
 

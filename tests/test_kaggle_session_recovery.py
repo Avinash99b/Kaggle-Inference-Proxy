@@ -82,10 +82,7 @@ class TestKaggleSessionRecovery(unittest.TestCase):
         set_orchestrator(orch)
         self.mgr = KaggleSessionManager()
         self.account_healthy = AccountState(
-            account_id="user2",
-            username="user3@example.com",
-            password="pass3_password",
-            kaggle_username="user2",
+            username="user2",
             kaggle_api_token="KGAT_test3",
             gpu_quota_total_seconds=108000,
             gpu_quota_used_seconds=0,
@@ -94,10 +91,7 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             last_quota_update=0,
         )
         self.account_zero_quota = AccountState(
-            account_id="user1",
-            username="user1@example.com",
-            password="pass1_password",
-            kaggle_username="user1",
+            username="user1",
             kaggle_api_token="KGAT_test1",
             gpu_quota_total_seconds=0,
             gpu_quota_used_seconds=0,

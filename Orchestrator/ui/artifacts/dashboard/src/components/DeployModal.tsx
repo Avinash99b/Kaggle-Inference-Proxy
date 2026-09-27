@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useCreateDeployment, useListAccounts } from '@workspace/api-client-react';
+import type { Deployment } from '@workspace/api-client-react';
 import { useHuggingFaceGgufFiles, isMmprojFile, isMainModelFile } from '@/hooks/useHuggingFaceGgufFiles';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { useToast } from '@/hooks/use-toast';
@@ -7,6 +8,7 @@ import {
   LlamaConfigFields,
   DEFAULT_LLAMA_CONFIG,
   buildConfigFromState,
+  parseGpuConfig,
 } from '@/components/LlamaConfigFields';
 import {
   Dialog,
@@ -32,6 +34,8 @@ import {
   Repeat,
   Activity,
   Upload,
+  Cpu,
+  RotateCcw,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -298,12 +302,20 @@ function ModelFilePicker({
 interface DeployModalProps {
   isOpen: boolean;
   onClose: () => void;
-  accountId: string;
+  accountId?: string;
+  initialDeployment?: Deployment | null;
 }
 
 type WorkloadTab = 'model' | 'script' | 'notebook';
 
-export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
+export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: DeployModalProps) {
+  const { data: accountsData } = useListAccounts();
+  const accounts = useMemo(() => {
+    const list = accountsData?.accounts ?? [];
+    return [...list].sort((a, b) => b.gpu_quota_remaining_seconds - a.gpu_quota_remaining_seconds);
+  }, [accountsData]);
+
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(accountId || '');
   const [activeTab, setActiveTab] = useState<WorkloadTab>('model');
 
   // Model Tab States
@@ -328,7 +340,8 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const [notebookRequirements, setNotebookRequirements] = useState('');
   const [notebookEnvVars, setNotebookEnvVars] = useState('');
 
-  // Persistent & Keep-Alive Global Settings
+  // Execution & Hardware Settings
+  const [enableGpu, setEnableGpu] = useState(true);
   const [isPersistent, setIsPersistent] = useState(false);
   const [keepAlive, setKeepAlive] = useState(false);
   const [rotationStrategy, setRotationStrategy] = useState<'drain' | 'stop_then_start'>('drain');
@@ -337,21 +350,76 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const { invalidateAll } = useQueryInvalidation();
   const createDeployment = useCreateDeployment();
 
-  const { data: accountsData } = useListAccounts();
-  const account = accountsData?.accounts?.find((a) => a.account_id === accountId);
-  const remainingSeconds = account?.gpu_quota_remaining_seconds || 0;
+  // Populate or reset state when modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+
+    if (initialDeployment) {
+      const targetAcc = initialDeployment.account_id || accountId || accounts[0]?.username || '';
+      setSelectedAccountId(targetAcc);
+
+      const type = (initialDeployment.workload_type as WorkloadTab) || 'model';
+      setActiveTab(type);
+
+      const spec = (initialDeployment.workload_spec as any) || {};
+
+      if (type === 'model') {
+        setRepo(initialDeployment.model_repo || '');
+        setDebouncedRepo(initialDeployment.model_repo || '');
+        setModelFile(initialDeployment.model_file || '');
+        setMmprojFile(initialDeployment.mmproj_file || '');
+        setModelName(initialDeployment.model_name || '');
+        setLlamaConfig(parseGpuConfig(initialDeployment.config));
+      } else if (type === 'script') {
+        setScriptSource(spec.script_source || spec.script || "print('Hello from Kaggle Workload!')\n");
+        setScriptName(initialDeployment.model_name || 'my-python-task');
+        setScriptRequirements((spec.requirements || []).join(', '));
+        const envStr = Object.entries(spec.env_vars || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+        setScriptEnvVars(envStr);
+      } else if (type === 'notebook') {
+        setNotebookJson(spec.notebook_json || null);
+        setNotebookFileName(spec.filename || 'notebook.ipynb');
+        setNotebookName(initialDeployment.model_name || 'my-notebook-task');
+        setNotebookRequirements((spec.requirements || []).join(', '));
+        const envStr = Object.entries(spec.env_vars || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+        setNotebookEnvVars(envStr);
+      }
+
+      setEnableGpu(initialDeployment.enable_gpu !== false);
+      setIsPersistent(!!initialDeployment.is_persistent);
+      setKeepAlive(!!initialDeployment.keep_alive);
+      setRotationStrategy((initialDeployment.rotation_strategy as any) || 'drain');
+
+      const h = initialDeployment.quota_reserved_seconds
+        ? Math.max(0.1, initialDeployment.quota_reserved_seconds / 3600)
+        : 1;
+      setHours(String(h));
+    } else {
+      setSelectedAccountId(accountId || accounts[0]?.username || '');
+      setEnableGpu(true);
+      setIsPersistent(false);
+      setKeepAlive(false);
+      setRotationStrategy('drain');
+      setHours('1');
+    }
+  }, [isOpen, initialDeployment, accountId, accounts]);
+
+  const selectedAccount = accounts.find((a) => a.username === selectedAccountId) || accounts[0];
+  const remainingSeconds = selectedAccount?.gpu_quota_remaining_seconds || 0;
 
   useEffect(() => {
+    if (activeTab !== 'model') return;
     const timer = setTimeout(() => {
       setDebouncedRepo(repo.length >= 3 ? repo : '');
     }, 300);
     return () => clearTimeout(timer);
-  }, [repo]);
+  }, [repo, activeTab]);
 
   useEffect(() => {
+    if (activeTab !== 'model') return;
     setModelFile('');
     setMmprojFile('');
-  }, [debouncedRepo]);
+  }, [debouncedRepo, activeTab]);
 
   const {
     data: ggufFiles = [],
@@ -369,8 +437,8 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   }, [ggufFiles]);
 
   const requestedSeconds = parseFloat(hours) * 3600;
-  const isOverQuota = requestedSeconds > remainingSeconds;
-  const isWarnQuota = requestedSeconds > remainingSeconds * 0.8;
+  const isOverQuota = enableGpu && remainingSeconds > 0 ? requestedSeconds > remainingSeconds : false;
+  const isWarnQuota = enableGpu && remainingSeconds > 0 ? requestedSeconds > remainingSeconds * 0.8 : false;
 
   const parseKeyValPairs = (text: string): Record<string, string> => {
     const res: Record<string, string> = {};
@@ -429,10 +497,19 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
+    const targetAccId = selectedAccountId || accountId;
+    if (!targetAccId) {
+      toast({ variant: 'destructive', title: 'Please select a Kaggle account' });
+      return;
+    }
+
+    const gpuSetting = activeTab === 'model' ? true : enableGpu;
+
     let payload: any = {
-      account_id: accountId,
+      account_id: targetAccId,
       workload_type: activeTab,
       estimated_quota_hours: parseFloat(hours),
+      enable_gpu: gpuSetting,
       is_persistent: isPersistent,
       keep_alive: keepAlive,
       rotation_strategy: rotationStrategy,
@@ -485,7 +562,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
       {
         onSuccess: (data) => {
           toast({
-            title: 'Deployment started',
+            title: initialDeployment ? 'Workload redeployed' : 'Deployment started',
             description: data.notebook_url
               ? `Notebook: ${data.notebook_url}`
               : 'Setting up worker…',
@@ -496,7 +573,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
         onError: (error) => {
           toast({
             variant: 'destructive',
-            title: 'Failed to create deployment',
+            title: 'Failed to deploy workload',
             description: error.message || 'Unknown error occurred',
           });
         },
@@ -513,6 +590,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
 
   const isSubmitDisabled =
     createDeployment.isPending ||
+    !selectedAccountId ||
     (activeTab === 'model' && (!modelFile || !repo)) ||
     (activeTab === 'script' && !scriptSource.trim()) ||
     (activeTab === 'notebook' && !notebookJson);
@@ -525,13 +603,40 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
       >
         <DialogHeader>
           <DialogTitle className="text-foreground flex items-center gap-2">
-            <Layers className="w-5 h-5 text-primary" />
-            Deploy Workload
+            {initialDeployment ? (
+              <>
+                <RotateCcw className="w-5 h-5 text-primary" />
+                Redeploy Workload
+              </>
+            ) : (
+              <>
+                <Layers className="w-5 h-5 text-primary" />
+                Deploy Workload
+              </>
+            )}
           </DialogTitle>
           <DialogDescription>
-            Target Account: <strong className="font-mono text-primary">{account?.username}</strong>
+            {initialDeployment
+              ? `Re-configure and launch workload on an available Kaggle account.`
+              : `Configure and deploy a model, Python script, or Jupyter notebook.`}
           </DialogDescription>
         </DialogHeader>
+
+        {/* Target Account Selector */}
+        <div className="space-y-1.5 pt-1">
+          <Label className="text-foreground text-xs">Target Kaggle Account</Label>
+          <select
+            value={selectedAccountId}
+            onChange={(e) => setSelectedAccountId(e.target.value)}
+            className="w-full h-9 rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            {accounts.map((acc) => (
+              <option key={acc.username} value={acc.username}>
+                {acc.username} — {(acc.gpu_quota_remaining_seconds / 3600).toFixed(1)}h GPU remaining
+              </option>
+            ))}
+          </select>
+        </div>
 
         {/* Workload Type Switcher */}
         <div className="grid grid-cols-3 gap-1 bg-muted/60 p-1 rounded-lg border border-border/40 mt-1">
@@ -749,6 +854,51 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
             </div>
           )}
 
+          {/* ACCELERATOR HARDWARE SELECTOR (Shown ONLY for Script & Notebook) */}
+          {activeTab !== 'model' && (
+            <div className="p-3 rounded-lg border border-border/70 bg-muted/30 space-y-2">
+              <div className="flex items-center justify-between">
+                <div className="space-y-0.5">
+                  <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5 text-primary" />
+                    Hardware Accelerator
+                  </Label>
+                  <p className="text-[10px] text-muted-foreground">
+                    {enableGpu
+                      ? 'Runs on Nvidia Tesla GPU (consumes weekly GPU quota).'
+                      : 'Runs in CPU-only container (does not consume GPU quota).'}
+                  </p>
+                </div>
+                <div className="flex items-center rounded-md bg-background border border-border p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setEnableGpu(true)}
+                    className={cn(
+                      'px-2.5 py-1 text-xs font-medium rounded transition-all',
+                      enableGpu
+                        ? 'bg-primary text-primary-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    GPU
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEnableGpu(false)}
+                    className={cn(
+                      'px-2.5 py-1 text-xs font-medium rounded transition-all',
+                      !enableGpu
+                        ? 'bg-primary text-primary-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    CPU Only
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* PERSISTENT & EXECUTION SETTINGS (Common) */}
           <div className="p-3 rounded-lg border border-border/70 bg-muted/30 space-y-3">
             <div className="flex items-center justify-between">
@@ -809,7 +959,11 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
             <div className="flex items-center justify-between">
               <Label className="text-foreground text-xs">Estimated Usage (Hours)</Label>
               <span className="text-[10px] text-muted-foreground font-mono">
-                {remainingSeconds > 0 ? `${(remainingSeconds / 3600).toFixed(1)}h quota remaining` : 'No quota'}
+                {enableGpu || activeTab === 'model'
+                  ? remainingSeconds > 0
+                    ? `${(remainingSeconds / 3600).toFixed(1)}h GPU quota remaining`
+                    : 'No GPU quota'
+                  : 'CPU Mode (Unlimited quota)'}
               </span>
             </div>
             <Input
@@ -825,6 +979,11 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
                 <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Exceeds remaining GPU quota
               </p>
             )}
+            {!isOverQuota && isWarnQuota && (
+              <p className="text-xs text-amber-500 flex items-center gap-1.5 mt-1">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Uses over 80% of remaining GPU quota
+              </p>
+            )}
           </div>
 
           {/* Form Actions */}
@@ -834,7 +993,7 @@ export function DeployModal({ isOpen, onClose, accountId }: DeployModalProps) {
             </Button>
             <Button type="submit" size="sm" disabled={isSubmitDisabled}>
               {createDeployment.isPending && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
-              Deploy {activeTab === 'model' ? 'Model' : activeTab === 'script' ? 'Script' : 'Notebook'}
+              {initialDeployment ? 'Redeploy' : 'Deploy'} {activeTab === 'model' ? 'Model' : activeTab === 'script' ? 'Script' : 'Notebook'}
             </Button>
           </div>
         </form>

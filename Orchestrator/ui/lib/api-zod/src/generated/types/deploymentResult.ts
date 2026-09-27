@@ -15,5 +15,6 @@ export interface DeploymentResult {
   /** @nullable */
   worker_id?: string | null;
   workload_type?: string;
+  enable_gpu?: boolean;
   is_persistent?: boolean;
 }

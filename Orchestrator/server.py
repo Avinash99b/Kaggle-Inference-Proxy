@@ -136,19 +136,20 @@ def _websocket_secret_is_valid(websocket: WebSocket) -> bool:
 ###############################################################################
 
 async def list_accounts():
-    """Return all accounts sorted by remaining quota (ascending)."""
+    """Return all accounts sorted by remaining quota (descending)."""
     orch = get_orchestrator()
     accounts_list = sorted(
         orch.accounts.values(),
-        key=lambda a: a.gpu_quota_remaining_seconds
+        key=lambda a: a.gpu_quota_remaining_seconds,
+        reverse=True
     )
 
     return {
         "accounts": [
             {
-                "account_id": a.account_id,
+                "account_id": a.username,
                 "username": a.username,
-                "kaggle_username": a.kaggle_username,
+                "kaggle_username": a.username,
                 "has_api_token": bool(a.kaggle_api_token),
                 "gpu_quota_total_seconds": a.gpu_quota_total_seconds,
                 "gpu_quota_used_seconds": a.gpu_quota_used_seconds,
@@ -197,17 +198,18 @@ async def refresh_account(account_id: str):
     account.gpu_quota_refresh_time = refresh_time
     account.last_quota_update = time.time()
 
-    snapshot = orch.sessions.get_status_snapshot(account.account_id)
+    snapshot = orch.sessions.get_status_snapshot(account.username)
     account.session_status = snapshot.get("status", account.session_status)
     account.session_last_verified = snapshot.get("last_verified", account.session_last_verified)
     account.session_next_reauth_after = snapshot.get("next_reauth_after", account.session_next_reauth_after)
     account.session_last_auth_failure = snapshot.get("last_auth_failure", account.session_last_auth_failure)
 
-    logger.info(f"Updated quota for {account.account_id}: {remaining}s remaining")
+    logger.info(f"Updated quota for {account.username}: {remaining}s remaining")
 
     await orch.websocket.broadcast({
         "event": "quota_update",
-        "account_id": account.account_id,
+        "account_id": account.username,
+        "username": account.username,
         "gpu_quota_remaining_seconds": remaining,
         "gpu_quota_total_seconds": total,
         "gpu_quota_used_seconds": used,
@@ -219,7 +221,8 @@ async def refresh_account(account_id: str):
 
     return {
         "status": "success",
-        "account_id": account.account_id,
+        "account_id": account.username,
+        "username": account.username,
         "gpu_quota_remaining_seconds": remaining,
         "gpu_quota_total_seconds": total,
         "gpu_quota_used_seconds": used,
@@ -251,6 +254,7 @@ async def list_deployments():
                 "config": d.config,
                 "workload_type": getattr(d, "workload_type", "model"),
                 "workload_spec": getattr(d, "workload_spec", None),
+                "enable_gpu": getattr(d, "enable_gpu", True),
                 "keep_alive": getattr(d, "keep_alive", False),
                 "is_persistent": getattr(d, "is_persistent", False),
                 "rotation_status": getattr(d, "rotation_status", "none"),
@@ -291,6 +295,7 @@ async def get_deployment(deployment_id: str):
         "config": d.config,
         "workload_type": getattr(d, "workload_type", "model"),
         "workload_spec": getattr(d, "workload_spec", None),
+        "enable_gpu": getattr(d, "enable_gpu", True),
         "keep_alive": getattr(d, "keep_alive", False),
         "is_persistent": getattr(d, "is_persistent", False),
         "rotation_status": getattr(d, "rotation_status", "none"),
@@ -495,6 +500,7 @@ async def deploy(body: dict):
         model_name = body.get("model_name")
         estimated_hours = body.get("estimated_quota_hours", 1)
         deploy_config = body.get("config")
+        enable_gpu = bool(body.get("enable_gpu", True)) if body.get("enable_gpu") is not None else True
         keep_alive = bool(body.get("keep_alive", False))
         is_persistent = bool(body.get("is_persistent", False))
         rotation_strategy = body.get("rotation_strategy") or "drain"
@@ -530,6 +536,7 @@ async def deploy(body: dict):
             estimated_hours=estimated_hours,
             config=deploy_config,
             mmproj_file=mmproj_file,
+            enable_gpu=enable_gpu,
             keep_alive=keep_alive,
             is_persistent=is_persistent,
             rotation_strategy=rotation_strategy,
@@ -543,6 +550,7 @@ async def deploy(body: dict):
             "status": deployment.notebook_status,
             "worker_id": deployment.worker_id,
             "workload_type": deployment.workload_type,
+            "enable_gpu": deployment.enable_gpu,
             "is_persistent": deployment.is_persistent,
         }
 
@@ -651,6 +659,7 @@ async def dashboard_json():
             "config": d.config,
             "workload_type": getattr(d, "workload_type", "model"),
             "workload_spec": getattr(d, "workload_spec", None),
+            "enable_gpu": getattr(d, "enable_gpu", True),
             "keep_alive": getattr(d, "keep_alive", False),
             "is_persistent": getattr(d, "is_persistent", False),
             "rotation_status": getattr(d, "rotation_status", "none"),
@@ -772,7 +781,7 @@ async def set_workers_count(body: dict):
         for acc in available_accounts[:needed]:
             try:
                 dep = await orch.create_deployment(
-                    account_id=acc.account_id,
+                    account_id=acc.username,
                     model_repo=model_repo,
                     model_file=model_file,
                     model_name=model_name,
@@ -782,7 +791,7 @@ async def set_workers_count(body: dict):
                 )
                 created_deployments.append(dep.deployment_id)
             except Exception as e:
-                logger.error(f"Failed to deploy worker on {acc.account_id} during scale-up: {e}")
+                logger.error(f"Failed to deploy worker on {acc.username} during scale-up: {e}")
 
     elif desired_count < current_count:
         to_remove = current_count - desired_count

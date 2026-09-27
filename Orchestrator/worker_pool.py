@@ -335,7 +335,7 @@ class Orchestrator:
             return
         restored = 0
         for account in self.accounts.values():
-            quota = self.sessions.redis.load_quota(account.account_id)
+            quota = self.sessions.redis.load_quota(account.username)
             if not quota:
                 continue
             account.gpu_quota_total_seconds = quota.get("gpu_quota_total_seconds", 0) or 0
@@ -533,7 +533,7 @@ class Orchestrator:
         """
         if not account.kaggle_api_token:
             logger.info(
-                f"Skipping reconciliation for account {account.account_id}: "
+                f"Skipping reconciliation for account {account.username}: "
                 f"no kaggle_api_token configured."
             )
             return account.deployment.deployment_id if account.deployment else None
@@ -543,7 +543,7 @@ class Orchestrator:
         except Exception as e:
             logger.error(
                 f"Reconciliation: failed to list notebooks for account "
-                f"{account.account_id}: {e}. Leaving existing local state untouched."
+                f"{account.username}: {e}. Leaving existing local state untouched."
             )
             return account.deployment.deployment_id if account.deployment else None
 
@@ -558,20 +558,20 @@ class Orchestrator:
             matches.append((deployment_id, slug, nb))
 
         if not matches:
-            logger.info(f"Account {account.account_id} has no active deployments on Kaggle.")
+            logger.info(f"Account {account.username} has no active deployments on Kaggle.")
             if account.deployment:
                 stale_id = account.deployment.deployment_id
                 self.deployments.pop(stale_id, None)
                 account.deployment = None
                 logger.info(
                     f"Cleared stale local deployment {stale_id} for account "
-                    f"{account.account_id}: no matching kernel found on Kaggle."
+                    f"{account.username}: no matching kernel found on Kaggle."
                 )
             return None
 
         if len(matches) > 1:
             logger.warning(
-                f"Account {account.account_id} has {len(matches)} orchestrator "
+                f"Account {account.username} has {len(matches)} orchestrator "
                 f"notebooks ({[m[1] for m in matches]}); an account should have "
                 f"at most one. Choosing the most recently updated and ignoring "
                 f"the others."
@@ -582,18 +582,18 @@ class Orchestrator:
         )
 
         try:
-            notebook_url = f"https://www.kaggle.com/code/{account.kaggle_username}/{slug}"
+            notebook_url = f"https://www.kaggle.com/code/{account.username}/{slug}"
             kaggle_last_run = nb.get("last_run_time")
             probe = DeploymentState(
                 deployment_id=deployment_id,
-                account_id=account.account_id,
+                account_id=account.username,
                 model_name="",
                 model_repo="",
                 model_file="",
                 notebook_id=slug,
                 notebook_url=notebook_url,
                 notebook_status="unknown",
-                worker_id=account.account_id,
+                worker_id=account.username,
                 created_at=time.time(),
                 started_at=kaggle_last_run if kaggle_last_run is not None else time.time(),
             )
@@ -608,8 +608,8 @@ class Orchestrator:
                 existing.notebook_id = slug
                 existing.notebook_url = notebook_url
                 existing.notebook_status = live_status
-                existing.account_id = account.account_id
-                existing.worker_id = existing.worker_id or account.account_id
+                existing.account_id = account.username
+                existing.worker_id = existing.worker_id or account.username
                 existing.last_status_check = time.time()
                 if kaggle_last_run is not None:
                     existing.started_at = kaggle_last_run
@@ -617,14 +617,14 @@ class Orchestrator:
             else:
                 deployment = DeploymentState(
                     deployment_id=deployment_id,
-                    account_id=account.account_id,
+                    account_id=account.username,
                     model_name="unknown",
                     model_repo="unknown",
                     model_file="unknown",
                     notebook_id=slug,
                     notebook_url=notebook_url,
                     notebook_status=live_status,
-                    worker_id=account.account_id,
+                    worker_id=account.username,
                     created_at=time.time(),
                     started_at=kaggle_last_run,
                     error_message=None,
@@ -640,7 +640,7 @@ class Orchestrator:
                 self.deployments.pop(stale_id, None)
                 logger.info(
                     f"Cleared stale local deployment {stale_id} for account "
-                    f"{account.account_id}: superseded by live kernel {slug}."
+                    f"{account.username}: superseded by live kernel {slug}."
                 )
 
             self.deployments[deployment_id] = deployment
@@ -655,7 +655,7 @@ class Orchestrator:
         except Exception as e:
             logger.error(
                 f"Reconciliation: failed to recover deployment for notebook "
-                f"{slug!r} on account {account.account_id}: {e}. Leaving existing "
+                f"{slug!r} on account {account.username}: {e}. Leaving existing "
                 f"local state untouched."
             )
             return account.deployment.deployment_id if account.deployment else None
@@ -711,7 +711,7 @@ class Orchestrator:
         results_map: Dict[str, bool] = {}
 
         async def _refresh_single(account: AccountState):
-            account_id = account.account_id
+            user = account.username
             try:
                 total, used, remaining, refresh_time = await self.kaggle.refresh_quota(
                     account, force_login=force_login, manual_refresh=manual_refresh
@@ -723,27 +723,28 @@ class Orchestrator:
                 account.gpu_quota_refresh_time = refresh_time
                 account.last_quota_update = time.time()
 
-                snapshot = self.sessions.get_status_snapshot(account_id)
+                snapshot = self.sessions.get_status_snapshot(user)
                 account.session_status = snapshot.get("status", account.session_status)
                 account.session_last_verified = snapshot.get("last_verified", account.session_last_verified)
                 account.session_next_reauth_after = snapshot.get("next_reauth_after", account.session_next_reauth_after)
                 account.session_last_auth_failure = snapshot.get("last_auth_failure", account.session_last_auth_failure)
 
-                logger.info(f"Updated quota for {account_id}: {account.gpu_quota_remaining_seconds}s remaining")
+                logger.info(f"Updated quota for {user}: {account.gpu_quota_remaining_seconds}s remaining")
 
                 await self.websocket.broadcast({
                     "event": "quota_update",
-                    "account_id": account_id,
+                    "account_id": user,
+                    "username": user,
                     "gpu_quota_remaining_seconds": account.gpu_quota_remaining_seconds,
                     "gpu_quota_total_seconds": account.gpu_quota_total_seconds,
                     "gpu_quota_used_seconds": account.gpu_quota_used_seconds,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
-                results_map[account_id] = True
+                results_map[user] = True
 
             except Exception as e:
-                logger.warning(f"Failed to refresh quota for {account_id}: {e}")
-                results_map[account_id] = False
+                logger.warning(f"Failed to refresh quota for {user}: {e}")
+                results_map[user] = False
 
         if self.accounts:
             await asyncio.gather(*[_refresh_single(acc) for acc in self.accounts.values()])
@@ -830,12 +831,12 @@ class Orchestrator:
                         changed += 1
                         if deployment_id:
                             logger.info(
-                                f"Reconciled deployment for {account.account_id}: "
+                                f"Reconciled deployment for {account.username}: "
                                 f"{old_deployment_id} -> {deployment_id}"
                             )
                         elif old_deployment_id:
                             logger.info(
-                                f"Reconciled account {account.account_id}: deployment "
+                                f"Reconciled account {account.username}: deployment "
                                 f"{old_deployment_id} is no longer live on Kaggle; "
                                 f"cleared local state (has_deployment=false)."
                             )
@@ -1048,7 +1049,7 @@ class Orchestrator:
 
         candidate_accounts = [
             acc for acc in self.accounts.values()
-            if acc.account_id not in previous_failed_accounts
+            if acc.username not in previous_failed_accounts
             and acc.kaggle_api_token
             and (acc.deployment is None or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"))
         ]
@@ -1066,10 +1067,10 @@ class Orchestrator:
                     continue
 
                 logger.info(
-                    f"Duplicating idle deployment {old_dep_id} to account {candidate_acc.account_id} before termination..."
+                    f"Duplicating idle deployment {old_dep_id} to account {candidate_acc.username} before termination..."
                 )
                 new_deployment = await self.create_deployment(
-                    account_id=candidate_acc.account_id,
+                    account_id=candidate_acc.username,
                     workload_type=getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL),
                     workload_spec=deployment.workload_spec,
                     model_repo=deployment.model_repo,
@@ -1079,18 +1080,19 @@ class Orchestrator:
                     config=deployment.config,
                     mmproj_file=deployment.mmproj_file,
                     failed_account_ids=list(previous_failed_accounts),
+                    enable_gpu=getattr(deployment, "enable_gpu", True),
                     keep_alive=getattr(deployment, "keep_alive", False),
                     is_persistent=getattr(deployment, "is_persistent", False),
                     rotation_strategy=getattr(deployment, "rotation_strategy", ROTATION_STRATEGY_DRAIN),
                     rotation_threshold_minutes=deployment.rotation_threshold_minutes,
                 )
                 logger.info(
-                    f"Successfully duplicated deployment {old_dep_id} -> {new_deployment.deployment_id} on account {candidate_acc.account_id}"
+                    f"Successfully duplicated deployment {old_dep_id} -> {new_deployment.deployment_id} on account {candidate_acc.username}"
                 )
                 break
             except Exception as e:
                 logger.error(
-                    f"Failover duplicate attempt for {old_dep_id} on account {candidate_acc.account_id} failed: {e}"
+                    f"Failover duplicate attempt for {old_dep_id} on account {candidate_acc.username} failed: {e}"
                 )
 
         try:
@@ -1131,6 +1133,7 @@ class Orchestrator:
         config: Optional[dict] = None,
         mmproj_file: Optional[str] = None,
         failed_account_ids: Optional[List[str]] = None,
+        enable_gpu: bool = True,
         keep_alive: bool = False,
         is_persistent: bool = False,
         rotation_strategy: str = ROTATION_STRATEGY_DRAIN,
@@ -1248,6 +1251,7 @@ class Orchestrator:
                 failed_account_ids=failed_account_ids or [],
                 workload_type=workload_type,
                 workload_spec=workload_spec,
+                enable_gpu=enable_gpu,
                 keep_alive=keep_alive,
                 is_persistent=is_persistent,
                 rotation_status="none",

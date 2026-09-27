@@ -305,6 +305,8 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
             }
         )
 
+        enable_gpu = getattr(deployment, "enable_gpu", True)
+
         return {
             "cells": cells,
             "metadata": {
@@ -318,12 +320,12 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
                     "version": "3.10.0",
                 },
                 "kaggle": {
-                    "accelerator": "gpu",
+                    "accelerator": "gpu" if enable_gpu else "none",
                     "dataSources": [],
                     "isInternetEnabled": True,
                     "language": "python",
                     "sourceType": "notebook",
-                    "isGpuEnabled": True,
+                    "isGpuEnabled": bool(enable_gpu),
                 },
             },
             "nbformat": 4,
@@ -443,6 +445,8 @@ class PythonScriptLauncher(BaseWorkloadLauncher):
                 "source": _lines_with_newlines(keepalive_code),
             })
 
+        enable_gpu = getattr(deployment, "enable_gpu", True)
+
         return {
             "cells": cells,
             "metadata": {
@@ -456,12 +460,12 @@ class PythonScriptLauncher(BaseWorkloadLauncher):
                     "version": "3.10.0",
                 },
                 "kaggle": {
-                    "accelerator": "gpu",
+                    "accelerator": "gpu" if enable_gpu else "none",
                     "dataSources": [],
                     "isInternetEnabled": True,
                     "language": "python",
                     "sourceType": "notebook",
-                    "isGpuEnabled": True,
+                    "isGpuEnabled": bool(enable_gpu),
                 },
             },
             "nbformat": 4,
@@ -569,13 +573,14 @@ class NotebookWorkloadLauncher(BaseWorkloadLauncher):
             "name": "python",
             "version": "3.10.0",
         })
+        enable_gpu = getattr(deployment, "enable_gpu", True)
         metadata["kaggle"] = {
-            "accelerator": "gpu",
+            "accelerator": "gpu" if enable_gpu else "none",
             "dataSources": [],
             "isInternetEnabled": True,
             "language": "python",
             "sourceType": "notebook",
-            "isGpuEnabled": True,
+            "isGpuEnabled": bool(enable_gpu),
         }
 
         return {
@@ -639,47 +644,6 @@ class NotebookGenerator:
 # --------------------------------------------------------------------------- #
 # HuggingFace Hub Integration
 # --------------------------------------------------------------------------- #
-
-class HuggingFaceService:
-    """HuggingFace Hub integration with caching."""
-
-    def __init__(self, hf_token: Optional[str] = None):
-        self.hf_token = hf_token
-        self._cache: Dict[str, tuple] = {}
-        self.cache_ttl = 3600
-
-    async def list_repo_files(self, repo: str) -> List[str]:
-        """List GGUF files in HF repo (cached)."""
-        if repo in self._cache:
-            files, timestamp = self._cache[repo]
-            if time.time() - timestamp < self.cache_ttl:
-                return files
-
-        try:
-            headers = {}
-            if self.hf_token:
-                headers["Authorization"] = f"Bearer {self.hf_token}"
-
-            async with httpx.AsyncClient() as client:
-                url = f"https://huggingface.co/api/models/{repo}/tree/main"
-                response = await client.get(url, headers=headers, timeout=30)
-                response.raise_for_status()
-
-                data = response.json()
-                files = [
-                    item.get("path", "")
-                    for item in data.get("siblings", [])
-                    if item.get("path", "").endswith(".gguf")
-                ]
-
-                self._cache[repo] = (files, time.time())
-                return files
-
-        except Exception as e:
-            logger.error(f"Failed to list HF repo files for {repo}: {e}")
-            raise HTTPException(status_code=400, detail=f"Failed to list repo: {e}")
-
-
 
 class HuggingFaceService:
     """HuggingFace Hub integration with caching."""

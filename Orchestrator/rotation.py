@@ -169,6 +169,7 @@ class SessionRotationCoordinator:
         current_account_id: str,
         excluded_account_ids: Optional[Set[str]] = None,
         estimated_hours: int = 1,
+        enable_gpu: bool = True,
     ) -> Optional[AccountState]:
         """
         Selects the optimal target account for replacement session.
@@ -178,13 +179,13 @@ class SessionRotationCoordinator:
         excluded = set(excluded_account_ids or [])
         quota_needed = estimated_hours * 3600
 
-        # Candidate pool: accounts with API tokens, sufficient quota, and not excluded
+        # Candidate pool: accounts with API tokens, sufficient quota (if GPU enabled), and not excluded
         candidates = [
             acc for acc in orchestrator.accounts.values()
-            if acc.account_id not in excluded
+            if acc.username not in excluded
             and acc.kaggle_api_token
             and getattr(acc, "enabled", True)
-            and acc.gpu_quota_remaining_seconds >= quota_needed
+            and (not enable_gpu or acc.gpu_quota_remaining_seconds >= quota_needed)
             and (
                 acc.deployment is None
                 or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error")
@@ -201,7 +202,7 @@ class SessionRotationCoordinator:
                 if (
                     curr_acc.kaggle_api_token
                     and getattr(curr_acc, "enabled", True)
-                    and curr_acc.gpu_quota_remaining_seconds >= quota_needed
+                    and (not enable_gpu or curr_acc.gpu_quota_remaining_seconds >= quota_needed)
                 ):
                     return curr_acc
             return None
@@ -278,22 +279,25 @@ class SessionRotationCoordinator:
 
         # Select candidate account
         failed_accounts = set(deployment.failed_account_ids or [])
-        failed_accounts.add(deployment.account_id)  # Prefer alternate account for blue-green
+        failed_accounts.add(deployment.username)  # Prefer alternate account for blue-green
+        is_gpu = getattr(deployment, "enable_gpu", True)
 
         candidate_acc = self.select_candidate_account(
             orchestrator=orchestrator,
-            current_account_id=deployment.account_id,
+            current_account_id=deployment.username,
             excluded_account_ids=failed_accounts,
             estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
+            enable_gpu=is_gpu,
         )
 
         if candidate_acc is None:
-            # Try allowing current account if alternate accounts have no quota
+            # Try allowing current account if alternate accounts are unavailable
             candidate_acc = self.select_candidate_account(
                 orchestrator=orchestrator,
-                current_account_id=deployment.account_id,
+                current_account_id=deployment.username,
                 excluded_account_ids=set(deployment.failed_account_ids or []),
                 estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
+                enable_gpu=is_gpu,
             )
 
         if candidate_acc is None:
@@ -330,11 +334,11 @@ class SessionRotationCoordinator:
                     logger.warning(f"Error stopping old deployment before start: {e}")
 
             logger.info(
-                f"[PERSISTENT_ROTATION] Provisioning replacement for {deployment_id} on account {candidate_acc.account_id}..."
+                f"[PERSISTENT_ROTATION] Provisioning replacement for {deployment_id} on account {candidate_acc.username}..."
             )
 
             new_deployment = await orchestrator.create_deployment(
-                account_id=candidate_acc.account_id,
+                account_id=candidate_acc.username,
                 workload_type=getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL),
                 workload_spec=deployment.workload_spec,
                 model_repo=deployment.model_repo,
@@ -343,6 +347,7 @@ class SessionRotationCoordinator:
                 mmproj_file=deployment.mmproj_file,
                 estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
                 config=deployment.config,
+                enable_gpu=getattr(deployment, "enable_gpu", True),
                 keep_alive=getattr(deployment, "keep_alive", False),
                 is_persistent=True,
                 rotation_strategy=strategy,
@@ -357,14 +362,14 @@ class SessionRotationCoordinator:
 
             logger.info(
                 f"[PERSISTENT_ROTATION] Replacement deployed: {new_deployment.deployment_id} "
-                f"on {candidate_acc.account_id}. Validating health..."
+                f"on {candidate_acc.username}. Validating health..."
             )
 
             await orchestrator.websocket.broadcast({
                 "event": "persistent_rotation_started",
                 "old_deployment_id": deployment_id,
                 "new_deployment_id": new_deployment.deployment_id,
-                "target_account_id": candidate_acc.account_id,
+                "target_account_id": candidate_acc.username,
                 "strategy": strategy,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             })

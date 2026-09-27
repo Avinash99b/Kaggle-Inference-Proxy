@@ -39,6 +39,7 @@ export interface Deployment {
   config?: DeploymentConfigProperty;
   workload_type?: DeploymentWorkloadType;
   workload_spec?: DeploymentWorkloadSpec;
+  enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
   rotation_status?: string;

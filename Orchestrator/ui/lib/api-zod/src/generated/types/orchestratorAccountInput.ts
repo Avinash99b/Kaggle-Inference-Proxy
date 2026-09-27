@@ -7,10 +7,7 @@
  */
 
 export interface OrchestratorAccountInput {
-  account_id?: string;
   username: string;
-  password?: string;
-  kaggle_username?: string;
-  kaggle_api_token?: string;
+  kaggle_api_token: string;
   enabled?: boolean;
 }

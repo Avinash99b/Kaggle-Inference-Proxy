@@ -168,7 +168,7 @@ class DeploymentState:
     """Represents one deployment running on one Kaggle account."""
 
     deployment_id: str
-    account_id: str
+    username: str = ""
     model_name: str = ""
     model_repo: str = ""
     model_file: str = ""
@@ -188,6 +188,7 @@ class DeploymentState:
     failed_account_ids: List[str] = field(default_factory=list)
     workload_type: str = WORKLOAD_TYPE_MODEL
     workload_spec: Optional[dict] = None
+    enable_gpu: bool = True
     keep_alive: bool = False
     is_persistent: bool = False
     rotation_status: str = "none"  # "none" | "active" | "triggered" | "provisioning" | "validating" | "handover" | "draining" | "retiring" | "completed" | "failed"
@@ -201,16 +202,95 @@ class DeploymentState:
     drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS
     draining_since: Optional[float] = None
 
+    def __init__(
+        self,
+        deployment_id: str = "",
+        username: str = "",
+        model_name: str = "",
+        model_repo: str = "",
+        model_file: str = "",
+        notebook_id: str = "",
+        notebook_url: str = "",
+        notebook_status: str = "unknown",
+        worker_id: str = "",
+        created_at: Optional[float] = None,
+        mmproj_file: Optional[str] = None,
+        started_at: Optional[float] = None,
+        last_status_check: Optional[float] = None,
+        error_message: Optional[str] = None,
+        quota_reserved_seconds: int = 0,
+        config: Optional[dict] = None,
+        idle_since: Optional[float] = None,
+        kill_locked: bool = False,
+        failed_account_ids: Optional[List[str]] = None,
+        workload_type: str = WORKLOAD_TYPE_MODEL,
+        workload_spec: Optional[dict] = None,
+        enable_gpu: bool = True,
+        keep_alive: bool = False,
+        is_persistent: bool = False,
+        rotation_status: str = "none",
+        rotation_target_id: Optional[str] = None,
+        rotation_parent_id: Optional[str] = None,
+        rotation_attempt: int = 0,
+        rotation_started_at: Optional[float] = None,
+        last_rotation_result: Optional[str] = None,
+        rotation_strategy: str = ROTATION_STRATEGY_DRAIN,
+        rotation_threshold_minutes: float = DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
+        draining_since: Optional[float] = None,
+        account_id: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        self.deployment_id = deployment_id
+        self.username = username or account_id or ""
+        self.model_name = model_name
+        self.model_repo = model_repo
+        self.model_file = model_file
+        self.notebook_id = notebook_id
+        self.notebook_url = notebook_url
+        self.notebook_status = notebook_status
+        self.worker_id = worker_id or self.username
+        self.created_at = created_at if created_at is not None else time.time()
+        self.mmproj_file = mmproj_file
+        self.started_at = started_at
+        self.last_status_check = last_status_check if last_status_check is not None else time.time()
+        self.error_message = error_message
+        self.quota_reserved_seconds = quota_reserved_seconds
+        self.config = config
+        self.idle_since = idle_since
+        self.kill_locked = kill_locked
+        self.failed_account_ids = failed_account_ids if failed_account_ids is not None else []
+        self.workload_type = workload_type
+        self.workload_spec = workload_spec
+        self.enable_gpu = enable_gpu
+        self.keep_alive = keep_alive
+        self.is_persistent = is_persistent
+        self.rotation_status = rotation_status
+        self.rotation_target_id = rotation_target_id
+        self.rotation_parent_id = rotation_parent_id
+        self.rotation_attempt = rotation_attempt
+        self.rotation_started_at = rotation_started_at
+        self.last_rotation_result = last_rotation_result
+        self.rotation_strategy = rotation_strategy
+        self.rotation_threshold_minutes = rotation_threshold_minutes
+        self.drain_timeout_seconds = drain_timeout_seconds
+        self.draining_since = draining_since
+
+    @property
+    def account_id(self) -> str:
+        return self.username
+
+    @account_id.setter
+    def account_id(self, val: str):
+        self.username = val
+
 
 @dataclass
 class AccountState:
     """Represents one Kaggle account with quota information."""
 
-    account_id: str
     username: str
-    password: str
-    kaggle_username: str
-    kaggle_api_token: str
+    kaggle_api_token: str = ""
     gpu_quota_total_seconds: int = 0
     gpu_quota_used_seconds: int = 0
     gpu_quota_remaining_seconds: int = 0
@@ -222,6 +302,56 @@ class AccountState:
     session_next_reauth_after: Optional[str] = None
     session_last_auth_failure: Optional[str] = None
     enabled: bool = True
+
+    def __init__(
+        self,
+        username: str = "",
+        kaggle_api_token: str = "",
+        gpu_quota_total_seconds: int = 0,
+        gpu_quota_used_seconds: int = 0,
+        gpu_quota_remaining_seconds: int = 0,
+        gpu_quota_refresh_time: str = "",
+        last_quota_update: float = 0,
+        deployment: Optional[DeploymentState] = None,
+        session_status: str = "unknown",
+        session_last_verified: Optional[str] = None,
+        session_next_reauth_after: Optional[str] = None,
+        session_last_auth_failure: Optional[str] = None,
+        enabled: bool = True,
+        account_id: Optional[str] = None,
+        kaggle_username: Optional[str] = None,
+        password: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        self.username = username or account_id or kaggle_username or ""
+        self.kaggle_api_token = kaggle_api_token or ""
+        self.gpu_quota_total_seconds = gpu_quota_total_seconds
+        self.gpu_quota_used_seconds = gpu_quota_used_seconds
+        self.gpu_quota_remaining_seconds = gpu_quota_remaining_seconds
+        self.gpu_quota_refresh_time = gpu_quota_refresh_time
+        self.last_quota_update = last_quota_update
+        self.deployment = deployment
+        self.session_status = session_status
+        self.session_last_verified = session_last_verified
+        self.session_next_reauth_after = session_next_reauth_after
+        self.session_last_auth_failure = session_last_auth_failure
+        self.enabled = enabled
+
+    @property
+    def account_id(self) -> str:
+        return self.username
+
+    @account_id.setter
+    def account_id(self, val: str):
+        self.username = val
+
+    @property
+    def kaggle_username(self) -> str:
+        return self.username
+
+    @kaggle_username.setter
+    def kaggle_username(self, val: str):
+        self.username = val
 
 
 @dataclass

@@ -44,18 +44,13 @@ def mask_secret(secret: Optional[str], show_prefix: int = 5, show_suffix: int = 
 def account_to_safe_dict(account: AccountState) -> dict:
     """
     Converts an AccountState to a safe dictionary suitable for client responses.
-    Never exposes raw passwords or raw API tokens.
+    Never exposes raw API tokens.
     """
-    has_password = bool(account.password and account.password.strip())
     has_token = bool(account.kaggle_api_token and account.kaggle_api_token.strip())
     has_active = account.deployment is not None and getattr(account.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
 
     return {
-        "account_id": account.account_id,
-        "username": account.username or "",
-        "password_configured": has_password,
-        "masked_password": "••••••••" if has_password else "",
-        "kaggle_username": account.kaggle_username or "",
+        "username": account.username,
         "kaggle_token_configured": has_token,
         "masked_kaggle_api_token": mask_secret(account.kaggle_api_token, 5, 4) if has_token else "",
         "enabled": getattr(account, "enabled", True),
@@ -86,10 +81,7 @@ class AccountRepository:
         result = []
         for acc in accounts.values():
             result.append({
-                "account_id": acc.account_id,
-                "username": acc.username or "",
-                "password": acc.password or "",
-                "kaggle_username": acc.kaggle_username or acc.account_id,
+                "username": acc.username,
                 "kaggle_api_token": acc.kaggle_api_token or "",
                 "enabled": getattr(acc, "enabled", True),
             })
@@ -141,15 +133,12 @@ class AccountRepository:
         for item in legacy_accounts:
             if not isinstance(item, dict):
                 continue
-            k_user = item.get("kaggle_username") or item.get("username")
+            k_user = item.get("kaggle_username") or item.get("username") or item.get("account_id")
             if not k_user:
                 continue
-            account_id = str(k_user)
+            username = str(k_user)
             validated_legacy.append({
-                "account_id": account_id,
-                "username": str(item.get("username") or ""),
-                "password": str(item.get("password") or ""),
-                "kaggle_username": account_id,
+                "username": username,
                 "kaggle_api_token": str(item.get("kaggle_api_token") or ""),
                 "enabled": bool(item.get("enabled", True)),
             })
@@ -159,13 +148,13 @@ class AccountRepository:
 
         # Check if Redis already has accounts
         if existing_redis_accounts:
-            existing_ids = {a.get("account_id") for a in existing_redis_accounts}
+            existing_ids = {a.get("username") for a in existing_redis_accounts}
             logger.info(
                 f"Redis already contains {len(existing_redis_accounts)} account(s). "
                 f"Preserving existing Redis accounts; no duplicate migration."
             )
             # Idempotently check if any legacy account is completely missing from Redis
-            new_accounts = [a for a in validated_legacy if a.get("account_id") not in existing_ids]
+            new_accounts = [a for a in validated_legacy if a.get("username") not in existing_ids]
             if new_accounts:
                 logger.info(f"Adding {len(new_accounts)} previously unmigrated account(s) to Redis.")
                 merged = list(existing_redis_accounts) + new_accounts
@@ -210,17 +199,14 @@ class AccountRepository:
         if active_creds_list:
             logger.info(f"Restoring {len(active_creds_list)} account(s) from runtime storage...")
             for item in active_creds_list:
-                acc_id = item.get("account_id") or item.get("kaggle_username") or item.get("username")
-                if not acc_id:
+                user = item.get("username") or item.get("kaggle_username") or item.get("account_id")
+                if not user:
                     continue
 
                 # Preserve quota/session info from fallback if present
-                existing = (fallback_accounts or {}).get(acc_id)
-                accounts[acc_id] = AccountState(
-                    account_id=acc_id,
-                    username=item.get("username") or (existing.username if existing else ""),
-                    password=item.get("password") or (existing.password if existing else ""),
-                    kaggle_username=item.get("kaggle_username") or acc_id,
+                existing = (fallback_accounts or {}).get(user)
+                accounts[user] = AccountState(
+                    username=user,
                     kaggle_api_token=item.get("kaggle_api_token") or (existing.kaggle_api_token if existing else ""),
                     gpu_quota_total_seconds=existing.gpu_quota_total_seconds if existing else 0,
                     gpu_quota_used_seconds=existing.gpu_quota_used_seconds if existing else 0,
@@ -252,38 +238,25 @@ class AccountRepository:
         account_data: dict,
         current_accounts: Dict[str, AccountState]
     ) -> AccountState:
-        """Add a new account to the manager and persist."""
-        k_user = (account_data.get("kaggle_username") or "").strip()
-        user = (account_data.get("username") or "").strip()
-        pwd = account_data.get("password") or ""
-        token = (account_data.get("kaggle_api_token") or "").strip()
+        """Add a new account with username (Kaggle username) and API token and persist."""
+        user = (account_data.get("username") or account_data.get("kaggle_username") or account_data.get("account_id") or "").strip()
+        token = (account_data.get("kaggle_api_token") or account_data.get("token") or "").strip()
         enabled = bool(account_data.get("enabled", True))
 
-        account_id = (account_data.get("account_id") or k_user or user).strip()
-        if not account_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Account ID or kaggle_username is required."
-            )
         if not user:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Login username is required."
+                detail="Kaggle username is required."
             )
-        if not k_user:
-            k_user = account_id
 
-        if account_id in current_accounts:
+        if user in current_accounts:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Account with ID '{account_id}' already exists."
+                detail=f"Account '{user}' already exists."
             )
 
         new_account = AccountState(
-            account_id=account_id,
             username=user,
-            password=pwd,
-            kaggle_username=k_user,
             kaggle_api_token=token,
             gpu_quota_total_seconds=0,
             gpu_quota_used_seconds=0,
@@ -293,36 +266,40 @@ class AccountRepository:
             enabled=enabled,
         )
 
-        current_accounts[account_id] = new_account
+        current_accounts[user] = new_account
         self.persist_to_redis(current_accounts)
         return new_account
 
     def update_account(
         self,
-        account_id: str,
+        username: str,
         update_data: dict,
         current_accounts: Dict[str, AccountState]
     ) -> AccountState:
-        """Update an existing account's credentials or status and persist."""
-        if account_id not in current_accounts:
+        """Update an existing account's token or status and persist."""
+        if username not in current_accounts:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Account '{account_id}' not found."
+                detail=f"Account '{username}' not found."
             )
 
-        account = current_accounts[account_id]
+        account = current_accounts[username]
 
         if "username" in update_data and update_data["username"] is not None:
-            account.username = str(update_data["username"]).strip()
-
-        if "kaggle_username" in update_data and update_data["kaggle_username"] is not None:
-            account.kaggle_username = str(update_data["kaggle_username"]).strip()
-
-        # Only update password if a new non-empty value different from the unchanged sentinel is provided
-        if "password" in update_data:
-            pwd = update_data["password"]
-            if pwd is not None and pwd != "" and pwd != "__UNCHANGED__":
-                account.password = str(pwd)
+            new_name = str(update_data["username"]).strip()
+            if new_name and new_name != username:
+                old_name = username
+                del current_accounts[old_name]
+                account.username = new_name
+                current_accounts[new_name] = account
+                username = new_name
+                # Clean up legacy Redis session/quota keys for the old name
+                if self.redis and self.redis.available:
+                    try:
+                        self.redis.delete_session(old_name)
+                        self.redis.delete_quota(old_name)
+                    except Exception as e:
+                        logger.warning(f"Failed to clean up old Redis session/quota for {old_name}: {e}")
 
         # Only update API token if a new non-empty value different from the unchanged sentinel is provided
         if "kaggle_api_token" in update_data:
@@ -338,35 +315,35 @@ class AccountRepository:
 
     def delete_account(
         self,
-        account_id: str,
+        username: str,
         current_accounts: Dict[str, AccountState],
         current_deployments: Optional[Dict[str, DeploymentState]] = None,
     ) -> bool:
         """Delete an account from the manager and persist."""
-        if account_id not in current_accounts:
+        if username not in current_accounts:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Account '{account_id}' not found."
+                detail=f"Account '{username}' not found."
             )
 
         # Check if account has an active deployment
         if current_deployments:
             for dep in current_deployments.values():
-                if dep.account_id == account_id and dep.notebook_status in ("running", "created", "creating", "idle"):
+                if getattr(dep, "username", getattr(dep, "account_id", None)) == username and dep.notebook_status in ("running", "created", "creating", "idle"):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Cannot delete account '{account_id}' while deployment '{dep.deployment_id}' is active. Stop the deployment first."
+                        detail=f"Cannot delete account '{username}' while deployment '{dep.deployment_id}' is active. Stop the deployment first."
                     )
 
-        del current_accounts[account_id]
+        del current_accounts[username]
         self.persist_to_redis(current_accounts)
 
         # Clean up Redis session and quota if available
         if self.redis and self.redis.available:
             try:
-                self.redis.delete_session(account_id)
-                self.redis.delete_quota(account_id)
+                self.redis.delete_session(username)
+                self.redis.delete_quota(username)
             except Exception as e:
-                logger.warning(f"Failed to delete session/quota for {account_id} from Redis: {e}")
+                logger.warning(f"Failed to delete session/quota for {username} from Redis: {e}")
 
         return True

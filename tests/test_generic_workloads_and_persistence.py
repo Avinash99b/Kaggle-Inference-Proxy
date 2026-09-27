@@ -169,10 +169,7 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
         mock_quota_resp.gpu_quota = mock_gpu_quota
 
         acc = AccountState(
-            account_id="test-acc",
-            username="u1",
-            password="p1",
-            kaggle_username="test-acc",
+            username="test-acc",
             kaggle_api_token="KGAT_test",
         )
 
@@ -205,10 +202,7 @@ class TestSessionLifetimeAndRotation(unittest.TestCase):
             created_at=now - 36000.0,
         )
         acc = AccountState(
-            account_id="acc-1",
-            username="u1",
-            password="p1",
-            kaggle_username="k1",
+            username="acc-1",
             kaggle_api_token="KGAT_tok1",
             gpu_quota_remaining_seconds=72000,  # 20 hours remaining
         )
@@ -227,10 +221,7 @@ class TestSessionLifetimeAndRotation(unittest.TestCase):
             created_at=now - 3600.0,
         )
         acc = AccountState(
-            account_id="acc-1",
-            username="u1",
-            password="p1",
-            kaggle_username="k1",
+            username="acc-1",
             kaggle_api_token="KGAT_tok1",
             gpu_quota_remaining_seconds=1800,  # Only 30 minutes quota remaining
         )
@@ -251,10 +242,7 @@ class TestSessionLifetimeAndRotation(unittest.TestCase):
             rotation_threshold_minutes=45.0,
         )
         acc = AccountState(
-            account_id="acc-1",
-            username="u1",
-            password="p1",
-            kaggle_username="k1",
+            username="acc-1",
             kaggle_api_token="KGAT_tok1",
             gpu_quota_remaining_seconds=72000,
         )
@@ -271,10 +259,7 @@ class TestSessionLifetimeAndRotation(unittest.TestCase):
             is_persistent=False,
         )
         acc = AccountState(
-            account_id="acc-1",
-            username="u1",
-            password="p1",
-            kaggle_username="k1",
+            username="acc-1",
             kaggle_api_token="KGAT_tok1",
             gpu_quota_remaining_seconds=72000,
         )
@@ -297,19 +282,13 @@ class TestPersistentDeploymentLifecycle(unittest.IsolatedAsyncioTestCase):
         set_orchestrator(self.orch)
 
         self.acc1 = AccountState(
-            account_id="acc-1",
-            username="user1@example.com",
-            password="pass1_password",
-            kaggle_username="acc-1",
+            username="acc-1",
             kaggle_api_token="KGAT_tok1",
             gpu_quota_remaining_seconds=72000,
             gpu_quota_total_seconds=108000,
         )
         self.acc2 = AccountState(
-            account_id="acc-2",
-            username="user2@example.com",
-            password="pass2_password",
-            kaggle_username="acc-2",
+            username="acc-2",
             kaggle_api_token="KGAT_tok2",
             gpu_quota_remaining_seconds=100000,
             gpu_quota_total_seconds=108000,

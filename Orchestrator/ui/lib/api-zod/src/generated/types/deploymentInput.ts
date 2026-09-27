@@ -27,6 +27,7 @@ export interface DeploymentInput {
   model_name?: string | null;
   estimated_quota_hours: number;
   config?: DeploymentConfig;
+  enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
   rotation_strategy?: DeploymentInputRotationStrategy;

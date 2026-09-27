@@ -76,20 +76,14 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
         set_orchestrator(self.orch)
 
         self.account1 = AccountState(
-            account_id="user1",
-            username="user1@example.com",
-            password="pass1_password",
-            kaggle_username="user1",
+            username="user1",
             kaggle_api_token="KGAT_test1",
             gpu_quota_remaining_seconds=36000,
             gpu_quota_total_seconds=108000,
             gpu_quota_used_seconds=72000,
         )
         self.account2 = AccountState(
-            account_id="user2",
-            username="user2@example.com",
-            password="pass2_password",
-            kaggle_username="user2",
+            username="user2",
             kaggle_api_token="KGAT_test2",
             gpu_quota_remaining_seconds=72000,
             gpu_quota_total_seconds=108000,
@@ -133,7 +127,7 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
 
             # list_accounts
             res_list = asyncio.run(list_accounts())
-            acc_entry = next(a for a in res_list["accounts"] if a["account_id"] == "user1")
+            acc_entry = next(a for a in res_list["accounts"] if a["username"] == "user1")
             self.assertFalse(
                 acc_entry["has_deployment"],
                 f"Expected list_accounts has_deployment=False for status {term_status}"
@@ -141,7 +135,7 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
 
             # get_orchestrator_accounts
             res_orch = asyncio.run(get_orchestrator_accounts())
-            acc_entry = next(a for a in res_orch["accounts"] if a["account_id"] == "user1")
+            acc_entry = next(a for a in res_orch["accounts"] if a["username"] == "user1")
             self.assertFalse(
                 acc_entry["has_deployment"],
                 f"Expected get_orchestrator_accounts has_deployment=False for status {term_status}"

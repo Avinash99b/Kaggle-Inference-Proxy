@@ -232,24 +232,17 @@ export function AccountsTab() {
             ) : (
               sortedAccounts.map((account) => {
                 const isOnline = (Date.now() / 1000) - account.last_quota_update < 720;
-                const runningDep = runningByAccount.get(account.account_id);
+                const runningDep = runningByAccount.get(account.username);
 
                 return (
                   <TableRow
-                    key={account.account_id}
+                    key={account.username}
                     className="group hover:bg-muted/20 border-border/60 transition-colors"
                   >
                     <TableCell className="font-medium font-mono text-sm text-foreground">
-                      <div className="flex flex-col">
-                        <span className="font-medium text-foreground">
-                          {account.kaggle_username || account.username}
-                        </span>
-                        {account.kaggle_username && (
-                          <span className="text-xs text-muted-foreground font-mono truncate max-w-[200px]">
-                            {account.username}
-                          </span>
-                        )}
-                      </div>
+                      <span className="font-medium text-foreground">
+                        {account.username}
+                      </span>
                     </TableCell>
 
                     <TableCell>
@@ -297,20 +290,20 @@ export function AccountsTab() {
                         size="icon"
                         variant="ghost"
                         className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                        onClick={() => handleRefreshAccount(account.account_id)}
-                        disabled={refreshingAccount === account.account_id || refreshingAll}
+                        onClick={() => handleRefreshAccount(account.username)}
+                        disabled={refreshingAccount === account.username || refreshingAll}
                         title="Refresh account quota"
                       >
-                        <RefreshCw className={cn('w-4 h-4', (refreshingAccount === account.account_id) && 'animate-spin')} />
+                        <RefreshCw className={cn('w-4 h-4', (refreshingAccount === account.username) && 'animate-spin')} />
                       </Button>
                       <Button
                         size="sm"
                         variant="secondary"
                         className="border-primary/20 hover:border-primary/40 hover:bg-primary hover:text-primary-foreground"
-                        onClick={() => setSelectedAccountId(account.account_id)}
-                        data-testid={`button-deploy-${account.account_id}`}
+                        onClick={() => setSelectedAccountId(account.username)}
+                        data-testid={`button-deploy-${account.username}`}
                       >
-                        <Rocket className="w-4 h-4 mr-1.5" /> Deploy Model
+                        <Rocket className="w-4 h-4 mr-1.5" /> Deploy
                       </Button>
                     </TableCell>
                   </TableRow>

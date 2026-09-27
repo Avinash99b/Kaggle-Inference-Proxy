@@ -145,10 +145,7 @@ class TestAccountRepositoryAndSecurity(unittest.TestCase):
     def test_account_to_safe_dict_never_exposes_raw_secrets(self):
         """account_to_safe_dict should include boolean configured flags and masked values only."""
         account = AccountState(
-            account_id="kaggle_user_1",
-            username="user@example.com",
-            password="SuperSecretPassword123!",
-            kaggle_username="kaggle_user_1",
+            username="kaggle_user_1",
             kaggle_api_token="KGAT_abcdef1234567890abcdef123456",
             gpu_quota_total_seconds=108000,
             gpu_quota_used_seconds=1000,
@@ -159,11 +156,7 @@ class TestAccountRepositoryAndSecurity(unittest.TestCase):
         )
 
         safe = account_to_safe_dict(account)
-        self.assertEqual(safe["account_id"], "kaggle_user_1")
-        self.assertEqual(safe["username"], "user@example.com")
-        self.assertTrue(safe["password_configured"])
-        self.assertEqual(safe["masked_password"], "••••••••")
-        self.assertNotIn("SuperSecretPassword123!", str(safe))
+        self.assertEqual(safe["username"], "kaggle_user_1")
         self.assertTrue(safe["kaggle_token_configured"])
         self.assertNotIn("abcdef1234567890", safe["masked_kaggle_api_token"])
         self.assertTrue(safe["enabled"])
@@ -175,15 +168,13 @@ class TestAccountRepositoryAndSecurity(unittest.TestCase):
         # 1. Add account
         new_acc = self.repo.add_account(
             {
-                "username": "user1@example.com",
-                "password": "Password1!",
-                "kaggle_username": "kaggleuser1",
+                "username": "kaggleuser1",
                 "kaggle_api_token": "KGAT_1111111111",
                 "enabled": True,
             },
             accounts,
         )
-        self.assertEqual(new_acc.account_id, "kaggleuser1")
+        self.assertEqual(new_acc.username, "kaggleuser1")
         self.assertIn("kaggleuser1", accounts)
 
         # Verify persisted to Redis
@@ -191,21 +182,18 @@ class TestAccountRepositoryAndSecurity(unittest.TestCase):
         self.assertIsNotNone(redis_data)
         loaded = json.loads(redis_data)
         self.assertEqual(len(loaded), 1)
-        self.assertEqual(loaded[0]["account_id"], "kaggleuser1")
+        self.assertEqual(loaded[0]["username"], "kaggleuser1")
 
-        # 2. Update account without changing password
+        # 2. Update account
         updated = self.repo.update_account(
             "kaggleuser1",
             {
-                "username": "newemail@example.com",
-                "password": "__UNCHANGED__",  # Unchanged sentinel
                 "kaggle_api_token": "KGAT_2222222222",
                 "enabled": False,
             },
             accounts,
         )
-        self.assertEqual(updated.username, "newemail@example.com")
-        self.assertEqual(updated.password, "Password1!")  # Preserved!
+        self.assertEqual(updated.username, "kaggleuser1")
         self.assertEqual(updated.kaggle_api_token, "KGAT_2222222222")
         self.assertFalse(updated.enabled)
 
@@ -231,18 +219,12 @@ class TestStartupAccountRestorationAndMigration(unittest.TestCase):
         """Existing accounts in Redis should be automatically restored on startup."""
         stored_accounts = [
             {
-                "account_id": "restored_user1",
-                "username": "user1@example.com",
-                "password": "Password1!",
-                "kaggle_username": "restored_user1",
+                "username": "restored_user1",
                 "kaggle_api_token": "KGAT_token1",
                 "enabled": True,
             },
             {
-                "account_id": "restored_user2",
-                "username": "user2@example.com",
-                "password": "Password2!",
-                "kaggle_username": "restored_user2",
+                "username": "restored_user2",
                 "kaggle_api_token": "KGAT_token2",
                 "enabled": False,
             },
@@ -254,8 +236,7 @@ class TestStartupAccountRestorationAndMigration(unittest.TestCase):
         self.assertEqual(len(restored), 2)
         self.assertIn("restored_user1", restored)
         self.assertIn("restored_user2", restored)
-        self.assertEqual(restored["restored_user1"].username, "user1@example.com")
-        self.assertEqual(restored["restored_user1"].password, "Password1!")
+        self.assertEqual(restored["restored_user1"].username, "restored_user1")
         self.assertFalse(restored["restored_user2"].enabled)
 
     def test_empty_startup_and_add(self):
@@ -266,9 +247,8 @@ class TestStartupAccountRestorationAndMigration(unittest.TestCase):
         # Add account
         self.repo.add_account(
             {
-                "username": "fresh@example.com",
-                "password": "Pwd",
-                "kaggle_username": "fresh_user",
+                "username": "fresh_user",
+                "kaggle_api_token": "KGAT_fresh_token",
             },
             restored,
         )
@@ -278,21 +258,17 @@ class TestStartupAccountRestorationAndMigration(unittest.TestCase):
         new_repo = AccountRepository(self.redis_store)
         restarted = new_repo.restore_and_sync()
         self.assertEqual(len(restarted), 1)
-        self.assertEqual(restarted["fresh_user"].username, "fresh@example.com")
+        self.assertEqual(restarted["fresh_user"].username, "fresh_user")
 
     def test_legacy_configuration_migration_idempotent(self):
         """Legacy accounts in static config migrate into Redis without creating duplicates."""
         legacy_accounts = [
             {
-                "username": "legacy1@example.com",
-                "password": "LegacyPassword1",
-                "kaggle_username": "legacy_user1",
+                "username": "legacy_user1",
                 "kaggle_api_token": "KGAT_legacy1",
             },
             {
-                "username": "legacy2@example.com",
-                "password": "LegacyPassword2",
-                "kaggle_username": "legacy_user2",
+                "username": "legacy_user2",
                 "kaggle_api_token": "KGAT_legacy2",
             },
         ]
@@ -316,10 +292,7 @@ class TestStartupAccountRestorationAndMigration(unittest.TestCase):
         """When Redis is unavailable, accounts must NOT be erased; fallback state is used."""
         fallback = {
             "offline_user": AccountState(
-                account_id="offline_user",
-                username="offline@example.com",
-                password="OfflinePassword",
-                kaggle_username="offline_user",
+                username="offline_user",
                 kaggle_api_token="KGAT_offline",
             )
         }
@@ -489,41 +462,36 @@ class TestSettingsApiEndpoints(unittest.TestCase):
             "/api/settings/orchestrator/accounts",
             headers=headers,
             json={
-                "username": "api_user@example.com",
-                "password": "SecretPassword99!",
-                "kaggle_username": "api_kaggle_user",
+                "username": "api_kaggle_user",
                 "kaggle_api_token": "KGAT_api_token_12345678",
                 "enabled": True,
             },
         )
         self.assertEqual(post_res.status_code, 200)
         created = post_res.json()["account"]
-        self.assertEqual(created["account_id"], "api_kaggle_user")
-        self.assertTrue(created["password_configured"])
-        self.assertNotIn("SecretPassword99!", str(post_res.json()))
+        self.assertEqual(created["username"], "api_kaggle_user")
+        self.assertTrue(created["kaggle_token_configured"])
+        self.assertNotIn("KGAT_api_token_12345678", created["masked_kaggle_api_token"])
 
         # 2. List accounts
         get_res = self.client.get("/api/settings/orchestrator/accounts", headers=headers)
         self.assertEqual(get_res.status_code, 200)
         accounts = get_res.json()["accounts"]
         self.assertEqual(len(accounts), 1)
-        self.assertEqual(accounts[0]["account_id"], "api_kaggle_user")
-        # Ensure password not returned in cleartext
-        self.assertNotIn("SecretPassword99!", str(get_res.json()))
+        self.assertEqual(accounts[0]["username"], "api_kaggle_user")
 
         # 3. Update account
         put_res = self.client.put(
             "/api/settings/orchestrator/accounts/api_kaggle_user",
             headers=headers,
             json={
-                "username": "updated_api@example.com",
-                "password": "__UNCHANGED__",
+                "kaggle_api_token": "KGAT_updated_token_9999",
                 "enabled": False,
             },
         )
         self.assertEqual(put_res.status_code, 200)
         updated = put_res.json()["account"]
-        self.assertEqual(updated["username"], "updated_api@example.com")
+        self.assertEqual(updated["username"], "api_kaggle_user")
         self.assertFalse(updated["enabled"])
 
         # 4. Delete account

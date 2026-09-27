@@ -434,13 +434,7 @@ components:
     OrchestratorAccountInput:
       type: object
       properties:
-        account_id:
-          type: string
         username:
-          type: string
-        password:
-          type: string
-        kaggle_username:
           type: string
         kaggle_api_token:
           type: string
@@ -448,14 +442,11 @@ components:
           type: boolean
       required:
       - username
+      - kaggle_api_token
     OrchestratorAccountUpdateInput:
       type: object
       properties:
         username:
-          type: string
-        password:
-          type: string
-        kaggle_username:
           type: string
         kaggle_api_token:
           type: string
@@ -467,11 +458,7 @@ components:
     Account:
       type: object
       properties:
-        account_id:
-          type: string
         username:
-          type: string
-        kaggle_username:
           type: string
         gpu_quota_total_seconds:
           type: number
@@ -500,7 +487,6 @@ components:
           - string
           - 'null'
       required:
-      - account_id
       - username
       - gpu_quota_total_seconds
       - gpu_quota_used_seconds
@@ -587,6 +573,8 @@ components:
         workload_spec:
           type: object
           additionalProperties: true
+        enable_gpu:
+          type: boolean
         keep_alive:
           type: boolean
         is_persistent:
@@ -782,6 +770,8 @@ components:
           type: number
         config:
           $ref: '#/components/schemas/DeploymentConfig'
+        enable_gpu:
+          type: boolean
         keep_alive:
           type: boolean
         is_persistent:
@@ -815,6 +805,8 @@ components:
           - 'null'
         workload_type:
           type: string
+        enable_gpu:
+          type: boolean
         is_persistent:
           type: boolean
       required:

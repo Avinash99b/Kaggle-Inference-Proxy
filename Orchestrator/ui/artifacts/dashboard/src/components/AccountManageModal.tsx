@@ -17,7 +17,7 @@ import {
   useUpdateOrchestratorSettingsAccount,
 } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
-import { Eye, EyeOff, KeyRound, User, Lock, Loader2, AlertCircle } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, User, Loader2, AlertCircle } from 'lucide-react';
 
 export interface AccountManageModalProps {
   open: boolean;
@@ -26,7 +26,6 @@ export interface AccountManageModalProps {
     account_id: string;
     username?: string;
     kaggle_username?: string;
-    password_configured?: boolean;
     kaggle_token_configured?: boolean;
     masked_kaggle_api_token?: string;
     enabled?: boolean;
@@ -42,13 +41,10 @@ export function AccountManageModal({
   const { toast } = useToast();
   const { invalidateAccounts } = useQueryInvalidation();
 
-  const [username, setUsername] = useState('');
   const [kaggleUsername, setKaggleUsername] = useState('');
-  const [password, setPassword] = useState('');
   const [kaggleApiToken, setKaggleApiToken] = useState('');
   const [enabled, setEnabled] = useState(true);
 
-  const [showPassword, setShowPassword] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -60,22 +56,16 @@ export function AccountManageModal({
 
   useEffect(() => {
     if (accountToEdit) {
-      setUsername(accountToEdit.username || '');
       setKaggleUsername(accountToEdit.kaggle_username || accountToEdit.account_id || '');
-      setPassword('');
       setKaggleApiToken('');
       setEnabled(accountToEdit.enabled ?? true);
       setErrorMessage(null);
-      setShowPassword(false);
       setShowToken(false);
     } else {
-      setUsername('');
       setKaggleUsername('');
-      setPassword('');
       setKaggleApiToken('');
       setEnabled(true);
       setErrorMessage(null);
-      setShowPassword(false);
       setShowToken(false);
     }
   }, [accountToEdit, open]);
@@ -84,48 +74,40 @@ export function AccountManageModal({
     e.preventDefault();
     setErrorMessage(null);
 
-    if (!username.trim()) {
-      setErrorMessage('Login username is required.');
+    const userClean = kaggleUsername.trim();
+    if (!userClean) {
+      setErrorMessage('Kaggle username is required.');
       return;
     }
 
-    if (!isEditing && !kaggleUsername.trim()) {
-      setErrorMessage('Kaggle username is required.');
+    if (!isEditing && !kaggleApiToken.trim()) {
+      setErrorMessage('Kaggle API token is required.');
       return;
     }
 
     try {
       if (isEditing && accountToEdit) {
         const body: Record<string, any> = {
-          username: username.trim(),
-          kaggle_username: (kaggleUsername.trim() || accountToEdit.account_id),
+          username: userClean,
           enabled,
         };
-        // Only submit new credentials if entered
-        if (password) {
-          body.password = password;
-        }
-        if (kaggleApiToken) {
+        if (kaggleApiToken.trim()) {
           body.kaggle_api_token = kaggleApiToken.trim();
         }
 
         await updateAccountMutation.mutateAsync({
-          accountId: accountToEdit.account_id,
+          accountId: accountToEdit.username || accountToEdit.account_id || '',
           data: body,
         });
 
         toast({
           title: 'Account Updated',
-          description: `Account '${accountToEdit.account_id}' updated successfully.`,
+          description: `Account '${userClean}' updated successfully.`,
         });
       } else {
-        const targetKaggleUser = (kaggleUsername.trim() || username.trim());
         await createAccountMutation.mutateAsync({
           data: {
-            username: username.trim(),
-            account_id: targetKaggleUser,
-            kaggle_username: targetKaggleUser,
-            password: password,
+            username: userClean,
             kaggle_api_token: kaggleApiToken.trim(),
             enabled,
           },
@@ -133,7 +115,7 @@ export function AccountManageModal({
 
         toast({
           title: 'Account Added',
-          description: `Account '${targetKaggleUser}' created and persisted to Redis.`,
+          description: `Account '${userClean}' created and persisted to Redis.`,
         });
       }
 
@@ -151,7 +133,7 @@ export function AccountManageModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[480px] bg-card border-border">
+      <DialogContent className="sm:max-w-[440px] bg-card border-border">
         <form onSubmit={handleSubmit}>
           <DialogHeader>
             <DialogTitle className="text-base font-semibold flex items-center gap-2 text-foreground">
@@ -160,8 +142,8 @@ export function AccountManageModal({
             </DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
               {isEditing
-                ? 'Update credentials or activation status. Secrets are masked and stored safely in Redis.'
-                : 'Configure a new Kaggle account for headless GPU orchestration and quota management.'}
+                ? 'Update API token or activation status. Tokens are stored safely in Redis.'
+                : 'Configure a new Kaggle account with your username and API token.'}
             </DialogDescription>
           </DialogHeader>
 
@@ -173,35 +155,14 @@ export function AccountManageModal({
           )}
 
           <div className="space-y-4 py-4">
-            {/* Username / Email */}
-            <div className="space-y-1.5">
-              <Label className="text-xs font-medium text-foreground">
-                Login Username / Email <span className="text-destructive">*</span>
-              </Label>
-              <div className="relative">
-                <Input
-                  type="text"
-                  placeholder="e.g. user@example.com"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="bg-background text-sm font-mono"
-                  required
-                  data-testid="input-account-username"
-                />
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                The login email or account username used on kaggle.com.
-              </p>
-            </div>
-
             {/* Kaggle Username */}
             <div className="space-y-1.5">
               <Label className="text-xs font-medium text-foreground">
-                Kaggle Username (Account ID) <span className="text-destructive">*</span>
+                Kaggle Username <span className="text-destructive">*</span>
               </Label>
               <Input
                 type="text"
-                placeholder="e.g. kaggleuser1"
+                placeholder="e.g. your-kaggle-username"
                 value={kaggleUsername}
                 onChange={(e) => setKaggleUsername(e.target.value)}
                 disabled={isEditing}
@@ -210,50 +171,7 @@ export function AccountManageModal({
                 data-testid="input-account-kaggle-username"
               />
               <p className="text-[11px] text-muted-foreground">
-                Your Kaggle profile username (used for API push and notebook URLs).
-              </p>
-            </div>
-
-            {/* Password */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <Label className="text-xs font-medium text-foreground">
-                  Login Password
-                </Label>
-                {isEditing && accountToEdit?.password_configured && (
-                  <span className="text-[11px] text-green-400 font-mono">
-                    Password configured ✓
-                  </span>
-                )}
-              </div>
-              <div className="relative">
-                <Input
-                  type={showPassword ? 'text' : 'password'}
-                  placeholder={
-                    isEditing && accountToEdit?.password_configured
-                      ? '•••••••• (Leave blank to keep unchanged)'
-                      : 'Enter account password'
-                  }
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="bg-background text-sm font-mono pr-9"
-                  data-testid="input-account-password"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                  tabIndex={-1}
-                >
-                  {showPassword ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                Used for offline session seeding and account authentication.
+                Your Kaggle profile username (account ID).
               </p>
             </div>
 
@@ -261,7 +179,7 @@ export function AccountManageModal({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <Label className="text-xs font-medium text-foreground">
-                  Kaggle API Token (KGAT)
+                  Kaggle API Token {!isEditing && <span className="text-destructive">*</span>}
                 </Label>
                 {isEditing && accountToEdit?.kaggle_token_configured && (
                   <span className="text-[11px] text-green-400 font-mono">
@@ -274,12 +192,13 @@ export function AccountManageModal({
                   type={showToken ? 'text' : 'password'}
                   placeholder={
                     isEditing && accountToEdit?.kaggle_token_configured
-                      ? `${accountToEdit.masked_kaggle_api_token || '••••••••'} (Leave blank to keep unchanged)`
-                      : 'KGAT_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+                      ? '•••••••• (Leave blank to keep unchanged)'
+                      : 'KGAT_...'
                   }
                   value={kaggleApiToken}
                   onChange={(e) => setKaggleApiToken(e.target.value)}
                   className="bg-background text-sm font-mono pr-9"
+                  required={!isEditing}
                   data-testid="input-account-token"
                 />
                 <button
@@ -296,16 +215,18 @@ export function AccountManageModal({
                 </button>
               </div>
               <p className="text-[11px] text-muted-foreground">
-                Required for kernel push & pull. Generated in Kaggle Account Settings.
+                Generate at <span className="text-primary font-mono">kaggle.com/settings</span> &rarr; "Create New Token".
               </p>
             </div>
 
             {/* Enabled Switch */}
             <div className="flex items-center justify-between pt-2 border-t border-border/50">
               <div className="space-y-0.5">
-                <Label className="text-xs font-medium text-foreground">Account Active</Label>
+                <Label className="text-xs font-medium text-foreground">
+                  Enable for Deployment
+                </Label>
                 <p className="text-[11px] text-muted-foreground">
-                  Enable or disable this account for deployment scheduling.
+                  Disabled accounts will be ignored by the scheduler and pool scaling.
                 </p>
               </div>
               <Switch
@@ -319,7 +240,7 @@ export function AccountManageModal({
           <DialogFooter className="gap-2 sm:gap-0">
             <Button
               type="button"
-              variant="ghost"
+              variant="outline"
               size="sm"
               onClick={() => onOpenChange(false)}
               disabled={isSaving}
@@ -332,7 +253,7 @@ export function AccountManageModal({
               disabled={isSaving}
               data-testid="button-save-account"
             >
-              {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+              {isSaving && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
               {isEditing ? 'Save Changes' : 'Add Account'}
             </Button>
           </DialogFooter>

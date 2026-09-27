@@ -520,13 +520,13 @@ class KaggleService:
         if not account.kaggle_api_token:
             raise HTTPException(
                 status_code=400,
-                detail=f"Account {account.account_id} has no kaggle_api_token configured. "
+                detail=f"Account {account.username} has no kaggle_api_token configured. "
                        f"Generate one at kaggle.com/settings/api -> 'Generate New Token'."
             )
 
         if not account.kaggle_api_token.startswith("KGAT_"):
             logger.warning(
-                f"Account {account.account_id}'s kaggle_api_token does not start with "
+                f"Account {account.username}'s kaggle_api_token does not start with "
                 f"'KGAT_' -- may not be a valid new-style token."
             )
 
@@ -620,14 +620,14 @@ class KaggleService:
                         ref_time_str = ref_time.isoformat() if hasattr(ref_time, "isoformat") else str(ref_time or "")
 
                         logger.info(
-                            f"[QUOTA_VIEW] Live quota for {account.account_id}: "
+                            f"[QUOTA_VIEW] Live quota for {account.username}: "
                             f"total={total_sec}s, used={used_sec}s, remaining={remaining_sec}s, refreshAt={ref_time_str}"
                         )
 
                         # Update Redis cache if available
                         if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
                             try:
-                                self.session_manager.redis.save_quota(account.account_id, {
+                                self.session_manager.redis.save_quota(account.username, {
                                     "gpu_quota_total_seconds": total_sec,
                                     "gpu_quota_used_seconds": used_sec,
                                     "gpu_quota_remaining_seconds": remaining_sec,
@@ -635,16 +635,16 @@ class KaggleService:
                                     "last_quota_update": time.time(),
                                 })
                             except Exception as e:
-                                logger.warning(f"Failed to persist live quota to Redis for {account.account_id}: {e}")
+                                logger.warning(f"Failed to persist live quota to Redis for {account.username}: {e}")
 
                         return total_sec, used_sec, remaining_sec, ref_time_str
             except Exception as e:
-                logger.info(f"Direct Kaggle quota_view for account {account.account_id} not available or failed: {e}. Falling back to cached snapshot.")
+                logger.info(f"Direct Kaggle quota_view for account {account.username} not available or failed: {e}. Falling back to cached snapshot.")
 
         # 2. Fallback to Redis snapshot
         if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
             try:
-                quota = self.session_manager.redis.load_quota(account.account_id)
+                quota = self.session_manager.redis.load_quota(account.username)
                 if isinstance(quota, dict):
                     total = _to_sec(quota.get("gpu_quota_total_seconds", 0))
                     used = _to_sec(quota.get("gpu_quota_used_seconds", 0))
@@ -652,7 +652,7 @@ class KaggleService:
                     refresh_time = str(quota.get("gpu_quota_refresh_time") or "")
                     return total, used, remaining, refresh_time
             except Exception as e:
-                logger.warning(f"refresh_quota: failed to read quota from Redis for {account.account_id}: {e}")
+                logger.warning(f"refresh_quota: failed to read quota from Redis for {account.username}: {e}")
 
         total = getattr(account, "gpu_quota_total_seconds", 0) or 0
         used = getattr(account, "gpu_quota_used_seconds", 0) or 0
@@ -671,7 +671,7 @@ class KaggleService:
 
         def _push():
             notebook_slug = f"{NOTEBOOK_SLUG_PREFIX}{deployment.deployment_id}"
-            kernel_id = f"{account.kaggle_username}/{notebook_slug}"
+            kernel_id = f"{account.username}/{notebook_slug}"
 
             kernel_dir = os.path.join(KERNELS_WORKDIR, deployment.deployment_id)
             os.makedirs(kernel_dir, exist_ok=True)
@@ -681,12 +681,16 @@ class KaggleService:
             with open(notebook_path, "w") as f:
                 json.dump(notebook_json, f, indent=1)
 
-            machine_shape = config.machine_shape or "NvidiaTeslaT4"
-            if machine_shape not in VALID_MACHINE_SHAPES:
-                logger.warning(
-                    f"machine_shape {machine_shape!r} is not a recognized shape "
-                    f"({sorted(VALID_MACHINE_SHAPES)}); sending it through as-is."
-                )
+            enable_gpu = getattr(deployment, "enable_gpu", True)
+            if not enable_gpu:
+                machine_shape = "None"
+            else:
+                machine_shape = config.machine_shape or "NvidiaTeslaT4"
+                if machine_shape not in VALID_MACHINE_SHAPES:
+                    logger.warning(
+                        f"machine_shape {machine_shape!r} is not a recognized shape "
+                        f"({sorted(VALID_MACHINE_SHAPES)}); sending it through as-is."
+                    )
 
             metadata = {
                 "id": kernel_id,
@@ -695,8 +699,8 @@ class KaggleService:
                 "language": "python",
                 "kernel_type": "notebook",
                 "is_private": True,
-                "enable_gpu": True,
-                "enable_tpu": bool(config.enable_tpu),
+                "enable_gpu": bool(enable_gpu),
+                "enable_tpu": bool(config.enable_tpu) if enable_gpu else False,
                 "enable_internet": True,
                 "dataset_sources": [],
                 "machine_shape": machine_shape,
@@ -710,8 +714,8 @@ class KaggleService:
 
             token_len = len(account.kaggle_api_token or "")
             logger.info(
-                f"kernels_push: authenticating as kaggle_username="
-                f"{account.kaggle_username!r} (token length={token_len}), "
+                f"kernels_push: authenticating as username="
+                f"{account.username!r} (token length={token_len}), "
                 f"machine_shape={machine_shape!r} for deployment {deployment.deployment_id}"
             )
 
@@ -727,7 +731,7 @@ class KaggleService:
                 self._log_http_error_detail(e, f"kernels_push failed for {kernel_id}")
                 raise
 
-            notebook_url = f"https://www.kaggle.com/code/{account.kaggle_username}/{notebook_slug}"
+            notebook_url = f"https://www.kaggle.com/code/{account.username}/{notebook_slug}"
             return notebook_slug, notebook_url
 
         try:
@@ -758,7 +762,7 @@ class KaggleService:
             return "running" if elapsed < 5 else "completed"
 
         def _status():
-            kernel_ref = f"{account.kaggle_username}/{deployment.notebook_id}"
+            kernel_ref = f"{account.username}/{deployment.notebook_id}"
             with self._authenticated_api(account) as api:
                 result = api.kernels_status(kernel_ref)
                 raw_status = getattr(result, "status", None)
@@ -798,7 +802,7 @@ class KaggleService:
             )
             return
 
-        kernel_ref = f"{account.kaggle_username}/{deployment.notebook_id}"
+        kernel_ref = f"{account.username}/{deployment.notebook_id}"
 
         def _delete():
             with self._authenticated_api(account) as api:
@@ -862,7 +866,7 @@ class KaggleService:
                         last_run_epoch = None
 
                 notebooks.append({
-                    "ref": ref or f"{account.kaggle_username}/{slug}",
+                    "ref": ref or f"{account.username}/{slug}",
                     "slug": slug,
                     "title": title,
                     "last_run_time": last_run_epoch,
@@ -873,6 +877,6 @@ class KaggleService:
         try:
             return await asyncio.get_event_loop().run_in_executor(None, _list)
         except Exception as e:
-            self._log_http_error_detail(e, f"kernels_list failed for account {account.account_id}")
-            logger.error(f"Failed to list notebooks for account {account.account_id}: {e}")
+            self._log_http_error_detail(e, f"kernels_list failed for account {account.username}")
+            logger.error(f"Failed to list notebooks for account {account.username}: {e}")
             return []

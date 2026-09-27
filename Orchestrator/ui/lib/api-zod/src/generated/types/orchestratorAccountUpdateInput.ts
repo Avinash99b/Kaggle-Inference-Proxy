@@ -8,8 +8,6 @@
 
 export interface OrchestratorAccountUpdateInput {
   username?: string;
-  password?: string;
-  kaggle_username?: string;
   kaggle_api_token?: string;
   enabled?: boolean;
 }

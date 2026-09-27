@@ -3,7 +3,7 @@ import { useListDeployments, useStopDeployment, customFetch } from '@workspace/a
 import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
-import { RedeployModal } from './RedeployModal';
+import { DeployModal } from './DeployModal';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
@@ -458,10 +458,10 @@ export function DeploymentsTab() {
         </div>
       )}
 
-      <RedeployModal
+      <DeployModal
         isOpen={!!redeployTarget}
         onClose={() => setRedeployTarget(null)}
-        deployment={redeployTarget}
+        initialDeployment={redeployTarget}
       />
     </div>
   );
