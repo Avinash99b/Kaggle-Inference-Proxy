@@ -376,10 +376,10 @@ class OrchestratorRuntimeSettings:
     hf_token: Optional[str] = None
     quota_refresh_interval_minutes: float = 10.0
     deployment_status_check_interval_seconds: int = 30
-    deployment_reconcile_interval_seconds: int = 300
+    deployment_reconcile_interval_seconds: int = 3600
     machine_shape: str = "NvidiaTeslaT4"
     enable_tpu: bool = False
-    max_deployment_age_hours: float = 24.0
+    max_deployment_age_hours: float = 12.0
     completed_deployment_retention_days: float = 10.0
     scheduled_auto_kill_enabled: bool = False
     scheduled_auto_kill_time: str = "03:00"
@@ -409,9 +409,9 @@ class OrchestratorConfig:
     orchestrator_api_shared_secret: str = ""
     machine_shape: str = "NvidiaTeslaT4"
     enable_tpu: bool = False
-    max_deployment_age_hours: float = 24.0
+    max_deployment_age_hours: float = 12.0
     completed_deployment_retention_days: float = 10.0
-    deployment_reconcile_interval_seconds: int = 300
+    deployment_reconcile_interval_seconds: int = 3600
     scheduled_auto_kill_enabled: bool = False
     scheduled_auto_kill_time: str = "03:00"
     session_limit_hours: float = 11.0
@@ -512,19 +512,14 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
             inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
             ssm_checkpoint_manager_file=config_dict.get("ssm_checkpoint_manager_file") or _default_ssm_file,
             model_capabilities_file=config_dict.get("model_capabilities_file") or _default_caps_file,
-            max_deployment_age_hours=float(config_dict.get("max_deployment_age_hours", 24.0)),
+            max_deployment_age_hours=float(config_dict.get("max_deployment_age_hours", 12.0)),
             completed_deployment_retention_days=float(config_dict.get("completed_deployment_retention_days", 10.0)),
-            deployment_reconcile_interval_seconds=int(config_dict.get("deployment_reconcile_interval_seconds", 300)),
+            deployment_reconcile_interval_seconds=int(config_dict.get("deployment_reconcile_interval_seconds", 3600)),
             scheduled_auto_kill_enabled=bool(config_dict.get("scheduled_auto_kill_enabled", False)),
             scheduled_auto_kill_time=str(config_dict.get("scheduled_auto_kill_time", "03:00")),
             session_limit_hours=float(config_dict.get("session_limit_hours", 11.0)),
             logging_level=str(config_dict.get("logging_level", "INFO")),
         )
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to parse config: {e}")
-        raise HTTPException(status_code=500, detail="Config parse failed")
     except HTTPException:
         raise
     except Exception as e:

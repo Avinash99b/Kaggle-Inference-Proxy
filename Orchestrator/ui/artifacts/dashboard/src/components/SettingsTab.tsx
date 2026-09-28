@@ -109,12 +109,12 @@ export function SettingsTab() {
 
       setOrchDraft({
         session_limit_hours: g.session_limit_hours ?? 11.0,
-        max_deployment_age_hours: g.max_deployment_age_hours ?? 24.0,
+        max_deployment_age_hours: g.max_deployment_age_hours ?? 12.0,
         completed_deployment_retention_days: g.completed_deployment_retention_days ?? 10.0,
         machine_shape: d.machine_shape ?? 'NvidiaTeslaT4',
         enable_tpu: d.enable_tpu ?? false,
         deployment_status_check_interval_seconds: d.deployment_status_check_interval_seconds ?? 30,
-        deployment_reconcile_interval_seconds: d.deployment_reconcile_interval_seconds ?? 300,
+        deployment_reconcile_interval_seconds: d.deployment_reconcile_interval_seconds ?? 3600,
         quota_refresh_interval_minutes: q.quota_refresh_interval_minutes ?? 10.0,
         scheduled_auto_kill_enabled: s.scheduled_auto_kill_enabled ?? false,
         scheduled_auto_kill_time: s.scheduled_auto_kill_time ?? '03:00',

@@ -779,11 +779,23 @@ class KaggleService:
 
         mapping = {
             "complete": "completed",
+            "completed": "completed",
             "cancelacknowledged": "stopped",
             "cancelAcknowledged": "stopped",
+            "cancelpending": "stopped",
+            "cancelPending": "stopped",
+            "cancelled": "stopped",
+            "canceled": "stopped",
+            "stopped": "stopped",
+            "timeout": "completed",
+            "timedout": "completed",
+            "timed_out": "completed",
+            "expired": "completed",
+            "failed": "error",
             "error": "error",
             "running": "running",
             "queued": "idle",
+            "draft": "stopped",
         }
         return mapping.get(raw_status, mapping.get(raw_status.lower(), raw_status))
 

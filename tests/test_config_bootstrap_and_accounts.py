@@ -99,7 +99,8 @@ class TestBootstrapConfiguration(unittest.TestCase):
             self.assertEqual(cfg.deployment_status_check_interval_seconds, 30)
             self.assertEqual(cfg.machine_shape, "NvidiaTeslaT4")
             self.assertFalse(cfg.enable_tpu)
-            self.assertEqual(cfg.max_deployment_age_hours, 24.0)
+            self.assertEqual(cfg.max_deployment_age_hours, 12.0)
+            self.assertEqual(cfg.deployment_reconcile_interval_seconds, 3600)
 
     def test_missing_required_secret_fails_startup(self):
         """Refuses to start when orchestrator_api_shared_secret is empty/unset."""

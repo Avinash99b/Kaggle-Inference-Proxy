@@ -529,6 +529,165 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
             mock_create.assert_called_once()
             self.assertEqual(mock_create.call_args.kwargs["account_id"], "user1")
 
+    def test_9_reconcile_expires_deployment_after_12_hours_limit(self):
+        """_reconcile_account_deployment automatically marks 12h+ deployments as completed and clears account."""
+        dep_id = "dep-20260927-095013-8fef2b"
+        slug = f"orchestrated-inference-{dep_id}"
+        old_time = time.time() - (12.5 * 3600)  # 12.5 hours ago
+
+        dep = DeploymentState(
+            deployment_id=dep_id,
+            account_id="user1",
+            model_name="model",
+            model_repo="repo",
+            model_file="file.gguf",
+            notebook_id=slug,
+            notebook_url="",
+            notebook_status="running",
+            worker_id="user1",
+            created_at=old_time,
+            started_at=old_time,
+        )
+        self.orch.deployments[dep_id] = dep
+        self.account1.deployment = dep
+
+        with patch.object(self.orch.kaggle, "list_notebooks", new_callable=AsyncMock) as mock_list, \
+             patch.object(self.orch.kaggle, "get_notebook_status", new_callable=AsyncMock) as mock_status:
+
+            mock_list.return_value = [{"slug": slug, "last_run_time": old_time}]
+            # Even if Kaggle API still returns "running", the 12h limit overrides it to "completed"
+            mock_status.return_value = "running"
+
+            result_id = asyncio.run(self.orch._reconcile_account_deployment(self.account1))
+
+            self.assertEqual(result_id, dep_id)
+            self.assertEqual(dep.notebook_status, "completed")
+            self.assertIsNone(self.account1.deployment)
+
+    def test_10_cleanup_expired_deployments_triggers_at_12_hours(self):
+        """_cleanup_expired_deployments deletes deployments that reached the 12-hour limit."""
+        dep_id = "dep-12h-expired"
+        old_time = time.time() - (12.1 * 3600)
+
+        dep = DeploymentState(
+            deployment_id=dep_id,
+            account_id="user1",
+            model_name="model",
+            model_repo="repo",
+            model_file="file.gguf",
+            notebook_id="nb-12h",
+            notebook_url="",
+            notebook_status="running",
+            worker_id="user1",
+            created_at=old_time,
+            started_at=old_time,
+        )
+        self.orch.deployments[dep_id] = dep
+        self.account1.deployment = dep
+
+        with patch.object(self.orch.kaggle, "stop_notebook", new_callable=AsyncMock):
+            asyncio.run(self.orch._cleanup_expired_deployments())
+
+            self.assertEqual(dep.notebook_status, "stopped")
+            self.assertIsNone(self.account1.deployment)
+
+
+    def test_11_create_deployment_succeeds_after_12h_notebook_timeout(self):
+        """create_deployment succeeds on account whose previous deployment timed out after 12h."""
+        dep_id = "dep-20260927-095013-8fef2b"
+        slug = f"orchestrated-inference-{dep_id}"
+        old_time = time.time() - (12.5 * 3600)
+
+        old_dep = DeploymentState(
+            deployment_id=dep_id,
+            account_id="user1",
+            model_name="old-model",
+            model_repo="old/repo",
+            model_file="old.gguf",
+            notebook_id=slug,
+            notebook_url="",
+            notebook_status="running",
+            worker_id="user1",
+            created_at=old_time,
+            started_at=old_time,
+        )
+        self.orch.deployments[dep_id] = old_dep
+        self.account1.deployment = old_dep
+
+        mock_gen = MagicMock()
+        mock_gen.generate.return_value = {"cells": [], "metadata": {}}
+
+        with patch.object(self.orch, "generator", mock_gen), \
+             patch.object(self.orch.kaggle, "list_notebooks", new_callable=AsyncMock) as mock_list, \
+             patch.object(self.orch.kaggle, "get_notebook_status", new_callable=AsyncMock) as mock_status, \
+             patch.object(self.orch.kaggle, "upload_notebook", new_callable=AsyncMock) as mock_upload, \
+             patch.object(self.orch.kaggle, "get_notebook_last_run_time", new_callable=AsyncMock) as mock_last_run:
+
+            mock_list.return_value = [{"slug": slug, "last_run_time": old_time}]
+            mock_status.return_value = "running"
+            mock_upload.return_value = ("new-notebook-id", "https://kaggle.com/new-nb")
+            mock_last_run.return_value = time.time()
+
+            new_dep = asyncio.run(self.orch.create_deployment(
+                account_id="user1",
+                model_repo="new/repo",
+                model_file="new.gguf",
+                model_name="new-model",
+                estimated_hours=1,
+            ))
+
+            self.assertIsNotNone(new_dep)
+            self.assertEqual(new_dep.account_id, "user1")
+            self.assertEqual(new_dep.notebook_status, "created")
+            self.assertEqual(self.account1.deployment, new_dep)
+            self.assertEqual(old_dep.notebook_status, "completed")
+
+    def test_12_kaggle_status_mapping_handles_timeouts_and_cancellations(self):
+        """kaggle_auth.get_notebook_status maps Kaggle terminal statuses correctly."""
+        dep = DeploymentState(
+            deployment_id="dep-stat-test",
+            account_id="user1",
+            model_name="test",
+            model_repo="test",
+            model_file="test",
+            notebook_id="nb-stat",
+            notebook_url="",
+            worker_id="user1",
+        )
+
+        class MockApi:
+            def __init__(self, ret_status):
+                self.ret_status = ret_status
+            def kernels_status(self, ref):
+                m = MagicMock()
+                m.status = self.ret_status
+                return m
+
+        for raw, expected in [
+            ("complete", "completed"),
+            ("completed", "completed"),
+            ("timeout", "completed"),
+            ("timedOut", "completed"),
+            ("timed_out", "completed"),
+            ("expired", "completed"),
+            ("cancelAcknowledged", "stopped"),
+            ("cancelPending", "stopped"),
+            ("cancelled", "stopped"),
+            ("canceled", "stopped"),
+            ("stopped", "stopped"),
+            ("failed", "error"),
+            ("error", "error"),
+            ("running", "running"),
+            ("queued", "idle"),
+        ]:
+            mock_ctx = MagicMock()
+            mock_ctx.__enter__.return_value = MockApi(raw)
+            mock_ctx.__exit__.return_value = None
+
+            with patch.object(self.orch.kaggle, "_authenticated_api", return_value=mock_ctx):
+                res = asyncio.run(self.orch.kaggle.get_notebook_status(dep, self.account1))
+                self.assertEqual(res, expected, f"Failed mapping for raw status: {raw}")
+
 
 if __name__ == "__main__":
     unittest.main()

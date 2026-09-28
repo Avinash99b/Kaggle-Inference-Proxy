@@ -644,6 +644,23 @@ class Orchestrator:
                 )
 
             self.deployments[deployment_id] = deployment
+
+            now = time.time()
+            max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 12.0
+            max_age_seconds = max_age_hours * 3600
+            start_ts = (
+                deployment.started_at if deployment.started_at is not None
+                else (kaggle_last_run if kaggle_last_run is not None else deployment.created_at)
+            )
+            if start_ts is not None and (now - start_ts) >= max_age_seconds:
+                if live_status not in ("completed", "complete", "error", "stopped"):
+                    logger.info(
+                        f"Reconciliation: deployment {deployment_id} on {account.username} is {(now - start_ts)/3600:.1f}h old "
+                        f"(>= limit {max_age_hours}h); marking completed/expired."
+                    )
+                    live_status = "completed"
+                    deployment.notebook_status = "completed"
+
             if live_status in ("completed", "complete", "error", "stopped"):
                 account.deployment = None
             else:
@@ -817,9 +834,9 @@ class Orchestrator:
         """Background task: re-check every account's live Kaggle kernels on schedule."""
         while True:
             try:
-                interval = self.runtime_settings.deployment_reconcile_interval_seconds if self.runtime_settings else 300
+                interval = self.runtime_settings.deployment_reconcile_interval_seconds if self.runtime_settings else 3600
                 if interval <= 0:
-                    await asyncio.sleep(30)
+                    await asyncio.sleep(3600)
                     continue
                 await asyncio.sleep(interval)
 
@@ -893,7 +910,7 @@ class Orchestrator:
 
     async def _cleanup_expired_deployments(self):
         """Auto-clears any deployment older than max_deployment_age_hours."""
-        max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 24.0
+        max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 12.0
         if max_age_hours is None or max_age_hours <= 0:
             return
 
@@ -904,15 +921,18 @@ class Orchestrator:
             d.deployment_id
             for d in self.deployments.values()
             if d.notebook_status not in ("stopped", "completed", "error")
-            and d.created_at is not None
-            and (now - d.created_at) >= max_age_seconds
+            and (
+                (d.started_at is not None and (now - d.started_at) >= max_age_seconds)
+                or (d.created_at is not None and (now - d.created_at) >= max_age_seconds)
+            )
         ]
 
         for deployment_id in expired_ids:
             deployment = self.deployments.get(deployment_id)
             if deployment is None:
                 continue
-            age_hours = (now - deployment.created_at) / 3600
+            effective_start = deployment.started_at if deployment.started_at is not None else deployment.created_at
+            age_hours = (now - effective_start) / 3600 if effective_start else max_age_hours
             logger.info(
                 f"Deployment {deployment_id} is {age_hours:.1f}h old "
                 f"(limit {max_age_hours}h); auto-deleting."
