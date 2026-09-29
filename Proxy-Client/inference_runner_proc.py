@@ -2314,8 +2314,8 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
             asst_msg = {"role": "assistant", "content": normalized["content"]}
             if normalized.get("tool_calls"):
                 asst_msg["tool_calls"] = normalized["tool_calls"]
-        _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id, chat_kwargs=chat_kwargs, asst_msg=asst_msg)
         _emit({"type": "done", "job_id": job_id, "result": result})
+        _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id, chat_kwargs=chat_kwargs, asst_msg=asst_msg)
         return
 
     completion_tokens = 0
@@ -2562,7 +2562,6 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
         else:
             asst_msg = {"role": "assistant", "content": asst_content}
 
-    _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id, chat_kwargs=chat_kwargs, asst_msg=asst_msg)
     _emit(
         {
             "type": "done",
@@ -2570,6 +2569,7 @@ def _run_job_unlocked(llm, job: dict, job_id: str) -> None:
             "result": done_result,
         }
     )
+    _maybe_save_ssm_checkpoint(llm, is_ssm, conv_id, model_id, job_id, chat_kwargs=chat_kwargs, asst_msg=asst_msg)
 
 
 def _maybe_save_ssm_checkpoint(

@@ -1029,6 +1029,87 @@ class TestSSMCheckpointStore(unittest.TestCase):
         self.assertEqual(len(ckpts), 1, "Checkpoint must be saved successfully despite content=None in tool_calls assistant message")
         self.assertEqual(ckpts[0].pos, 4)
 
+    def test_streaming_done_emitted_before_checkpoint_persistence(self):
+        """Regression test: verify 'done' event is emitted before checkpoint save, while checkpoint still executes."""
+        import inference_runner_proc
+
+        class MockJinjaChatFormatter:
+            def __init__(self, template="template", eos_token="<eos>", bos_token="", add_generation_prompt=True, stop_token_ids=None):
+                self.template = template
+                self.eos_token = eos_token
+                self.bos_token = bos_token
+                self.add_generation_prompt = add_generation_prompt
+                self.stop_token_ids = stop_token_ids
+
+            def __call__(self, *, messages, **kwargs):
+                return MagicMock(prompt="formatted prompt", added_special=True, prompt_tokens=None)
+
+        mock_formatter = MockJinjaChatFormatter(add_generation_prompt=True)
+
+        def create_handler(formatter):
+            def handler(llama, messages, **kwargs):
+                _ = formatter
+                return {}
+            return handler
+
+        class MockLlamaInstance:
+            def __init__(self):
+                self.chat_format = "chat_template.default"
+                self._chat_handlers = {"chat_template.default": create_handler(mock_formatter)}
+                self._chat_formatter = None
+                self.chat_handler = None
+                self._is_hybrid = True
+                self.model_path = "test_model_order"
+                self.recurrent_state = b"state_payload_123"
+                self.n_tokens = 3
+                self._input_ids = [1, 2, 3]
+                self.metadata = {"tokenizer.chat_template": "template"}
+
+            def tokenize(self, b, add_bos=False, special=False):
+                return [1, 2, 3]
+
+            def token_eos(self):
+                return 100
+
+            def create_chat_completion(self, stream=True, **kwargs):
+                yield {"choices": [{"delta": {"content": "Hello"}, "finish_reason": None}]}
+                yield {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+
+        llm = MockLlamaInstance()
+        conv_id = "test_conv_stream_done_order"
+        GLOBAL_CHECKPOINT_STORE.clear_conversation(conv_id)
+        job = {
+            "kind": "chat",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+            "conversation_id": conv_id,
+        }
+
+        events = []
+
+        def mock_emit(obj):
+            events.append(("emit", obj.get("type")))
+
+        orig_save = GLOBAL_CHECKPOINT_STORE.save_checkpoint
+
+        def mock_save(*args, **kwargs):
+            events.append(("save_checkpoint", args[0]))
+            return orig_save(*args, **kwargs)
+
+        with patch.object(inference_runner_proc, "_emit", side_effect=mock_emit), \
+             patch.object(GLOBAL_CHECKPOINT_STORE, "save_checkpoint", side_effect=mock_save):
+            inference_runner_proc._run_job_unlocked(llm, job, "job_test_stream_order")
+
+        self.assertIn(("emit", "done"), events)
+        self.assertIn(("save_checkpoint", conv_id), events)
+        done_idx = events.index(("emit", "done"))
+        save_idx = events.index(("save_checkpoint", conv_id))
+        self.assertLess(done_idx, save_idx, "done event must be emitted before checkpoint persistence")
+
+        ckpts = GLOBAL_CHECKPOINT_STORE.store.get(conv_id, [])
+        self.assertEqual(len(ckpts), 1, "SSM checkpoint must still be saved successfully before runner completes job")
+        self.assertEqual(ckpts[0].pos, 3)
+
 
 
 if __name__ == "__main__":
