@@ -37,6 +37,7 @@ try:
         STATE_FILE,
         _json_safe_default,
         _normalize_status,
+        is_active_deployment_status,
     )
 except (ImportError, ValueError):
     from config import (  # type: ignore
@@ -52,6 +53,7 @@ except (ImportError, ValueError):
         STATE_FILE,
         _json_safe_default,
         _normalize_status,
+        is_active_deployment_status,
     )
 
 logger = logging.getLogger(__name__)
@@ -333,8 +335,10 @@ class StateManager:
                         )
                     filtered_dep_data = {k: v for k, v in deployment_data.items() if k in dep_fields}
                     loaded_dep = DeploymentState(**filtered_dep_data)
-                    if loaded_dep.notebook_status not in ("stopped", "completed", "complete", "error"):
+                    if is_active_deployment_status(loaded_dep.notebook_status):
                         account.deployment = loaded_dep
+                        if loaded_dep.deployment_id not in account.active_deployment_ids:
+                            account.active_deployment_ids.append(loaded_dep.deployment_id)
                     else:
                         account.deployment = None
 

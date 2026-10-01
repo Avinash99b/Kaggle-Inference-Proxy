@@ -6,4 +6,11 @@
  * OpenAPI spec version: 0.1.0
  */
 
-export interface OrchestratorSettingsInput { [key: string]: unknown }
+export interface OrchestratorSettingsInput {
+  /**
+     * Maximum concurrent active deployments allowed per Kaggle account (minimum 1).
+     * @minimum 1
+     */
+  max_deployments_per_account?: number;
+  [key: string]: unknown;
+ }

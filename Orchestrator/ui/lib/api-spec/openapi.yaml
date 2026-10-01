@@ -430,6 +430,11 @@ components:
       - error
     OrchestratorSettingsInput:
       type: object
+      properties:
+        max_deployments_per_account:
+          type: integer
+          minimum: 1
+          description: Maximum concurrent active deployments allowed per Kaggle account (minimum 1).
       additionalProperties: true
     OrchestratorAccountInput:
       type: object
@@ -460,6 +465,18 @@ components:
       properties:
         username:
           type: string
+        account_id:
+          type: string
+        kaggle_username:
+          type: string
+        has_api_token:
+          type: boolean
+        kaggle_token_configured:
+          type: boolean
+        masked_kaggle_api_token:
+          type: string
+        enabled:
+          type: boolean
         gpu_quota_total_seconds:
           type: number
         gpu_quota_used_seconds:
@@ -472,6 +489,27 @@ components:
           type: number
         has_deployment:
           type: boolean
+        active_deployment_count:
+          type: integer
+          description: Number of currently active deployments on this account.
+        max_deployments:
+          type: integer
+          description: Maximum concurrent active deployments allowed on this account.
+        at_capacity:
+          type: boolean
+          description: True when active_deployment_count >= max_deployments.
+        deployment_id:
+          type:
+          - string
+          - 'null'
+        active_deployment_id:
+          type:
+          - string
+          - 'null'
+        active_deployment_ids:
+          type: array
+          items:
+            type: string
         session_status:
           type: string
         session_last_verified:

@@ -173,6 +173,7 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
     def test_2_create_deployment_succeeds_with_completed_or_errored_deployment(self):
         """2. create_deployment succeeds on an account with a previously completed or errored deployment."""
         for term_status in ["completed", "error", "stopped"]:
+            self.orch.deployments.clear()
             old_dep = DeploymentState(
                 deployment_id=f"dep-old-{term_status}",
                 account_id="user1",
@@ -199,7 +200,7 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
                 # Reconciliation verifies kernel is terminal, clearing account.deployment
                 async def _side_effect_reconcile(acc):
                     acc.deployment = None
-                    return None
+                    return []
                 mock_rec.side_effect = _side_effect_reconcile
 
                 mock_upload.return_value = ("new-notebook-id", "https://kaggle.com/new-nb")
@@ -238,7 +239,7 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
 
         with patch.object(self.orch, "_reconcile_account_deployment", new_callable=AsyncMock) as mock_rec:
             # Reconcile confirms deployment is still active
-            mock_rec.return_value = "dep-active"
+            mock_rec.return_value = ["dep-active"]
 
             with self.assertRaises(HTTPException) as ctx:
                 asyncio.run(self.orch.create_deployment(
@@ -560,7 +561,7 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
 
             result_id = asyncio.run(self.orch._reconcile_account_deployment(self.account1))
 
-            self.assertEqual(result_id, dep_id)
+            self.assertEqual(result_id, [])
             self.assertEqual(dep.notebook_status, "completed")
             self.assertIsNone(self.account1.deployment)
 

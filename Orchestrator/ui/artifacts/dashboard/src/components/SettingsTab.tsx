@@ -115,6 +115,7 @@ export function SettingsTab() {
         enable_tpu: d.enable_tpu ?? false,
         deployment_status_check_interval_seconds: d.deployment_status_check_interval_seconds ?? 30,
         deployment_reconcile_interval_seconds: d.deployment_reconcile_interval_seconds ?? 3600,
+        max_deployments_per_account: d.max_deployments_per_account ?? 1,
         quota_refresh_interval_minutes: q.quota_refresh_interval_minutes ?? 10.0,
         scheduled_auto_kill_enabled: s.scheduled_auto_kill_enabled ?? false,
         scheduled_auto_kill_time: s.scheduled_auto_kill_time ?? '03:00',
@@ -627,6 +628,28 @@ export function SettingsTab() {
                   className="bg-background text-sm font-mono"
                 />
                 <p className="text-[10px] text-muted-foreground">Frequency of Kaggle notebook status queries.</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-foreground">Max Deployments Per Account</Label>
+                <Input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={orchDraft.max_deployments_per_account ?? 1}
+                  onChange={(e) => {
+                    const parsed = parseInt(e.target.value, 10);
+                    setOrchDraft({
+                      ...orchDraft,
+                      max_deployments_per_account: Number.isNaN(parsed) ? 1 : Math.max(1, parsed),
+                    });
+                  }}
+                  className="bg-background text-sm font-mono"
+                  data-testid="input-max-deployments-per-account"
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Maximum concurrent active deployments permitted per Kaggle account (minimum 1).
+                </p>
               </div>
             </div>
 

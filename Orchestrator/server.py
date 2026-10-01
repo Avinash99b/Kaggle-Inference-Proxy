@@ -33,11 +33,11 @@ elif __name__ == "Orchestrator.server":
     sys.modules.setdefault("server", sys.modules["Orchestrator.server"])
 
 try:
-    from Orchestrator.config import WS_CLOSE_POLICY_VIOLATION
+    from Orchestrator.config import WS_CLOSE_POLICY_VIOLATION, is_active_deployment_status
     from Orchestrator.worker_pool import Orchestrator
     from Orchestrator.accounts import account_to_safe_dict, mask_secret
 except (ImportError, ValueError):
-    from config import WS_CLOSE_POLICY_VIOLATION  # type: ignore
+    from config import WS_CLOSE_POLICY_VIOLATION, is_active_deployment_status  # type: ignore
     from worker_pool import Orchestrator  # type: ignore
     from accounts import account_to_safe_dict, mask_secret  # type: ignore
 
@@ -146,23 +146,7 @@ async def list_accounts():
 
     return {
         "accounts": [
-            {
-                "account_id": a.username,
-                "username": a.username,
-                "kaggle_username": a.username,
-                "has_api_token": bool(a.kaggle_api_token),
-                "gpu_quota_total_seconds": a.gpu_quota_total_seconds,
-                "gpu_quota_used_seconds": a.gpu_quota_used_seconds,
-                "gpu_quota_remaining_seconds": a.gpu_quota_remaining_seconds,
-                "gpu_quota_refresh_time": a.gpu_quota_refresh_time,
-                "last_quota_update": a.last_quota_update,
-                "has_deployment": a.deployment is not None and getattr(a.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error"),
-                "deployment_id": a.deployment.deployment_id if (a.deployment and getattr(a.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")) else None,
-                "session_status": a.session_status,
-                "session_last_verified": a.session_last_verified,
-                "session_next_reauth_after": a.session_next_reauth_after,
-                "session_last_auth_failure": a.session_last_auth_failure,
-            }
+            account_to_safe_dict(a, orchestrator=orch)
             for a in accounts_list
         ]
     }
@@ -377,7 +361,7 @@ async def get_orchestrator_accounts():
     """List all accounts with masked secrets."""
     orch = get_orchestrator()
     return {
-        "accounts": [account_to_safe_dict(a) for a in orch.accounts.values()]
+        "accounts": [account_to_safe_dict(a, orchestrator=orch) for a in orch.accounts.values()]
     }
 
 
@@ -387,7 +371,7 @@ async def create_orchestrator_account(body: dict):
     acc = await orch.add_account(body)
     return {
         "status": "created",
-        "account": account_to_safe_dict(acc),
+        "account": account_to_safe_dict(acc, orchestrator=orch),
     }
 
 
@@ -397,7 +381,7 @@ async def update_orchestrator_account(account_id: str, body: dict):
     acc = await orch.update_account(account_id, body)
     return {
         "status": "updated",
-        "account": account_to_safe_dict(acc),
+        "account": account_to_safe_dict(acc, orchestrator=orch),
     }
 
 
@@ -617,26 +601,7 @@ async def health():
 async def dashboard_json():
     """Dashboard endpoint - returns deployment status JSON."""
     orch = get_orchestrator()
-    accounts_data = []
-    for a in orch.accounts.values():
-        has_active = a.deployment is not None and getattr(a.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
-        accounts_data.append({
-            "account_id": a.account_id,
-            "username": a.username,
-            "kaggle_username": a.kaggle_username,
-            "has_api_token": bool(a.kaggle_api_token),
-            "gpu_quota_total_seconds": a.gpu_quota_total_seconds,
-            "gpu_quota_used_seconds": a.gpu_quota_used_seconds,
-            "gpu_quota_remaining_seconds": a.gpu_quota_remaining_seconds,
-            "gpu_quota_refresh_time": a.gpu_quota_refresh_time,
-            "last_quota_update": a.last_quota_update,
-            "has_deployment": has_active,
-            "deployment_id": a.deployment.deployment_id if (a.deployment and has_active) else None,
-            "session_status": a.session_status,
-            "session_last_verified": a.session_last_verified,
-            "session_next_reauth_after": a.session_next_reauth_after,
-            "session_last_auth_failure": a.session_last_auth_failure,
-        })
+    accounts_data = [account_to_safe_dict(a, orchestrator=orch) for a in orch.accounts.values()]
 
     deployments_data = []
     for d in orch.deployments.values():
@@ -720,7 +685,7 @@ async def get_workers_count():
     """Get count and status distribution of active/total workers."""
     orch = get_orchestrator()
     total_workers = len(orch.accounts)
-    active_deployments = [d for d in orch.deployments.values() if d.notebook_status in ("running", "creating", "created", "idle")]
+    active_deployments = [d for d in orch.deployments.values() if is_active_deployment_status(d.notebook_status)]
     running_workers = [d for d in active_deployments if d.notebook_status == "running"]
     idle_workers = [d for d in active_deployments if d.notebook_status == "idle"]
 
@@ -758,7 +723,7 @@ async def set_workers_count(body: dict):
     deploy_config = body.get("config")
     mmproj_file = body.get("mmproj_file")
 
-    active_deployments = [d for d in orch.deployments.values() if d.notebook_status not in ("stopped", "completed", "error")]
+    active_deployments = [d for d in orch.deployments.values() if is_active_deployment_status(d.notebook_status)]
     current_count = len(active_deployments)
 
     created_deployments = []
@@ -773,25 +738,29 @@ async def set_workers_count(body: dict):
         needed = desired_count - current_count
         available_accounts = [
             acc for acc in orch.accounts.values()
-            if (acc.deployment is None or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"))
+            if getattr(acc, "enabled", True)
             and acc.kaggle_api_token
+            and orch.account_has_capacity(acc.username)
         ]
         available_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
 
-        for acc in available_accounts[:needed]:
-            try:
-                dep = await orch.create_deployment(
-                    account_id=acc.username,
-                    model_repo=model_repo,
-                    model_file=model_file,
-                    model_name=model_name,
-                    estimated_hours=estimated_hours,
-                    config=deploy_config,
-                    mmproj_file=mmproj_file,
-                )
-                created_deployments.append(dep.deployment_id)
-            except Exception as e:
-                logger.error(f"Failed to deploy worker on {acc.username} during scale-up: {e}")
+        for acc in available_accounts:
+            while needed > 0 and orch.account_has_capacity(acc.username):
+                try:
+                    dep = await orch.create_deployment(
+                        account_id=acc.username,
+                        model_repo=model_repo,
+                        model_file=model_file,
+                        model_name=model_name,
+                        estimated_hours=estimated_hours,
+                        config=deploy_config,
+                        mmproj_file=mmproj_file,
+                    )
+                    created_deployments.append(dep.deployment_id)
+                    needed -= 1
+                except Exception as e:
+                    logger.error(f"Failed to deploy worker on {acc.username} during scale-up: {e}")
+                    break
 
     elif desired_count < current_count:
         to_remove = current_count - desired_count

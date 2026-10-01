@@ -295,6 +295,24 @@ function ModelFilePicker({
   );
 }
 
+function isAccountAtCapacity(acc: any): boolean {
+  if (!acc) return false;
+  if (typeof acc.at_capacity === 'boolean') return acc.at_capacity;
+  const current = typeof acc.active_deployment_count === 'number'
+    ? acc.active_deployment_count
+    : (acc.has_deployment ? 1 : 0);
+  const max = typeof acc.max_deployments === 'number' ? acc.max_deployments : 1;
+  return current >= max;
+}
+
+function getAccountDeploymentLabel(acc: any): string {
+  const current = typeof acc.active_deployment_count === 'number'
+    ? acc.active_deployment_count
+    : (acc.has_deployment ? 1 : 0);
+  const max = typeof acc.max_deployments === 'number' ? acc.max_deployments : 1;
+  return `${current}/${max} deployments`;
+}
+
 // ---------------------------------------------------------------------------
 // DeployModal
 // ---------------------------------------------------------------------------
@@ -350,13 +368,33 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   const { invalidateAll } = useQueryInvalidation();
   const createDeployment = useCreateDeployment();
 
+  const isInitializedRef = useRef(false);
+  const lastDeploymentIdRef = useRef<string | null>(null);
+
   // Populate or reset state when modal opens
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      isInitializedRef.current = false;
+      lastDeploymentIdRef.current = null;
+      return;
+    }
+
+    const currentDepId = initialDeployment?.deployment_id || null;
+    if (isInitializedRef.current && lastDeploymentIdRef.current === currentDepId) {
+      return;
+    }
+    isInitializedRef.current = true;
+    lastDeploymentIdRef.current = currentDepId;
 
     if (initialDeployment) {
-      const targetAcc = initialDeployment.account_id || accountId || accounts[0]?.username || '';
-      setSelectedAccountId(targetAcc);
+      const targetAcc = initialDeployment.account_id || accountId || '';
+      const matched = accounts.find((a) => a.username === targetAcc);
+      if (matched && !isAccountAtCapacity(matched)) {
+        setSelectedAccountId(targetAcc);
+      } else {
+        const firstAvailable = accounts.find((a) => !isAccountAtCapacity(a));
+        setSelectedAccountId(firstAvailable?.username || targetAcc || accounts[0]?.username || '');
+      }
 
       const type = (initialDeployment.workload_type as WorkloadTab) || 'model';
       setActiveTab(type);
@@ -395,16 +433,54 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         : 1;
       setHours(String(h));
     } else {
-      setSelectedAccountId(accountId || accounts[0]?.username || '');
+      const preferred = accounts.find((a) => a.username === accountId);
+      if (preferred && !isAccountAtCapacity(preferred)) {
+        setSelectedAccountId(preferred.username);
+      } else {
+        const firstAvailable = accounts.find((a) => !isAccountAtCapacity(a));
+        setSelectedAccountId(firstAvailable?.username || accountId || accounts[0]?.username || '');
+      }
+      setRepo('');
+      setDebouncedRepo('');
+      setModelFile('');
+      setMmprojFile('');
+      setModelName('');
+      setLlamaConfig(DEFAULT_LLAMA_CONFIG);
+      setScriptSource("print('Hello from Kaggle Workload!')\n");
+      setScriptName('my-python-task');
+      setScriptRequirements('');
+      setScriptEnvVars('');
+      setNotebookJson(null);
+      setNotebookFileName('');
+      setNotebookName('my-notebook-task');
+      setNotebookRequirements('');
+      setNotebookEnvVars('');
       setEnableGpu(true);
       setIsPersistent(false);
       setKeepAlive(false);
       setRotationStrategy('drain');
       setHours('1');
     }
-  }, [isOpen, initialDeployment, accountId, accounts]);
+  }, [isOpen, initialDeployment, accountId]);
+
+  // Handle accounts loading asynchronously after modal opens, without resetting form state
+  useEffect(() => {
+    if (!isOpen || accounts.length === 0) return;
+    setSelectedAccountId((prev) => {
+      if (prev && accounts.some((a) => a.username === prev)) {
+        return prev;
+      }
+      const preferred = accountId && accounts.find((a) => a.username === accountId);
+      if (preferred && !isAccountAtCapacity(preferred)) {
+        return preferred.username;
+      }
+      const firstAvailable = accounts.find((a) => !isAccountAtCapacity(a));
+      return firstAvailable?.username || accounts[0]?.username || '';
+    });
+  }, [isOpen, accounts, accountId]);
 
   const selectedAccount = accounts.find((a) => a.username === selectedAccountId) || accounts[0];
+  const isSelectedAccountFull = Boolean(selectedAccount && isAccountAtCapacity(selectedAccount));
   const remainingSeconds = selectedAccount?.gpu_quota_remaining_seconds || 0;
 
   useEffect(() => {
@@ -591,6 +667,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   const isSubmitDisabled =
     createDeployment.isPending ||
     !selectedAccountId ||
+    isSelectedAccountFull ||
     (activeTab === 'model' && (!modelFile || !repo)) ||
     (activeTab === 'script' && !scriptSource.trim()) ||
     (activeTab === 'notebook' && !notebookJson);
@@ -629,13 +706,24 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
             value={selectedAccountId}
             onChange={(e) => setSelectedAccountId(e.target.value)}
             className="w-full h-9 rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
+            data-testid="select-target-account"
           >
-            {accounts.map((acc) => (
-              <option key={acc.username} value={acc.username}>
-                {acc.username} — {(acc.gpu_quota_remaining_seconds / 3600).toFixed(1)}h GPU remaining
-              </option>
-            ))}
+            {accounts.map((acc: any) => {
+              const label = getAccountDeploymentLabel(acc);
+              const full = isAccountAtCapacity(acc);
+              return (
+                <option key={acc.username} value={acc.username} disabled={full}>
+                  {acc.username} — {label} — {(acc.gpu_quota_remaining_seconds / 3600).toFixed(1)}h GPU remaining{full ? ' (Full)' : ''}
+                </option>
+              );
+            })}
           </select>
+          {isSelectedAccountFull && (
+            <p className="text-[11px] text-destructive flex items-center gap-1 font-mono mt-1">
+              <AlertCircle className="w-3 h-3 shrink-0" />
+              Account has reached its deployment limit ({getAccountDeploymentLabel(selectedAccount)}). Choose another account or increase the limit in Settings.
+            </p>
+          )}
         </div>
 
         {/* Workload Type Switcher */}

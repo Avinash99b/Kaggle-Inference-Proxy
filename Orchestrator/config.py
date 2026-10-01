@@ -75,6 +75,52 @@ VALID_WORKLOAD_TYPES = {
     WORKLOAD_TYPE_NOTEBOOK,
 }
 
+# Statuses that mean a deployment no longer occupies capacity on its account.
+# Anything NOT in this set is considered active (creating/created/running/idle/
+# unknown transitional states).
+TERMINAL_DEPLOYMENT_STATUSES = frozenset({"stopped", "completed", "complete", "error"})
+
+# Default number of concurrent active deployments allowed per Kaggle account.
+# 1 preserves the historical single-deployment-per-account behavior.
+DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT = 1
+
+
+def is_active_deployment_status(status: Any) -> bool:
+    """True when `status` represents an active (capacity-occupying) deployment."""
+    if status is None:
+        return True
+    return str(status) not in TERMINAL_DEPLOYMENT_STATUSES
+
+
+def is_terminal_deployment_status(status: Any) -> bool:
+    return not is_active_deployment_status(status)
+
+
+def coerce_max_deployments_per_account(value: Any, default: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT) -> int:
+    """Coerce a persisted/API value to a valid capacity (integer >= 1).
+
+    Malformed values (None, "", non-numeric, < 1) fall back to `default` so a
+    corrupt persisted setting can never disable deployments or crash startup.
+    """
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value >= 1 else default
+    if isinstance(value, float):
+        if value >= 1 and value.is_integer():
+            return int(value)
+        return default
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            parsed = int(text)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed >= 1 else default
+    return default
+
 ROTATION_STRATEGY_DRAIN = "drain"
 ROTATION_STRATEGY_STOP_THEN_START = "stop_then_start"
 VALID_ROTATION_STRATEGIES = {
@@ -297,7 +343,15 @@ class AccountState:
     gpu_quota_remaining_seconds: int = 0
     gpu_quota_refresh_time: str = ""
     last_quota_update: float = 0
+    # ``deployment`` is retained for backward compatibility as the *primary*
+    # active deployment pointer. It is NOT authoritative for capacity maths;
+    # the Orchestrator's deployments registry (keyed by account + active
+    # status) is the source of truth. See Orchestrator.active_deployments_for_account.
     deployment: Optional[DeploymentState] = None
+    # All currently-active deployment ids for this account. Maintained by the
+    # Orchestrator from the deployments registry; persisted for convenience and
+    # used to derive active_deployment_id compatibility.
+    active_deployment_ids: List[str] = field(default_factory=list)
     session_status: str = "unknown"  # "ok" | "SESSION_EXPIRED" | "unknown"
     session_last_verified: Optional[str] = None
     session_next_reauth_after: Optional[str] = None
@@ -314,6 +368,7 @@ class AccountState:
         gpu_quota_refresh_time: str = "",
         last_quota_update: float = 0,
         deployment: Optional[DeploymentState] = None,
+        active_deployment_ids: Optional[List[str]] = None,
         session_status: str = "unknown",
         session_last_verified: Optional[str] = None,
         session_next_reauth_after: Optional[str] = None,
@@ -332,11 +387,33 @@ class AccountState:
         self.gpu_quota_refresh_time = gpu_quota_refresh_time
         self.last_quota_update = last_quota_update
         self.deployment = deployment
+        # Legacy state may carry only ``deployment``; seed the id list from it.
+        ids = list(active_deployment_ids) if active_deployment_ids else []
+        if deployment is not None and getattr(deployment, "deployment_id", None):
+            if deployment.deployment_id not in ids and is_active_deployment_status(
+                getattr(deployment, "notebook_status", None)
+            ):
+                ids.append(deployment.deployment_id)
+        self.active_deployment_ids = ids
         self.session_status = session_status
         self.session_last_verified = session_last_verified
         self.session_next_reauth_after = session_next_reauth_after
         self.session_last_auth_failure = session_last_auth_failure
         self.enabled = enabled
+
+    @property
+    def active_deployment_id(self) -> Optional[str]:
+        """Compatibility accessor: primary active deployment id (or None)."""
+        if self.deployment is not None and getattr(self.deployment, "deployment_id", None):
+            return self.deployment.deployment_id
+        return self.active_deployment_ids[0] if self.active_deployment_ids else None
+
+    def has_active_deployment(self) -> bool:
+        if self.active_deployment_ids:
+            return True
+        return self.deployment is not None and is_active_deployment_status(
+            getattr(self.deployment, "notebook_status", None)
+        )
 
     @property
     def account_id(self) -> str:
@@ -385,6 +462,7 @@ class OrchestratorRuntimeSettings:
     scheduled_auto_kill_enabled: bool = False
     scheduled_auto_kill_time: str = "03:00"
     session_limit_hours: float = 11.0
+    max_deployments_per_account: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT
     logging_level: str = "INFO"
 
 
@@ -416,6 +494,7 @@ class OrchestratorConfig:
     scheduled_auto_kill_enabled: bool = False
     scheduled_auto_kill_time: str = "03:00"
     session_limit_hours: float = 11.0
+    max_deployments_per_account: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT
     logging_level: str = "INFO"
 
 
@@ -520,6 +599,9 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
             scheduled_auto_kill_enabled=bool(config_dict.get("scheduled_auto_kill_enabled", False)),
             scheduled_auto_kill_time=str(config_dict.get("scheduled_auto_kill_time", "03:00")),
             session_limit_hours=float(config_dict.get("session_limit_hours", 11.0)),
+            max_deployments_per_account=coerce_max_deployments_per_account(
+                config_dict.get("max_deployments_per_account")
+            ),
             logging_level=str(config_dict.get("logging_level", "INFO")),
         )
     except HTTPException:

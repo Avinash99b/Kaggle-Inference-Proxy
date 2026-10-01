@@ -24,12 +24,24 @@ export const HealthCheckResponse = zod.object({
 export const ListAccountsResponse = zod.object({
   "accounts": zod.array(zod.object({
   "username": zod.string(),
+  "account_id": zod.string().optional(),
+  "kaggle_username": zod.string().optional(),
+  "has_api_token": zod.boolean().optional(),
+  "kaggle_token_configured": zod.boolean().optional(),
+  "masked_kaggle_api_token": zod.string().optional(),
+  "enabled": zod.boolean().optional(),
   "gpu_quota_total_seconds": zod.number(),
   "gpu_quota_used_seconds": zod.number(),
   "gpu_quota_remaining_seconds": zod.number(),
   "gpu_quota_refresh_time": zod.string(),
   "last_quota_update": zod.number(),
   "has_deployment": zod.boolean(),
+  "active_deployment_count": zod.number().optional().describe('Number of currently active deployments on this account.'),
+  "max_deployments": zod.number().optional().describe('Maximum concurrent active deployments allowed on this account.'),
+  "at_capacity": zod.boolean().optional().describe('True when active_deployment_count >= max_deployments.'),
+  "deployment_id": zod.string().nullish(),
+  "active_deployment_id": zod.string().nullish(),
+  "active_deployment_ids": zod.array(zod.string()).optional(),
   "session_status": zod.string().optional(),
   "session_last_verified": zod.string().nullish(),
   "session_next_reauth_after": zod.string().nullish(),
@@ -188,7 +200,12 @@ export const GetOrchestratorSettingsResponse = zod.record(zod.string(), zod.unkn
 /**
  * @summary Update orchestrator runtime settings
  */
-export const UpdateOrchestratorSettingsBody = zod.record(zod.string(), zod.unknown())
+
+
+
+export const UpdateOrchestratorSettingsBody = zod.object({
+  "max_deployments_per_account": zod.number().min(1).optional().describe('Maximum concurrent active deployments allowed per Kaggle account (minimum 1).')
+})
 
 export const UpdateOrchestratorSettingsResponse = zod.record(zod.string(), zod.unknown())
 

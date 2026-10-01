@@ -8,12 +8,29 @@
 
 export interface Account {
   username: string;
+  account_id?: string;
+  kaggle_username?: string;
+  has_api_token?: boolean;
+  kaggle_token_configured?: boolean;
+  masked_kaggle_api_token?: string;
+  enabled?: boolean;
   gpu_quota_total_seconds: number;
   gpu_quota_used_seconds: number;
   gpu_quota_remaining_seconds: number;
   gpu_quota_refresh_time: string;
   last_quota_update: number;
   has_deployment: boolean;
+  /** Number of currently active deployments on this account. */
+  active_deployment_count?: number;
+  /** Maximum concurrent active deployments allowed on this account. */
+  max_deployments?: number;
+  /** True when active_deployment_count >= max_deployments. */
+  at_capacity?: boolean;
+  /** @nullable */
+  deployment_id?: string | null;
+  /** @nullable */
+  active_deployment_id?: string | null;
+  active_deployment_ids?: string[];
   session_status?: string;
   /** @nullable */
   session_last_verified?: string | null;

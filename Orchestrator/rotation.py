@@ -31,6 +31,8 @@ try:
         ROTATION_STRATEGY_DRAIN,
         ROTATION_STRATEGY_STOP_THEN_START,
         WORKLOAD_TYPE_MODEL,
+        is_active_deployment_status,
+        is_terminal_deployment_status,
     )
 except (ImportError, ValueError):
     from config import (  # type: ignore
@@ -42,6 +44,8 @@ except (ImportError, ValueError):
         ROTATION_STRATEGY_DRAIN,
         ROTATION_STRATEGY_STOP_THEN_START,
         WORKLOAD_TYPE_MODEL,
+        is_active_deployment_status,
+        is_terminal_deployment_status,
     )
 
 logger = logging.getLogger(__name__)
@@ -96,7 +100,7 @@ class SessionLifetimeCalculator:
         if not getattr(deployment, "is_persistent", False):
             return False
 
-        if deployment.notebook_status not in ("running", "created", "creating", "idle"):
+        if not is_active_deployment_status(deployment.notebook_status):
             return False
 
         active_rotating_states = {
@@ -170,30 +174,28 @@ class SessionRotationCoordinator:
         excluded_account_ids: Optional[Set[str]] = None,
         estimated_hours: int = 1,
         enable_gpu: bool = True,
+        exclude_deployment_ids: Optional[Set[str]] = None,
     ) -> Optional[AccountState]:
         """
         Selects the optimal target account for replacement session.
         Prefers accounts with the highest remaining quota, valid API token,
-        and no conflicting active deployments.
+        and sufficient capacity under max_deployments_per_account.
         """
         excluded = set(excluded_account_ids or [])
         quota_needed = estimated_hours * 3600
 
-        # Candidate pool: accounts with API tokens, sufficient quota (if GPU enabled), and not excluded
+        # Candidate pool: accounts with API tokens, sufficient quota (if GPU enabled), not excluded, and with capacity
         candidates = [
             acc for acc in orchestrator.accounts.values()
             if acc.username not in excluded
             and acc.kaggle_api_token
             and getattr(acc, "enabled", True)
             and (not enable_gpu or acc.gpu_quota_remaining_seconds >= quota_needed)
-            and (
-                acc.deployment is None
-                or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error")
-            )
+            and orchestrator.account_has_capacity(acc.username, exclude_deployment_ids=exclude_deployment_ids)
         ]
 
         if not candidates:
-            # Fallback: if multi-account candidates are unavailable, check if current account is eligible
+            # Fallback: if multi-account candidates are unavailable, check if current account is eligible and has capacity
             if (
                 current_account_id not in excluded
                 and current_account_id in orchestrator.accounts
@@ -203,6 +205,7 @@ class SessionRotationCoordinator:
                     curr_acc.kaggle_api_token
                     and getattr(curr_acc, "enabled", True)
                     and (not enable_gpu or curr_acc.gpu_quota_remaining_seconds >= quota_needed)
+                    and orchestrator.account_has_capacity(current_account_id, exclude_deployment_ids=exclude_deployment_ids)
                 ):
                     return curr_acc
             return None
@@ -281,6 +284,8 @@ class SessionRotationCoordinator:
         failed_accounts = set(deployment.failed_account_ids or [])
         failed_accounts.add(deployment.username)  # Prefer alternate account for blue-green
         is_gpu = getattr(deployment, "enable_gpu", True)
+        strategy = getattr(deployment, "rotation_strategy", ROTATION_STRATEGY_DRAIN)
+        exclude_dep_ids = {deployment.deployment_id} if strategy == ROTATION_STRATEGY_STOP_THEN_START else None
 
         candidate_acc = self.select_candidate_account(
             orchestrator=orchestrator,
@@ -288,6 +293,7 @@ class SessionRotationCoordinator:
             excluded_account_ids=failed_accounts,
             estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
             enable_gpu=is_gpu,
+            exclude_deployment_ids=exclude_dep_ids,
         )
 
         if candidate_acc is None:
@@ -298,6 +304,7 @@ class SessionRotationCoordinator:
                 excluded_account_ids=set(deployment.failed_account_ids or []),
                 estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
                 enable_gpu=is_gpu,
+                exclude_deployment_ids=exclude_dep_ids,
             )
 
         if candidate_acc is None:
@@ -485,7 +492,7 @@ class SessionRotationCoordinator:
         draining_elapsed = time.time() - (deployment.draining_since or time.time())
         drain_limit = deployment.drain_timeout_seconds or DEFAULT_DRAIN_TIMEOUT_SECONDS
 
-        if draining_elapsed >= drain_limit or deployment.notebook_status in ("stopped", "completed", "error"):
+        if draining_elapsed >= drain_limit or is_terminal_deployment_status(deployment.notebook_status):
             logger.info(
                 f"[PERSISTENT_ROTATION] Draining complete for {deployment.deployment_id} "
                 f"({draining_elapsed:.1f}s elapsed). Retiring session..."

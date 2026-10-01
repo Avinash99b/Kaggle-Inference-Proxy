@@ -23,10 +23,18 @@ elif __name__ == "Orchestrator.accounts":
     sys.modules.setdefault("accounts", sys.modules["Orchestrator.accounts"])
 
 try:
-    from Orchestrator.config import AccountState, DeploymentState
+    from Orchestrator.config import (
+        AccountState,
+        DeploymentState,
+        is_active_deployment_status,
+    )
     from Orchestrator.state import RedisStore
 except (ImportError, ValueError):
-    from config import AccountState, DeploymentState  # type: ignore
+    from config import (  # type: ignore
+        AccountState,
+        DeploymentState,
+        is_active_deployment_status,
+    )
     from state import RedisStore  # type: ignore
 
 logger = logging.getLogger(__name__)
@@ -41,16 +49,43 @@ def mask_secret(secret: Optional[str], show_prefix: int = 5, show_suffix: int = 
     return f"{secret[:show_prefix]}••••{secret[-show_suffix:]}"
 
 
-def account_to_safe_dict(account: AccountState) -> dict:
+def account_to_safe_dict(
+    account: AccountState,
+    orchestrator: Optional[Any] = None,
+    max_deployments: Optional[int] = None,
+) -> dict:
     """
     Converts an AccountState to a safe dictionary suitable for client responses.
     Never exposes raw API tokens.
+    Exposes active_deployment_count, max_deployments, and at_capacity.
     """
     has_token = bool(account.kaggle_api_token and account.kaggle_api_token.strip())
-    has_active = account.deployment is not None and getattr(account.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
+
+    if orchestrator is not None:
+        snap = orchestrator.account_capacity_snapshot(account.username)
+        active_count = snap["active_deployment_count"]
+        max_limit = snap["max_deployments"]
+        at_capacity = snap["at_capacity"]
+        active_deps = orchestrator.active_deployments_for_account(account.username)
+        active_ids = [d.deployment_id for d in active_deps]
+        primary_id = active_ids[0] if active_ids else None
+    else:
+        active_ids = list(getattr(account, "active_deployment_ids", []))
+        if not active_ids and account.deployment is not None:
+            if is_active_deployment_status(getattr(account.deployment, "notebook_status", None)):
+                active_ids = [account.deployment.deployment_id]
+        active_count = len(active_ids)
+        max_limit = max_deployments if max_deployments is not None else 1
+        at_capacity = active_count >= max_limit
+        primary_id = account.active_deployment_id
+
+    has_active = active_count > 0
 
     return {
         "username": account.username,
+        "account_id": account.username,
+        "kaggle_username": account.username,
+        "has_api_token": has_token,
         "kaggle_token_configured": has_token,
         "masked_kaggle_api_token": mask_secret(account.kaggle_api_token, 5, 4) if has_token else "",
         "enabled": getattr(account, "enabled", True),
@@ -64,6 +99,12 @@ def account_to_safe_dict(account: AccountState) -> dict:
         "session_next_reauth_after": getattr(account, "session_next_reauth_after", None),
         "session_last_auth_failure": getattr(account, "session_last_auth_failure", None),
         "has_deployment": has_active,
+        "deployment_id": primary_id,
+        "active_deployment_id": primary_id,
+        "active_deployment_count": active_count,
+        "max_deployments": max_limit,
+        "at_capacity": at_capacity,
+        "active_deployment_ids": active_ids,
     }
 
 
@@ -213,7 +254,8 @@ class AccountRepository:
                     gpu_quota_remaining_seconds=existing.gpu_quota_remaining_seconds if existing else 0,
                     gpu_quota_refresh_time=existing.gpu_quota_refresh_time if existing else "",
                     last_quota_update=existing.last_quota_update if existing else 0,
-                    deployment=existing.deployment if (existing and existing.deployment and getattr(existing.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")) else None,
+                    deployment=existing.deployment if (existing and existing.deployment and is_active_deployment_status(getattr(existing.deployment, "notebook_status", None))) else None,
+                    active_deployment_ids=list(existing.active_deployment_ids) if existing else None,
                     session_status=existing.session_status if existing else "unknown",
                     session_last_verified=existing.session_last_verified if existing else None,
                     session_next_reauth_after=existing.session_next_reauth_after if existing else None,
@@ -329,7 +371,8 @@ class AccountRepository:
         # Check if account has an active deployment
         if current_deployments:
             for dep in current_deployments.values():
-                if getattr(dep, "username", getattr(dep, "account_id", None)) == username and dep.notebook_status in ("running", "created", "creating", "idle"):
+                dep_account = getattr(dep, "account_id", None) or getattr(dep, "username", None)
+                if dep_account == username and is_active_deployment_status(getattr(dep, "notebook_status", None)):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=f"Cannot delete account '{username}' while deployment '{dep.deployment_id}' is active. Stop the deployment first."

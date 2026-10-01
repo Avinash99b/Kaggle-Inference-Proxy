@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set
 import uuid
@@ -46,6 +47,11 @@ try:
         VALID_WORKLOAD_TYPES,
         ROTATION_STRATEGY_DRAIN,
         DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT,
+        TERMINAL_DEPLOYMENT_STATUSES,
+        coerce_max_deployments_per_account,
+        is_active_deployment_status,
+        is_terminal_deployment_status,
     )
     from Orchestrator.accounts import (
         AccountRepository,
@@ -74,6 +80,11 @@ except (ImportError, ValueError):
         VALID_WORKLOAD_TYPES,
         ROTATION_STRATEGY_DRAIN,
         DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT,
+        TERMINAL_DEPLOYMENT_STATUSES,
+        coerce_max_deployments_per_account,
+        is_active_deployment_status,
+        is_terminal_deployment_status,
     )
     from accounts import (  # type: ignore
         AccountRepository,
@@ -136,9 +147,110 @@ class Orchestrator:
         self.scheduled_auto_kill_enabled: bool = False
         self.scheduled_auto_kill_time: str = "03:00"
         self.last_scheduled_kill_date: Optional[str] = None
+        # Serialises capacity checks + deployment creation so two concurrent
+        # creates cannot both pass the per-account limit check.
+        self._capacity_lock: Optional[asyncio.Lock] = None
+        self._pending_reservations: Dict[str, Set[str]] = {}
+
+    def _get_capacity_lock(self) -> asyncio.Lock:
+        if self._capacity_lock is None:
+            self._capacity_lock = asyncio.Lock()
+        return self._capacity_lock
+
+    # ------------------------------------------------------------------ #
+    # Capacity helpers (authoritative: the deployments registry)
+    # ------------------------------------------------------------------ #
+
+    def max_deployments_per_account(self) -> int:
+        """Configured per-account active deployment limit (always >= 1)."""
+        return coerce_max_deployments_per_account(
+            getattr(self.runtime_settings, "max_deployments_per_account", None)
+        )
+
+    def active_deployments_for_account(
+        self, account_id: str, exclude_deployment_ids: Optional[Set[str]] = None
+    ) -> List[DeploymentState]:
+        """Return every active (capacity-occupying) deployment for `account_id`.
+
+        Derived from the authoritative deployments registry, not from the
+        single-value ``account.deployment`` field, so multiple concurrent
+        deployments are handled correctly. Deployments in
+        ``exclude_deployment_ids`` (e.g. one being drained during rotation) are
+        omitted.
+        """
+        excluded = exclude_deployment_ids or set()
+        result = []
+        for dep in self.deployments.values():
+            if dep.deployment_id in excluded:
+                continue
+            dep_account = getattr(dep, "account_id", None) or getattr(dep, "username", None)
+            if dep_account != account_id:
+                continue
+            if is_active_deployment_status(getattr(dep, "notebook_status", None)):
+                result.append(dep)
+        result.sort(key=lambda d: d.created_at or 0, reverse=True)
+        return result
+
+    def account_has_capacity(
+        self, account_id: str, exclude_deployment_ids: Optional[Set[str]] = None
+    ) -> bool:
+        """True when `account_id` has a free active-deployment slot."""
+        excluded = exclude_deployment_ids or set()
+        active = self.active_deployments_for_account(account_id, excluded)
+        active_ids = {d.deployment_id for d in active}
+        pending_ids = {
+            pid for pid in self._pending_reservations.get(account_id, set())
+            if pid not in excluded and pid not in active_ids
+        }
+        return (len(active_ids) + len(pending_ids)) < self.max_deployments_per_account()
+
+    def account_capacity_snapshot(
+        self, account_id: str, accounted_deployment_id: Optional[str] = None
+    ) -> dict:
+        """Return {active_deployment_count, max_deployments, at_capacity}.
+
+        ``accounted_deployment_id`` is an *additional* deployment id (not yet
+        in the registry, e.g. a replacement being provisioned) that should be
+        counted toward the total.
+        """
+        active = self.active_deployments_for_account(account_id)
+        active_ids = {d.deployment_id for d in active}
+        pending_ids = {
+            pid for pid in self._pending_reservations.get(account_id, set())
+            if pid not in active_ids
+        }
+        all_occupied = active_ids | pending_ids
+        if accounted_deployment_id:
+            all_occupied.add(accounted_deployment_id)
+        count = len(all_occupied)
+        limit = self.max_deployments_per_account()
+        return {
+            "active_deployment_count": count,
+            "max_deployments": limit,
+            "at_capacity": count >= limit,
+        }
+
+    def _refresh_account_deployment_ids(self, account: AccountState) -> None:
+        """Recompute account.active_deployment_ids from the registry."""
+        active = self.active_deployments_for_account(account.username)
+        # Consistent ordering: newest active first
+        active.sort(key=lambda d: d.created_at or 0, reverse=True)
+        account.active_deployment_ids = [d.deployment_id for d in active]
+        # Keep the legacy primary pointer coherent (most recent active).
+        if active:
+            account.deployment = active[0]
+        else:
+            account.deployment = None
+
+    def _refresh_all_account_deployment_ids(self) -> None:
+        for account in self.accounts.values():
+            self._refresh_account_deployment_ids(account)
 
     def save_state(self):
         """Helper to save orchestrator state including accounts, deployments, and runtime settings."""
+        # Keep per-account active_deployment_ids derived from the registry so
+        # persisted compatibility fields never drift from the source of truth.
+        self._refresh_all_account_deployment_ids()
         self.state.save(
             self.accounts,
             self.deployments,
@@ -213,6 +325,7 @@ class Orchestrator:
                 "enable_tpu": self.runtime_settings.enable_tpu,
                 "deployment_status_check_interval_seconds": self.runtime_settings.deployment_status_check_interval_seconds,
                 "deployment_reconcile_interval_seconds": self.runtime_settings.deployment_reconcile_interval_seconds,
+                "max_deployments_per_account": self.runtime_settings.max_deployments_per_account,
             },
             "quotas": {
                 "quota_refresh_interval_minutes": self.runtime_settings.quota_refresh_interval_minutes,
@@ -250,16 +363,30 @@ class Orchestrator:
                 flat_updates[k] = v
 
         for k, v in flat_updates.items():
-            if hasattr(self.runtime_settings, k) and v is not None:
-                curr = getattr(self.runtime_settings, k)
-                if isinstance(curr, bool):
-                    setattr(self.runtime_settings, k, bool(v))
-                elif isinstance(curr, int):
-                    setattr(self.runtime_settings, k, int(v))
-                elif isinstance(curr, float):
-                    setattr(self.runtime_settings, k, float(v))
-                else:
-                    setattr(self.runtime_settings, k, str(v))
+            if not hasattr(self.runtime_settings, k) or v is None:
+                continue
+
+            # Capacity limit must be a valid integer >= 1; reject malformed
+            # values with a 400 instead of silently persisting garbage.
+            if k == "max_deployments_per_account":
+                coerced = coerce_max_deployments_per_account(v, default=0)
+                if coerced < 1:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="max_deployments_per_account must be an integer >= 1.",
+                    )
+                self.runtime_settings.max_deployments_per_account = coerced
+                continue
+
+            curr = getattr(self.runtime_settings, k)
+            if isinstance(curr, bool):
+                setattr(self.runtime_settings, k, bool(v))
+            elif isinstance(curr, int):
+                setattr(self.runtime_settings, k, int(v))
+            elif isinstance(curr, float):
+                setattr(self.runtime_settings, k, float(v))
+            else:
+                setattr(self.runtime_settings, k, str(v))
 
         # Hot-reload components
         if "hf_token" in flat_updates:
@@ -412,22 +539,32 @@ class Orchestrator:
                 scheduled_auto_kill_enabled=bool(settings.get("scheduled_auto_kill_enabled", self.config.scheduled_auto_kill_enabled)),
                 scheduled_auto_kill_time=str(settings.get("scheduled_auto_kill_time", self.config.scheduled_auto_kill_time)),
                 session_limit_hours=float(self.config.session_limit_hours),
+                max_deployments_per_account=coerce_max_deployments_per_account(
+                    self.config.max_deployments_per_account
+                ),
                 logging_level=str(self.config.logging_level),
             )
 
             # Apply persisted runtime settings overlay if present
             if persisted_runtime_settings and isinstance(persisted_runtime_settings, dict):
                 for k, v in persisted_runtime_settings.items():
-                    if hasattr(self.runtime_settings, k) and v is not None:
-                        curr = getattr(self.runtime_settings, k)
-                        if isinstance(curr, bool):
-                            setattr(self.runtime_settings, k, bool(v))
-                        elif isinstance(curr, int):
-                            setattr(self.runtime_settings, k, int(v))
-                        elif isinstance(curr, float):
-                            setattr(self.runtime_settings, k, float(v))
-                        else:
-                            setattr(self.runtime_settings, k, str(v))
+                    if not hasattr(self.runtime_settings, k) or v is None:
+                        continue
+                    if k == "max_deployments_per_account":
+                        # Malformed persisted value falls back to the default.
+                        self.runtime_settings.max_deployments_per_account = (
+                            coerce_max_deployments_per_account(v)
+                        )
+                        continue
+                    curr = getattr(self.runtime_settings, k)
+                    if isinstance(curr, bool):
+                        setattr(self.runtime_settings, k, bool(v))
+                    elif isinstance(curr, int):
+                        setattr(self.runtime_settings, k, int(v))
+                    elif isinstance(curr, float):
+                        setattr(self.runtime_settings, k, float(v))
+                    else:
+                        setattr(self.runtime_settings, k, str(v))
 
             self.scheduled_auto_kill_enabled = self.runtime_settings.scheduled_auto_kill_enabled
             self.scheduled_auto_kill_time = self.runtime_settings.scheduled_auto_kill_time
@@ -491,14 +628,11 @@ class Orchestrator:
                                 dep_data["notebook_status"] = _normalize_status(dep_data["notebook_status"])
                             deployment = DeploymentState(**dep_data)
                             self.deployments[dep_id] = deployment
-                            acc_id = deployment.account_id
-                            if acc_id in self.accounts:
-                                if deployment.notebook_status not in ("stopped", "completed", "error"):
-                                    self.accounts[acc_id].deployment = deployment
-                                else:
-                                    self.accounts[acc_id].deployment = None
                         except Exception as e:
                             logger.warning(f"Failed to load deployment {dep_id} from Redis: {e}")
+                    # Re-derive per-account active deployment tracking from the
+                    # authoritative registry (handles legacy single-pointer state).
+                    self._refresh_all_account_deployment_ids()
                     logger.info(f"Loaded {len(self.deployments)} deployment(s) from Redis.")
 
             logger.info("Starting background tasks (lazy quota refresh, status check, reconciliation)...")
@@ -536,18 +670,22 @@ class Orchestrator:
         except Exception as e:
             logger.warning(f"Error during RedisStore shutdown: {e}")
 
-    async def _reconcile_account_deployment(self, account: AccountState) -> Optional[str]:
+    async def _reconcile_account_deployment(self, account: AccountState) -> List[str]:
         """
-        Single-account version of the startup reconciliation logic:
-        lists `account`'s live Kaggle kernels, finds the orchestrator-owned kernel
-        and reconciles local state with Kaggle.
+        Reconciles EVERY orchestrator-owned Kaggle kernel for `account` against
+        local state (an account may now host multiple concurrent deployments).
+
+        Returns the list of active deployment ids for the account. Local
+        deployment records for this account whose kernels are no longer present
+        on Kaggle are removed. Errors leave existing local state untouched.
         """
         if not account.kaggle_api_token:
             logger.info(
                 f"Skipping reconciliation for account {account.username}: "
                 f"no kaggle_api_token configured."
             )
-            return account.deployment.deployment_id if account.deployment else None
+            self._refresh_account_deployment_ids(account)
+            return list(account.active_deployment_ids)
 
         try:
             notebooks = await self.kaggle.list_notebooks(account)
@@ -556,7 +694,8 @@ class Orchestrator:
                 f"Reconciliation: failed to list notebooks for account "
                 f"{account.username}: {e}. Leaving existing local state untouched."
             )
-            return account.deployment.deployment_id if account.deployment else None
+            self._refresh_account_deployment_ids(account)
+            return list(account.active_deployment_ids)
 
         matches = []
         for nb in notebooks:
@@ -568,125 +707,100 @@ class Orchestrator:
                 continue
             matches.append((deployment_id, slug, nb))
 
-        if not matches:
-            logger.info(f"Account {account.username} has no active deployments on Kaggle.")
-            if account.deployment:
-                stale_id = account.deployment.deployment_id
-                self.deployments.pop(stale_id, None)
-                account.deployment = None
-                logger.info(
-                    f"Cleared stale local deployment {stale_id} for account "
-                    f"{account.username}: no matching kernel found on Kaggle."
-                )
-            return None
+        matched_ids: Set[str] = set()
+        now = time.time()
+        max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 12.0
+        max_age_seconds = max_age_hours * 3600
 
-        if len(matches) > 1:
-            logger.warning(
-                f"Account {account.username} has {len(matches)} orchestrator "
-                f"notebooks ({[m[1] for m in matches]}); an account should have "
-                f"at most one. Choosing the most recently updated and ignoring "
-                f"the others."
-            )
-
-        deployment_id, slug, nb = max(
-            matches, key=lambda m: (m[2].get("last_run_time") or 0)
-        )
-
-        try:
-            notebook_url = f"https://www.kaggle.com/code/{account.username}/{slug}"
-            kaggle_last_run = nb.get("last_run_time")
-            probe = DeploymentState(
-                deployment_id=deployment_id,
-                account_id=account.username,
-                model_name="",
-                model_repo="",
-                model_file="",
-                notebook_id=slug,
-                notebook_url=notebook_url,
-                notebook_status="unknown",
-                worker_id=account.username,
-                created_at=time.time(),
-                started_at=kaggle_last_run if kaggle_last_run is not None else time.time(),
-            )
-            live_status = await self.kaggle.get_notebook_status(probe, account)
-
-            existing = self.deployments.get(deployment_id) or (
-                account.deployment if account.deployment and account.deployment.deployment_id == deployment_id
-                else None
-            )
-
-            if existing:
-                existing.notebook_id = slug
-                existing.notebook_url = notebook_url
-                existing.notebook_status = live_status
-                existing.account_id = account.username
-                existing.worker_id = existing.worker_id or account.username
-                existing.last_status_check = time.time()
-                if kaggle_last_run is not None:
-                    existing.started_at = kaggle_last_run
-                deployment = existing
-            else:
-                deployment = DeploymentState(
+        for deployment_id, slug, nb in matches:
+            matched_ids.add(deployment_id)
+            try:
+                notebook_url = f"https://www.kaggle.com/code/{account.username}/{slug}"
+                kaggle_last_run = nb.get("last_run_time")
+                probe = DeploymentState(
                     deployment_id=deployment_id,
                     account_id=account.username,
-                    model_name="unknown",
-                    model_repo="unknown",
-                    model_file="unknown",
+                    model_name="",
+                    model_repo="",
+                    model_file="",
                     notebook_id=slug,
                     notebook_url=notebook_url,
-                    notebook_status=live_status,
+                    notebook_status="unknown",
                     worker_id=account.username,
                     created_at=time.time(),
-                    started_at=kaggle_last_run,
-                    error_message=None,
-                    quota_reserved_seconds=0,
+                    started_at=kaggle_last_run if kaggle_last_run is not None else time.time(),
                 )
+                live_status = await self.kaggle.get_notebook_status(probe, account)
 
-            if (
-                account.deployment
-                and account.deployment.deployment_id != deployment_id
-                and account.deployment.deployment_id in self.deployments
-            ):
-                stale_id = account.deployment.deployment_id
-                self.deployments.pop(stale_id, None)
-                logger.info(
-                    f"Cleared stale local deployment {stale_id} for account "
-                    f"{account.username}: superseded by live kernel {slug}."
-                )
-
-            self.deployments[deployment_id] = deployment
-
-            now = time.time()
-            max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 12.0
-            max_age_seconds = max_age_hours * 3600
-            start_ts = (
-                deployment.started_at if deployment.started_at is not None
-                else (kaggle_last_run if kaggle_last_run is not None else deployment.created_at)
-            )
-            if start_ts is not None and (now - start_ts) >= max_age_seconds:
-                if live_status not in ("completed", "complete", "error", "stopped"):
-                    logger.info(
-                        f"Reconciliation: deployment {deployment_id} on {account.username} is {(now - start_ts)/3600:.1f}h old "
-                        f"(>= limit {max_age_hours}h); marking completed/expired."
+                existing = self.deployments.get(deployment_id)
+                if existing:
+                    existing.notebook_id = slug
+                    existing.notebook_url = notebook_url
+                    existing.notebook_status = live_status
+                    existing.account_id = account.username
+                    existing.worker_id = existing.worker_id or account.username
+                    existing.last_status_check = time.time()
+                    if kaggle_last_run is not None:
+                        existing.started_at = kaggle_last_run
+                    deployment = existing
+                else:
+                    deployment = DeploymentState(
+                        deployment_id=deployment_id,
+                        account_id=account.username,
+                        model_name="unknown",
+                        model_repo="unknown",
+                        model_file="unknown",
+                        notebook_id=slug,
+                        notebook_url=notebook_url,
+                        notebook_status=live_status,
+                        worker_id=account.username,
+                        created_at=time.time(),
+                        started_at=kaggle_last_run,
+                        error_message=None,
+                        quota_reserved_seconds=0,
                     )
-                    live_status = "completed"
-                    deployment.notebook_status = "completed"
 
-            if live_status in ("completed", "complete", "error", "stopped"):
-                account.deployment = None
-            else:
-                account.deployment = deployment
+                self.deployments[deployment_id] = deployment
 
-            logger.info(f"Reconciled deployment: {deployment_id} (status={live_status})")
-            return deployment_id
+                start_ts = (
+                    deployment.started_at if deployment.started_at is not None
+                    else (kaggle_last_run if kaggle_last_run is not None else deployment.created_at)
+                )
+                if start_ts is not None and (now - start_ts) >= max_age_seconds:
+                    if is_active_deployment_status(live_status):
+                        logger.info(
+                            f"Reconciliation: deployment {deployment_id} on {account.username} is {(now - start_ts)/3600:.1f}h old "
+                            f"(>= limit {max_age_hours}h); marking completed/expired."
+                        )
+                        deployment.notebook_status = "completed"
 
-        except Exception as e:
-            logger.error(
-                f"Reconciliation: failed to recover deployment for notebook "
-                f"{slug!r} on account {account.username}: {e}. Leaving existing "
-                f"local state untouched."
+                logger.info(f"Reconciled deployment: {deployment_id} (status={deployment.notebook_status})")
+            except Exception as e:
+                logger.error(
+                    f"Reconciliation: failed to recover deployment for notebook "
+                    f"{slug!r} on account {account.username}: {e}. Leaving existing "
+                    f"local state untouched."
+                )
+
+        # Remove local deployments for this account whose kernels vanished.
+        stale_ids = [
+            dep_id
+            for dep_id, dep in list(self.deployments.items())
+            if (getattr(dep, "account_id", None) or getattr(dep, "username", None)) == account.username
+            and dep_id not in matched_ids
+        ]
+        for dep_id in stale_ids:
+            self.deployments.pop(dep_id, None)
+            logger.info(
+                f"Cleared stale local deployment {dep_id} for account "
+                f"{account.username}: no matching kernel found on Kaggle."
             )
-            return account.deployment.deployment_id if account.deployment else None
+
+        if not matches:
+            logger.info(f"Account {account.username} has no active deployments on Kaggle.")
+
+        self._refresh_account_deployment_ids(account)
+        return list(account.active_deployment_ids)
 
     async def discover_existing_deployments(self):
         """Startup reconciliation: rebuilds self.deployments from live Kaggle state."""
@@ -700,29 +814,27 @@ class Orchestrator:
                 return_exceptions=True
             )
             for res in results:
-                if isinstance(res, str) and res:
+                if isinstance(res, (list, set, tuple)):
+                    for dep_id in res:
+                        if dep_id:
+                            confirmed_deployment_ids.add(dep_id)
+                            restored_count += 1
+                elif isinstance(res, str) and res:
                     confirmed_deployment_ids.add(res)
                     restored_count += 1
 
         stale_ids = [
-            dep_id for dep_id in list(self.deployments.keys())
-            if dep_id not in confirmed_deployment_ids
+            dep_id for dep_id, d in list(self.deployments.items())
+            if is_active_deployment_status(getattr(d, "notebook_status", None))
+            and dep_id not in confirmed_deployment_ids
         ]
         for dep_id in stale_ids:
             stale = self.deployments.pop(dep_id, None)
             if stale is not None:
-                account = self.accounts.get(stale.account_id)
-                if account is not None and account.deployment and account.deployment.deployment_id == dep_id:
-                    account.deployment = None
                 logger.info(f"Removed stale deployment: {dep_id}")
                 stale_removed_count += 1
 
-        for account in self.accounts.values():
-            if account.deployment and account.deployment.deployment_id not in confirmed_deployment_ids:
-                account.deployment = None
-            elif account.deployment and getattr(account.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"):
-                account.deployment = None
-
+        self._refresh_all_account_deployment_ids()
         self.rotation_coordinator.recover_in_flight_rotations(self)
 
         logger.info(
@@ -785,7 +897,7 @@ class Orchestrator:
             await asyncio.sleep(5)
             logger.info("Starting lazy quota refresh...")
             await self.refresh_quotas()
-            self.state.save(self.accounts, self.deployments)
+            self.save_state()
         except Exception as e:
             logger.error(f"Lazy quota refresh error: {e}")
 
@@ -814,24 +926,17 @@ class Orchestrator:
 
                 changed = 0
                 for account in self.accounts.values():
-                    old_deployment_id = account.deployment.deployment_id if account.deployment else None
-                    deployment_id = await self._reconcile_account_deployment(account)
-                    if old_deployment_id != deployment_id:
+                    old_ids = set(account.active_deployment_ids)
+                    active_ids = await self._reconcile_account_deployment(account)
+                    if old_ids != set(active_ids):
                         changed += 1
-                        if deployment_id:
-                            logger.info(
-                                f"Reconciled deployment for {account.username}: "
-                                f"{old_deployment_id} -> {deployment_id}"
-                            )
-                        elif old_deployment_id:
-                            logger.info(
-                                f"Reconciled account {account.username}: deployment "
-                                f"{old_deployment_id} is no longer live on Kaggle; "
-                                f"cleared local state (has_deployment=false)."
-                            )
+                        logger.info(
+                            f"Reconciled deployments for {account.username}: "
+                            f"{sorted(old_ids)} -> {sorted(active_ids)}"
+                        )
 
                 if changed:
-                    self.state.save(self.accounts, self.deployments)
+                    self.save_state()
             except Exception as e:
                 logger.error(f"Deployment reconcile loop error: {e}")
 
@@ -845,12 +950,11 @@ class Orchestrator:
             return
 
         cutoff = time.time() - retention_days * 86400
-        finished_statuses = {"stopped", "completed", "error"}
 
         stale_ids = [
             dep_id
             for dep_id, d in self.deployments.items()
-            if d.notebook_status in finished_statuses
+            if is_terminal_deployment_status(d.notebook_status)
             and d.created_at is not None
             and d.created_at < cutoff
         ]
@@ -868,12 +972,8 @@ class Orchestrator:
                 dep_id, deployment.notebook_status, age_days, retention_days,
             )
             account = self.accounts.get(deployment.account_id)
-            if (
-                account is not None
-                and account.deployment is not None
-                and account.deployment.deployment_id == dep_id
-            ):
-                account.deployment = None
+            if account is not None:
+                self._refresh_account_deployment_ids(account)
 
         logger.info(
             "Stale deployment record purge complete: removed %d record(s) older than %.1f days.",
@@ -892,7 +992,7 @@ class Orchestrator:
         expired_ids = [
             d.deployment_id
             for d in self.deployments.values()
-            if d.notebook_status not in ("stopped", "completed", "error")
+            if is_active_deployment_status(d.notebook_status)
             and (
                 (d.started_at is not None and (now - d.started_at) >= max_age_seconds)
                 or (d.created_at is not None and (now - d.created_at) >= max_age_seconds)
@@ -931,7 +1031,7 @@ class Orchestrator:
                 await asyncio.sleep(interval)
 
                 for deployment in list(self.deployments.values()):
-                    if deployment.notebook_status in ["completed", "error", "stopped"]:
+                    if is_terminal_deployment_status(deployment.notebook_status):
                         continue
 
                     old_status = deployment.notebook_status
@@ -944,12 +1044,7 @@ class Orchestrator:
                                    f"{old_status} -> {deployment.notebook_status}")
 
                         if deployment.account_id in self.accounts:
-                            acc = self.accounts[deployment.account_id]
-                            if deployment.notebook_status in ("completed", "complete", "error", "stopped"):
-                                if acc.deployment is not None and (acc.deployment == deployment or acc.deployment.deployment_id == deployment.deployment_id):
-                                    acc.deployment = None
-                            else:
-                                acc.deployment = deployment
+                            self._refresh_account_deployment_ids(self.accounts[deployment.account_id])
 
                         await self.websocket.broadcast({
                             "event": "deployment_status_changed",
@@ -1009,7 +1104,7 @@ class Orchestrator:
             )
 
             for deployment in list(self.deployments.values()):
-                if deployment.notebook_status in ["completed", "error", "stopped"]:
+                if is_terminal_deployment_status(deployment.notebook_status):
                     continue
 
                 if deployment.kill_locked:
@@ -1043,7 +1138,8 @@ class Orchestrator:
             acc for acc in self.accounts.values()
             if acc.username not in previous_failed_accounts
             and acc.kaggle_api_token
-            and (acc.deployment is None or getattr(acc.deployment, "notebook_status", "") in ("stopped", "completed", "complete", "error"))
+            and getattr(acc, "enabled", True)
+            and self.account_has_capacity(acc.username)
         ]
         candidate_accounts.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
 
@@ -1051,11 +1147,8 @@ class Orchestrator:
 
         for candidate_acc in candidate_accounts:
             try:
-                live_dep_id = await self._reconcile_account_deployment(candidate_acc)
-                if (
-                    candidate_acc.deployment is not None
-                    and getattr(candidate_acc.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
-                ):
+                await self._reconcile_account_deployment(candidate_acc)
+                if not self.account_has_capacity(candidate_acc.username):
                     continue
 
                 logger.info(
@@ -1095,8 +1188,8 @@ class Orchestrator:
         if new_deployment is None:
             deployment.notebook_status = "error"
             deployment.error_message = "Idle timeout (>60s) in queue; failover to all candidate accounts failed"
-            if deployment.account_id in self.accounts and self.accounts[deployment.account_id].deployment == deployment:
-                self.accounts[deployment.account_id].deployment = None
+            if deployment.account_id in self.accounts:
+                self._refresh_account_deployment_ids(self.accounts[deployment.account_id])
 
             await self.websocket.broadcast({
                 "event": "deployment_error",
@@ -1212,20 +1305,34 @@ class Orchestrator:
 
         quota_needed = estimated_hours * 3600
 
-        if account.deployment:
+        # Check capacity & reconcile if needed before reserving slot
+        limit = self.max_deployments_per_account()
+        active = self.active_deployments_for_account(account_id)
+        if len(active) >= limit:
             await self._reconcile_account_deployment(account)
-            if (
-                account.deployment
-                and getattr(account.deployment, "notebook_status", "") not in ("stopped", "completed", "complete", "error")
-            ):
+
+        deployment_id = f"dep-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+
+        async with self._get_capacity_lock():
+            active = self.active_deployments_for_account(account_id)
+            active_ids = {d.deployment_id for d in active}
+            pending_ids = {
+                pid for pid in self._pending_reservations.get(account_id, set())
+                if pid not in active_ids
+            }
+            if len(active_ids) + len(pending_ids) >= limit:
+                if limit == 1:
+                    active_id = next(iter(active_ids), account_id)
+                    detail = f"Account already has active deployment: {active_id}"
+                else:
+                    detail = f"Account '{account_id}' has reached maximum deployment capacity ({len(active_ids)}/{limit} active deployments)."
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Account already has active deployment: {account.deployment.deployment_id}"
+                    detail=detail
                 )
+            self._pending_reservations.setdefault(account_id, set()).add(deployment_id)
 
         try:
-            deployment_id = f"dep-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-
             deployment = DeploymentState(
                 deployment_id=deployment_id,
                 account_id=account_id,
@@ -1268,9 +1375,9 @@ class Orchestrator:
             deployment.started_at = kaggle_last_run if kaggle_last_run is not None else time.time()
 
             self.deployments[deployment_id] = deployment
-            account.deployment = deployment
+            self._refresh_account_deployment_ids(account)
 
-            self.state.save(self.accounts, self.deployments)
+            self.save_state()
 
             logger.info(f"Created deployment {deployment_id}: {notebook_url} (type={workload_type})")
 
@@ -1291,6 +1398,9 @@ class Orchestrator:
         except Exception as e:
             logger.error(f"Deployment creation failed: {e}")
             raise HTTPException(status_code=500, detail=f"Deployment failed: {e}")
+        finally:
+            async with self._get_capacity_lock():
+                self._pending_reservations.get(account_id, set()).discard(deployment_id)
 
     async def delete_deployment(self, deployment_id: str):
         """Stop (delete the underlying Kaggle kernel) and remove a deployment from active tracking."""
@@ -1311,12 +1421,13 @@ class Orchestrator:
                 f"verify manually on Kaggle if needed."
             )
 
-        if deployment.account_id in self.accounts:
-            self.accounts[deployment.account_id].deployment = None
-
         deployment.notebook_status = "stopped"
 
-        self.state.save(self.accounts, self.deployments)
+        account = self.accounts.get(deployment.account_id)
+        if account is not None:
+            self._refresh_account_deployment_ids(account)
+
+        self.save_state()
 
         await self.websocket.broadcast({
             "event": "deployment_stopped",
@@ -1346,12 +1457,7 @@ class Orchestrator:
             deployment.last_status_check = time.time()
 
             if deployment.account_id in self.accounts:
-                acc = self.accounts[deployment.account_id]
-                if deployment.notebook_status in ("completed", "complete", "error", "stopped"):
-                    if acc.deployment is not None and (acc.deployment == deployment or acc.deployment.deployment_id == deployment.deployment_id):
-                        acc.deployment = None
-                elif old_status != deployment.notebook_status:
-                    acc.deployment = deployment
+                self._refresh_account_deployment_ids(self.accounts[deployment.account_id])
 
             if old_status != deployment.notebook_status:
                 await self.websocket.broadcast({
@@ -1361,7 +1467,7 @@ class Orchestrator:
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
 
-            self.state.save(self.accounts, self.deployments)
+            self.save_state()
 
         except Exception as e:
             logger.error(f"Failed to refresh deployment status: {e}")
