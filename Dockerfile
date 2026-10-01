@@ -15,6 +15,8 @@ COPY Orchestrator/ui/tsconfig.base.json Orchestrator/ui/tsconfig.json ./
 # Copy packages required for the dashboard build
 COPY Orchestrator/ui/lib/ lib/
 COPY Orchestrator/ui/artifacts/dashboard/ artifacts/dashboard/
+COPY Orchestrator/ui/artifacts/mockup-sandbox/package.json artifacts/mockup-sandbox/
+COPY Orchestrator/ui/scripts/package.json scripts/
 
 # Install dependencies and build
 RUN pnpm install --frozen-lockfile

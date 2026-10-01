@@ -5,6 +5,3 @@ node_modules
 dist
 .local
 attached_assets
-scripts
-artifacts/mockup-sandbox
-lib/api-spec

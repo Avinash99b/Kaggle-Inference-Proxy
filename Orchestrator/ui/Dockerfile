@@ -15,13 +15,15 @@ COPY tsconfig.base.json tsconfig.json ./
 # Copy only the packages required for the dashboard build
 COPY lib/ lib/
 COPY artifacts/dashboard/ artifacts/dashboard/
+COPY artifacts/mockup-sandbox/package.json artifacts/mockup-sandbox/
+COPY scripts/package.json scripts/
 
 # Install all dependencies (dev deps needed for the build)
 RUN pnpm install --frozen-lockfile
 
 # Run codegen so generated API types are present before building
 WORKDIR /workspace/lib/api-spec
-RUN pnpm run codegen || true
+RUN pnpm run codegen
 
 WORKDIR /workspace
 
