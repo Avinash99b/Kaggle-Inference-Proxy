@@ -3,7 +3,7 @@ deployment.py
 
 Workload generation, notebook templating, and HuggingFace Hub model integration for Kaggle Inference Orchestrator:
 - BaseWorkloadLauncher: Abstract base class for workload notebook generators.
-- ModelWorkloadLauncher: Generates llama.cpp inference client notebook with embedded runner and checkpoint manager.
+- ModelWorkloadLauncher: Generates the native llama-server worker notebook, embedding the four Proxy-Client sources via %%writefile cells.
 - PythonScriptLauncher: Generates notebook wrapping custom Python scripts with environment, requirements, and execution management.
 - NotebookWorkloadLauncher: Generates native Jupyter notebooks with injected setup, environment, dependencies, and optional keep-alive.
 - NotebookGenerator: Unified router dispatching to the appropriate launcher based on workload type.
@@ -58,6 +58,18 @@ def _lines_with_newlines(text: str) -> List[str]:
     """
     lines = text.split("\n")
     return [line + "\n" for line in lines[:-1]] + [lines[-1]]
+
+
+def _read_optional_source(path: Path) -> Optional[str]:
+    """Read a worker source file if present, else return None (never raises)."""
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception as e:
+        logger.warning(f"Could not read worker source {path}: {e}")
+        return None
 
 
 def validate_script_source(script_source: str) -> str:
@@ -123,40 +135,45 @@ class BaseWorkloadLauncher:
 class ModelWorkloadLauncher(BaseWorkloadLauncher):
     """
     Generates the multi-cell Kaggle inference notebook for LLM models.
-    Embeds the inference client (and optional subprocess runner) source
-    directly into the notebook via `%%writefile` cell magics.
+
+    The worker now runs the native ``llama-server`` binary (no llama-cpp-python).
+    Its four source files are embedded into the notebook via separate
+    ``%%writefile`` cells, in dependency order:
+
+      1. llama_server_binary.py    (binary download/verify/cache)
+      2. llama_server_supervisor.py (process supervision)
+      3. llama_server_client.py    (loopback HTTP/SSE client)
+      4. inferece_client.py        (worker entrypoint; deployed compat name)
+
+    The worker file is written as ``inference_server_kaggle.py`` and executed.
     """
 
     def __init__(
         self,
         worker_script_source: str,
-        inference_subprocess_file_source: Optional[str] = None,
-        ssm_manager_file_source: Optional[str] = None,
-        model_capabilities_file_source: Optional[str] = None,
+        llama_server_binary_source: Optional[str] = None,
+        llama_server_supervisor_source: Optional[str] = None,
+        llama_server_client_source: Optional[str] = None,
     ):
         self.worker_script_source = worker_script_source
-        self.inference_subprocess_file_source = inference_subprocess_file_source
-
-        _orchestrator_dir = Path(__file__).resolve().parent
-        if ssm_manager_file_source is None:
-            _default_ssm = _orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py"
-            if _default_ssm.exists():
-                try:
-                    with open(_default_ssm, "r", encoding="utf-8") as f:
-                        ssm_manager_file_source = f.read()
-                except Exception:
-                    pass
-        self.ssm_manager_file_source = ssm_manager_file_source
-
-        if model_capabilities_file_source is None:
-            _default_caps = _orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py"
-            if _default_caps.exists():
-                try:
-                    with open(_default_caps, "r", encoding="utf-8") as f:
-                        model_capabilities_file_source = f.read()
-                except Exception:
-                    pass
-        self.model_capabilities_file_source = model_capabilities_file_source
+        # Explicit args win; otherwise fall back to the on-disk Proxy-Client
+        # sources so a bare NotebookGenerator(worker_source) still deploys.
+        _proxy_client_dir = Path(__file__).resolve().parent.parent / "Proxy-Client"
+        self.llama_server_binary_source = (
+            llama_server_binary_source
+            if llama_server_binary_source is not None
+            else _read_optional_source(_proxy_client_dir / "llama_server_binary.py")
+        )
+        self.llama_server_supervisor_source = (
+            llama_server_supervisor_source
+            if llama_server_supervisor_source is not None
+            else _read_optional_source(_proxy_client_dir / "llama_server_supervisor.py")
+        )
+        self.llama_server_client_source = (
+            llama_server_client_source
+            if llama_server_client_source is not None
+            else _read_optional_source(_proxy_client_dir / "llama_server_client.py")
+        )
 
     def generate(
         self,
@@ -170,41 +187,38 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
                 "cannot generate a notebook without it."
             )
 
-        enable_emb = "1" if (deployment.config and deployment.config.get("enable_embeddings")) else "0"
-        gpu_cfg = (deployment.config or {}).get("gpu", {})
-        force_cublas = "0" if (isinstance(gpu_cfg, dict) and gpu_cfg.get("force_cublas") is False) else "1"
-
+        deployment_config = deployment.config or {}
+        enable_emb = bool(deployment_config.get("enable_embeddings"))
+        # Native llama-server MTP is explicit-only. Emit "1" only when the
+        # operator explicitly enables it; otherwise leave it unset so the
+        # worker/config decide (worker maps true -> --spec-type draft-mtp).
         enable_mtp_env = ""
-        if deployment.config:
-            if deployment.config.get("enable_mtp") is False:
-                enable_mtp_env = "0"
-            elif deployment.config.get("enable_mtp") is True:
-                enable_mtp_env = "1"
+        if deployment_config.get("enable_mtp") is True:
+            enable_mtp_env = "1"
+        elif deployment_config.get("enable_mtp") is False:
+            enable_mtp_env = "0"
 
+        env_values = {
+            "TARGET_MODEL_REPO": str(deployment.model_repo or ""),
+            "FILE_NAME": str(deployment.model_file or ""),
+            "MMPROJ_FILE": str(deployment.mmproj_file or ""),
+            "PROXY_URL": str(config.proxy_url or ""),
+            "WORKER_ID": str(deployment.worker_id or ""),
+            "WORKER_SECRET": str(config.proxy_shared_secret or ""),
+            "HUGGINGFACE_TOKEN": str(config.hf_token or ""),
+            "ENABLE_EMBEDDINGS": "1" if enable_emb else "0",
+            "ENABLE_MTP": enable_mtp_env,
+        }
+        # json.dumps provides safe quoting for every value (paths/tokens with
+        # quotes, backslashes, unicode, etc.) so the generated cell is always
+        # valid Python.
+        env_literal = json.dumps(env_values, indent=2)
         config_cell_text = (
             "import os\n"
-            f"TARGET_MODEL_REPO = \"{deployment.model_repo}\"\n"
-            f"FILE_NAME = \"{deployment.model_file}\"\n"
-            f"MMPROJ_FILE = \"{deployment.mmproj_file or ''}\"\n"
-            f"PROXY_URL = \"{config.proxy_url}\"\n"
-            f"WORKER_ID = \"{deployment.worker_id}\"\n"
-            f"WORKER_SECRET = \"{config.proxy_shared_secret}\"\n"
-            f"HF_TOKEN = \"{config.hf_token or ''}\"\n"
-            f"ENABLE_EMBEDDINGS = \"{enable_emb}\"\n"
-            f"GGML_CUDA_FORCE_CUBLAS = \"{force_cublas}\"\n"
-            f"ENABLE_MTP = \"{enable_mtp_env}\"\n"
-            "os.environ.update({\n"
-            "    \"TARGET_MODEL_REPO\": TARGET_MODEL_REPO,\n"
-            "    \"PROXY_URL\": PROXY_URL,\n"
-            "    \"FILE_NAME\": FILE_NAME,\n"
-            "    \"MMPROJ_FILE\": MMPROJ_FILE,\n"
-            "    \"WORKER_ID\": WORKER_ID,\n"
-            "    \"WORKER_SECRET\": WORKER_SECRET,\n"
-            "    \"HUGGINGFACE_TOKEN\": HF_TOKEN,\n"
-            "    \"ENABLE_EMBEDDINGS\": ENABLE_EMBEDDINGS,\n"
-            "    \"GGML_CUDA_FORCE_CUBLAS\": GGML_CUDA_FORCE_CUBLAS,\n"
-            "    \"ENABLE_MTP\": ENABLE_MTP,\n"
-            "})"
+            f"worker_env = {env_literal}\n"
+            "os.environ.update(worker_env)\n"
+            "print('[worker] Applied environment: TARGET_MODEL_REPO=%s FILE_NAME=%s' % (\n"
+            "    worker_env['TARGET_MODEL_REPO'], worker_env['FILE_NAME']))"
         )
 
         cells = [
@@ -218,11 +232,13 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
             },
         ]
 
+        # Per-deployment inference_server_config.json override. Written with
+        # json.dumps (safe quoting) and merged over the worker DEFAULT_CONFIG.
         if deployment.config:
             config_json = json.dumps(deployment.config, indent=2)
             config_write_text = (
                 "import json\n"
-                f"config_override = json.loads({config_json!r})\n"
+                f"config_override = json.loads({json.dumps(config_json)})\n"
                 "with open('inference_server_config.json', 'w') as f:\n"
                 "    json.dump(config_override, f, indent=2)\n"
                 "print('[worker] Wrote per-deployment inference_server_config.json override: ')\n"
@@ -239,47 +255,27 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
                 }
             )
 
-        if self.model_capabilities_file_source:
-            cells.append(
-                {
-                    "cell_type": "code",
-                    "execution_count": None,
-                    "id": "write-model-capabilities-cell",
-                    "metadata": {},
-                    "outputs": [],
-                    "source": _lines_with_newlines(
-                        f"%%writefile model_capabilities.py\n{self.model_capabilities_file_source}"
-                    ),
-                }
-            )
-
-        if self.ssm_manager_file_source:
-            cells.append(
-                {
-                    "cell_type": "code",
-                    "execution_count": None,
-                    "id": "write-ssm-manager-cell",
-                    "metadata": {},
-                    "outputs": [],
-                    "source": _lines_with_newlines(
-                        f"%%writefile ssm_checkpoint_manager.py\n{self.ssm_manager_file_source}"
-                    ),
-                }
-            )
-
-        if self.inference_subprocess_file_source:
-            cells.append(
-                {
-                    "cell_type": "code",
-                    "execution_count": None,
-                    "id": "write-runner-cell",
-                    "metadata": {},
-                    "outputs": [],
-                    "source": _lines_with_newlines(
-                        f"%%writefile inference_runner_proc.py\n{self.inference_subprocess_file_source}"
-                    ),
-                }
-            )
+        # Embed the four llama-server worker sources in dependency order.
+        source_cells = [
+            ("write-llama-binary-cell", "llama_server_binary.py",
+             self.llama_server_binary_source),
+            ("write-llama-supervisor-cell", "llama_server_supervisor.py",
+             self.llama_server_supervisor_source),
+            ("write-llama-client-cell", "llama_server_client.py",
+             self.llama_server_client_source),
+        ]
+        for cell_id, filename, source in source_cells:
+            if source:
+                cells.append(
+                    {
+                        "cell_type": "code",
+                        "execution_count": None,
+                        "id": cell_id,
+                        "metadata": {},
+                        "outputs": [],
+                        "source": _lines_with_newlines(f"%%writefile {filename}\n{source}"),
+                    }
+                )
 
         cells.append(
             {
@@ -604,15 +600,15 @@ class NotebookGenerator:
     def __init__(
         self,
         worker_script_source: str,
-        inference_subprocess_file_source: Optional[str] = None,
-        ssm_manager_file_source: Optional[str] = None,
-        model_capabilities_file_source: Optional[str] = None,
+        llama_server_binary_source: Optional[str] = None,
+        llama_server_supervisor_source: Optional[str] = None,
+        llama_server_client_source: Optional[str] = None,
     ):
         self.model_launcher = ModelWorkloadLauncher(
             worker_script_source=worker_script_source,
-            inference_subprocess_file_source=inference_subprocess_file_source,
-            ssm_manager_file_source=ssm_manager_file_source,
-            model_capabilities_file_source=model_capabilities_file_source,
+            llama_server_binary_source=llama_server_binary_source,
+            llama_server_supervisor_source=llama_server_supervisor_source,
+            llama_server_client_source=llama_server_client_source,
         )
         self.script_launcher = PythonScriptLauncher()
         self.notebook_launcher = NotebookWorkloadLauncher()
@@ -622,8 +618,16 @@ class NotebookGenerator:
         return self.model_launcher.worker_script_source
 
     @property
-    def inference_subprocess_file_source(self) -> Optional[str]:
-        return self.model_launcher.inference_subprocess_file_source
+    def llama_server_binary_source(self) -> Optional[str]:
+        return self.model_launcher.llama_server_binary_source
+
+    @property
+    def llama_server_supervisor_source(self) -> Optional[str]:
+        return self.model_launcher.llama_server_supervisor_source
+
+    @property
+    def llama_server_client_source(self) -> Optional[str]:
+        return self.model_launcher.llama_server_client_source
 
     def generate(
         self,

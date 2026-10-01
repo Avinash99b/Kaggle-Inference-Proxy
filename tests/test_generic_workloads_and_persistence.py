@@ -65,9 +65,9 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
         )
         self.generator = NotebookGenerator(
             worker_script_source="print('worker running')",
-            inference_subprocess_file_source="print('runner running')",
-            ssm_manager_file_source="print('ssm running')",
-            model_capabilities_file_source="print('caps running')",
+            llama_server_binary_source="# binary module",
+            llama_server_supervisor_source="# supervisor module",
+            llama_server_client_source="# client module",
         )
 
     def test_model_workload_launcher_preserves_behavior(self):
@@ -83,9 +83,118 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
         self.assertIn("cells", nb)
         sources = ["".join(c["source"]) for c in nb["cells"]]
         full_text = "\n".join(sources)
-        self.assertIn('TARGET_MODEL_REPO = "Qwen/Qwen3-8B-GGUF"', full_text)
-        self.assertIn('FILE_NAME = "Qwen3-8B-Q4_K_M.gguf"', full_text)
+        self.assertIn('"TARGET_MODEL_REPO": "Qwen/Qwen3-8B-GGUF"', full_text)
+        self.assertIn('"FILE_NAME": "Qwen3-8B-Q4_K_M.gguf"', full_text)
         self.assertIn("!python inference_server_kaggle.py", full_text)
+
+    def test_model_notebook_embeds_four_sources_in_order(self):
+        dep = DeploymentState(
+            deployment_id="dep-model-order",
+            account_id="acc-1",
+            model_repo="Qwen/Qwen3-8B-GGUF",
+            model_file="Qwen3-8B-Q4_K_M.gguf",
+            workload_type=WORKLOAD_TYPE_MODEL,
+        )
+        nb = self.generator.generate(dep, self.config)
+        sources = ["".join(c["source"]) for c in nb["cells"]]
+        full_text = "\n".join(sources)
+
+        expected_order = [
+            "%%writefile llama_server_binary.py",
+            "%%writefile llama_server_supervisor.py",
+            "%%writefile llama_server_client.py",
+            "%%writefile inference_server_kaggle.py",
+        ]
+        indices = []
+        for marker in expected_order:
+            self.assertIn(marker, full_text, f"missing cell: {marker}")
+            indices.append(full_text.index(marker))
+        self.assertEqual(indices, sorted(indices), "worker sources embedded out of order")
+
+        # Old python-inference modules must not appear anywhere.
+        for forbidden in ("inference_runner_proc.py", "model_capabilities.py",
+                          "ssm_checkpoint_manager.py"):
+            self.assertNotIn(f"%%writefile {forbidden}", full_text)
+            self.assertNotIn(forbidden, full_text)
+
+    def test_config_values_are_safely_quoted(self):
+        # Quotes/backslashes in tokens/paths must not break generated Python.
+        cfg = OrchestratorConfig(
+            proxy_url="http://127.0.0.1:8000",
+            proxy_shared_secret='sec"ret\\with\'chars',
+            orchestrator_api_shared_secret="x",
+            hf_token='tok"en\\',
+            inference_client_file="/tmp/dummy.py",
+        )
+        dep = DeploymentState(
+            deployment_id="dep-quote",
+            account_id="acc-1",
+            model_repo='weird/"repo"\\name',
+            model_file="m.gguf",
+            workload_type=WORKLOAD_TYPE_MODEL,
+        )
+        nb = self.generator.generate(dep, cfg)
+        env_cell = next("".join(c["source"]) for c in nb["cells"]
+                        if c["id"] == "config-cell")
+        # Generated cell must be valid, parseable Python.
+        import ast as _ast
+        _ast.parse(env_cell)
+        namespace = {}
+        exec(env_cell, namespace)  # noqa: S102 - verifying generated cell
+        self.assertEqual(namespace["worker_env"]["TARGET_MODEL_REPO"],
+                         'weird/"repo"\\name')
+        self.assertEqual(namespace["worker_env"]["WORKER_SECRET"],
+                         'sec"ret\\with\'chars')
+
+    def test_per_deployment_config_override_cell(self):
+        dep = DeploymentState(
+            deployment_id="dep-cfg",
+            account_id="acc-1",
+            model_repo="r/r",
+            model_file="m.gguf",
+            workload_type=WORKLOAD_TYPE_MODEL,
+            config={"gpu": {"n_ctx": 8192, "n_gpu_layers": -1},
+                    "llama_server": {"enable_mtp": True}},
+        )
+        nb = self.generator.generate(dep, self.config)
+        cell_ids = [c["id"] for c in nb["cells"]]
+        self.assertIn("write-config-cell", cell_ids)
+        cfg_text = next("".join(c["source"]) for c in nb["cells"]
+                        if c["id"] == "write-config-cell")
+        self.assertIn("inference_server_config.json", cfg_text)
+        self.assertIn("8192", cfg_text)
+        self.assertIn("enable_mtp", cfg_text)
+
+    def test_mtp_env_only_emitted_when_explicit(self):
+        base = dict(
+            deployment_id="d", account_id="a", model_repo="r/r",
+            model_file="m.gguf", workload_type=WORKLOAD_TYPE_MODEL,
+        )
+        # Unset -> ENABLE_MTP empty (worker/config decides).
+        nb = self.generator.generate(DeploymentState(**base), self.config)
+        env_cell = next("".join(c["source"]) for c in nb["cells"]
+                        if c["id"] == "config-cell")
+        self.assertIn('"ENABLE_MTP": ""', env_cell)
+        # Explicit true -> "1".
+        nb2 = self.generator.generate(
+            DeploymentState(**base, config={"enable_mtp": True}), self.config)
+        env_cell2 = next("".join(c["source"]) for c in nb2["cells"]
+                         if c["id"] == "config-cell")
+        self.assertIn('"ENABLE_MTP": "1"', env_cell2)
+
+    def test_notebook_cells_are_nbformat_line_lists(self):
+        dep = DeploymentState(
+            deployment_id="dep-model-lines",
+            account_id="acc-1",
+            model_repo="r/r",
+            model_file="m.gguf",
+            workload_type=WORKLOAD_TYPE_MODEL,
+        )
+        nb = self.generator.generate(dep, self.config)
+        for cell in nb["cells"]:
+            self.assertIsInstance(cell["source"], list)
+            for line in cell["source"][:-1]:
+                self.assertTrue(line.endswith("\n"), f"non-newline-terminated line: {line!r}")
 
     def test_python_script_launcher(self):
         script_code = "import sys\nprint('Running custom script', file=sys.stderr)\n"

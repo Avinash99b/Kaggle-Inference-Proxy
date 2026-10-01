@@ -7,13 +7,13 @@
  */
 
 /**
- * tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.
+ * llama-server --split-mode. none = single GPU; layer = split layers across GPUs; row = split rows (best decode TPS on dual-T4).
  */
 export type DeploymentConfigGpuSplitMode = typeof DeploymentConfigGpuSplitMode[keyof typeof DeploymentConfigGpuSplitMode];
 
 
 export const DeploymentConfigGpuSplitMode = {
-  tensor: 'tensor',
+  none: 'none',
   layer: 'layer',
-  auto: 'auto',
+  row: 'row',
 } as const;

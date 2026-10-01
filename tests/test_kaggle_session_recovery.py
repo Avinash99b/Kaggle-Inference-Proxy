@@ -12,7 +12,7 @@ Regression test suite for Kaggle session management and Redis quota handling:
 8. create_deployment succeeds even with zero or insufficient quota.
 9. _failover_idle_deployment does not exclude accounts with 0 quota.
 10. scale_deployments does not filter out accounts with 0 quota.
-11. Redis accounts_seeded flag triggers session reload and quota refresh.
+11. The Redis accounts_seeded monitor was removed with the deleted seeders.
 12. KaggleSessionManager contains no Playwright or browser objects.
 """
 
@@ -363,33 +363,28 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             self.assertIn("dep-scale", res["created_deployments"])
             mock_create.assert_called_once()
 
-    def test_12_accounts_seeded_monitor_triggers_session_and_quota_reload(self):
-        """Test 12: _accounts_seeded_monitor_loop detects flag, reloads sessions & quotas, and resets flag."""
+    def test_12_accounts_seeded_monitor_removed(self):
+        """Test 12: the Redis accounts_seeded monitor is gone (seeder deleted).
+
+        Background tasks must no longer include the accounts_seeded monitor,
+        and the method must not exist on the Orchestrator.
+        """
+        self.assertFalse(hasattr(Orchestrator, "_accounts_seeded_monitor_loop"))
+
         orch_instance = Orchestrator()
-        orch_instance.accounts = {
-            "user1": self.account_zero_quota,
-            "user2": self.account_healthy,
-        }
-        mock_redis = MagicMock()
-        mock_redis.available = True
-        mock_redis.get.return_value = "true"
-        orch_instance.sessions.redis = mock_redis
+        created = []
 
-        with patch.object(orch_instance.sessions, "load_sessions_from_redis") as mock_load_sessions, \
-             patch.object(orch_instance, "refresh_quotas", new_callable=AsyncMock) as mock_refresh_quotas, \
-             patch.object(orch_instance.websocket, "broadcast", new_callable=AsyncMock) as mock_broadcast, \
-             patch.object(orch_instance, "save_state"), \
-             patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        def _fake_task(coro):
+            created.append(coro)
+            coro.close()
+            return MagicMock()
 
-            # First sleep succeeds (run iteration), second sleep raises CancelledError to break loop
-            mock_sleep.side_effect = [None, asyncio.CancelledError()]
+        with patch("asyncio.create_task", side_effect=_fake_task):
+            orch_instance.start_background_tasks()
 
-            asyncio.run(orch_instance._accounts_seeded_monitor_loop())
-
-            mock_load_sessions.assert_called_once_with({"user1", "user2"})
-            mock_refresh_quotas.assert_called_once_with(manual_refresh=True)
-            mock_redis.set.assert_called_with("accounts_seeded", "false")
-            mock_broadcast.assert_called_once()
+        # quota refresh + status check + reconcile (+ detached lazy refresh)
+        self.assertEqual(len(orch_instance.background_tasks), 3)
+        self.assertEqual(len(created), 4)
 
 
 if __name__ == "__main__":

@@ -155,7 +155,8 @@ def _load_source_file(path: str, label: str) -> str:
             f"Failed to read {label} from {path}: {e}. The notebook embeds "
             f"worker sources via %%writefile cells, so the local files are "
             f"required -- there are no URLs anymore. Set 'inference_client_file' "
-            f"in the config to point at the inference client script."
+            f"and the 'llama_server_*_file' keys in the config to point at the "
+            f"Proxy-Client sources."
         ) from e
 
 
@@ -364,9 +365,9 @@ class OrchestratorBootstrapConfig:
     orchestrator_port: int = 5000
     redis_url: Optional[str] = None
     inference_client_file: str = ""
-    inference_subprocess_file: Optional[str] = None
-    ssm_checkpoint_manager_file: Optional[str] = None
-    model_capabilities_file: Optional[str] = None
+    llama_server_binary_file: Optional[str] = None
+    llama_server_client_file: Optional[str] = None
+    llama_server_supervisor_file: Optional[str] = None
 
 
 @dataclass
@@ -403,9 +404,9 @@ class OrchestratorConfig:
     deployment_status_check_interval_seconds: int = 30
     redis_url: Optional[str] = None
     inference_client_file: str = ""
-    inference_subprocess_file: Optional[str] = None
-    ssm_checkpoint_manager_file: Optional[str] = None
-    model_capabilities_file: Optional[str] = None
+    llama_server_binary_file: Optional[str] = None
+    llama_server_client_file: Optional[str] = None
+    llama_server_supervisor_file: Optional[str] = None
     orchestrator_api_shared_secret: str = ""
     machine_shape: str = "NvidiaTeslaT4"
     enable_tpu: bool = False
@@ -491,10 +492,11 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
             )
 
         _orchestrator_dir = Path(__file__).resolve().parent
-        _default_client_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inferece_client.py")
-        _default_subprocess_file = str(_orchestrator_dir.parent / "Proxy-Client" / "inference_runner_proc.py")
-        _default_ssm_file = str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
-        _default_caps_file = str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
+        _proxy_client_dir = _orchestrator_dir.parent / "Proxy-Client"
+        _default_client_file = str(_proxy_client_dir / "inferece_client.py")
+        _default_binary_file = str(_proxy_client_dir / "llama_server_binary.py")
+        _default_client_module_file = str(_proxy_client_dir / "llama_server_client.py")
+        _default_supervisor_file = str(_proxy_client_dir / "llama_server_supervisor.py")
 
         return OrchestratorConfig(
             proxy_url=proxy_url,
@@ -509,9 +511,9 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
             orchestrator_api_shared_secret=orchestrator_api_shared_secret,
             machine_shape=machine_shape,
             enable_tpu=config_dict.get("enable_tpu", False),
-            inference_subprocess_file=config_dict.get("inference_subprocess_file") or _default_subprocess_file,
-            ssm_checkpoint_manager_file=config_dict.get("ssm_checkpoint_manager_file") or _default_ssm_file,
-            model_capabilities_file=config_dict.get("model_capabilities_file") or _default_caps_file,
+            llama_server_binary_file=config_dict.get("llama_server_binary_file") or _default_binary_file,
+            llama_server_client_file=config_dict.get("llama_server_client_file") or _default_client_module_file,
+            llama_server_supervisor_file=config_dict.get("llama_server_supervisor_file") or _default_supervisor_file,
             max_deployment_age_hours=float(config_dict.get("max_deployment_age_hours", 12.0)),
             completed_deployment_retention_days=float(config_dict.get("completed_deployment_retention_days", 10.0)),
             deployment_reconcile_interval_seconds=int(config_dict.get("deployment_reconcile_interval_seconds", 3600)),

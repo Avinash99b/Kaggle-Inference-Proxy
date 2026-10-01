@@ -32,6 +32,10 @@ The bootstrap configuration requires only:
 
 All other operational parameters have safe defaults and are managed at runtime.
 
+**Kaggle quota source:** live GPU quota is read from the Kaggle CLI/API via each
+account's `kaggle_api_token` (`kaggle_auth.py` / `KaggleService.quota_view`);
+the Orchestrator no longer depends on any Android session-seeding client.
+
 ### 2. Orchestrator Accounts Management & Redis Storage
 
 Accounts are **no longer maintained in static JSON configuration files**. Instead, they are managed via the **Settings -> Accounts** interface in the dashboard:
@@ -110,9 +114,26 @@ Orchestrator/
 
 The Orchestrator supports three primary workload types:
 
-- **`model`:** LLM inference server powered by `llama.cpp` (llama-cpp-python) with MTP speculative decoding, multimodal vision projectors, and SSM checkpoints.
+- **`model`:** LLM inference server powered by the **native `llama-server` binary** (no llama-cpp-python). Supports multimodal projectors (`--mmproj`), embeddings (`--embeddings`), and native MTP speculative decoding (`--spec-type draft-mtp`).
 - **`script`:** Custom Python `.py` script execution with configurable pip dependencies (`requirements`), environment variables (`env_vars`), CLI arguments, and output logging.
 - **`notebook`:** Native Jupyter notebook (`.ipynb`) execution preserving cell structure, markdown, outputs, and metadata, with injected dependency and environment setup cells.
+
+#### Model worker notebook packaging
+
+The model launcher embeds **four** worker sources into the generated Kaggle
+notebook via separate `%%writefile` cells, in dependency order:
+
+1. `llama_server_binary.py` — downloads/verifies/caches the pinned `llama-server` binary (streamed download, SHA256 verification, `--version` sanity check, atomic install).
+2. `llama_server_supervisor.py` — starts/supervises llama-server on loopback (process group, log draining, OOM context-shrink retries).
+3. `llama_server_client.py` — loopback HTTP/SSE client that translates worker jobs to llama-server OpenAI-compatible endpoints.
+4. `inference_server_kaggle.py` — the worker entrypoint (deployed from `Proxy-Client/inferece_client.py`).
+
+The pinned binary is downloaded from
+`https://your-domain.example/movies/llama-server-sm75` and verified against
+SHA256 `c4bd7bae522f60d7380e1aec967e1e6ef5b7d4a20c7ed8ebee73d5e75ee1cd47`
+(configurable via the `llama_server` config section or `LLAMA_SERVER_*`
+environment variables). The per-deployment `inference_server_config.json`
+override is written with safe JSON quoting and merged over the worker defaults.
 
 ### 2. Keep-Alive & Daemon Execution (`keep_alive`)
 

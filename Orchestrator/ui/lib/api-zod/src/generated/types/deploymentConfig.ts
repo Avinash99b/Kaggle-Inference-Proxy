@@ -10,17 +10,22 @@ import type { DeploymentConfigGpu } from './deploymentConfigGpu';
 import type { DeploymentConfigVramManagement } from './deploymentConfigVramManagement';
 
 /**
- * Optional per-deployment worker/llama.cpp settings. Each section is merged key-by-key over the worker's DEFAULT_CONFIG at notebook run time (see the worker's load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker's inference_server_config.json shape.
+ * Optional per-deployment worker settings for the native llama-server backend. Each section is merged key-by-key over the worker's DEFAULT_CONFIG at notebook run time (see the worker's load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker's inference_server_config.json shape.
  */
 export interface DeploymentConfig {
-  /** Enable vector embedding output mode on the worker model. */
+  /** Launch llama-server with --embeddings to serve /v1/embeddings. */
   enable_embeddings?: boolean;
   /**
-     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null/absent = disabled (no capability detection).
+     * @nullable
+     */
+  enable_mtp?: boolean | null;
+  /**
+     * Optional multimodal projector GGUF filename (maps to llama-server --mmproj).
      * @nullable
      */
   mmproj_file?: string | null;
-  /** llama.cpp / GPU load settings. */
+  /** llama-server GPU / context load settings (maps to CLI flags). */
   gpu?: DeploymentConfigGpu;
   /** VRAM / context-shrink safety knobs. */
   vram_management?: DeploymentConfigVramManagement;

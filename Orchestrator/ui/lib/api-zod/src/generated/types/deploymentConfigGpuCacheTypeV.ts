@@ -7,7 +7,7 @@
  */
 
 /**
- * TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).
+ * KV cache quantization for V tensors (--cache-type-v). Should normally match cache_type_k. null = disabled (FP16 default).
  * @nullable
  */
 export type DeploymentConfigGpuCacheTypeV = typeof DeploymentConfigGpuCacheTypeV[keyof typeof DeploymentConfigGpuCacheTypeV] | null;

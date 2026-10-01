@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import type { DeploymentConfig } from '@workspace/api-client-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -14,117 +14,158 @@ import { ChevronDown, Cpu } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 // ---------------------------------------------------------------------------
-// llama.cpp / worker config form fields.
+// llama-server / worker config form fields.
 //
-// Controls the per-deployment config override that gets written as a partial
+// Controls the per-deployment config override that is written as a partial
 // inference_server_config.json in the generated notebook and merged over the
 // worker's DEFAULT_CONFIG key-by-key. Only non-default values are emitted.
+// The worker launches the native llama-server binary; these map to CLI flags.
 // ---------------------------------------------------------------------------
+
+type SplitMode = 'none' | 'layer' | 'row';
+type CacheType = 'q4_0' | 'q8_0';
 
 export interface LlamaConfigState {
   enable_embeddings: boolean;
+  enable_mtp: boolean;
   gpu: {
-    attempt_dual_gpu_split: boolean;
-    split_mode: 'tensor' | 'layer' | 'auto';
+    split_mode: SplitMode;
     flash_attn: boolean;
-    force_cublas: boolean;
-    offload_kqv: boolean;
-    use_mmap: boolean;
     n_ctx: string; // "max" or a number string
     n_batch: string;
+    n_ubatch: string;
     n_threads: string;
     n_gpu_layers: string;
+    parallel: string;
     tensor_split: string; // comma-separated, empty = auto
-    // TurboQuant KV cache quantization.
-    // null/undefined = disabled (FP16 default).
-    // "q4_0" = 4-bit (recommended on T4: ~4% TPS drop, 75% KV VRAM saved).
-    // "q8_0" = 8-bit (avoid on T4: 26% TPS penalty).
-    cache_type_k: string | null;
-    cache_type_v: string | null;
+    cache_type_k: CacheType | null;
+    cache_type_v: CacheType | null;
+  };
+  vram: {
+    min_n_ctx: string;
+    oom_shrink_factor: string;
+    max_oom_retries: string;
+    max_auto_n_ctx: string;
   };
 }
 
 export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
   enable_embeddings: false,
+  enable_mtp: false,
   gpu: {
-    attempt_dual_gpu_split: true,
-    split_mode: 'tensor',
+    split_mode: 'layer',
     flash_attn: true,
-    force_cublas: true,
-    offload_kqv: true,
-    use_mmap: true,
     n_ctx: 'max',
     n_batch: '1024',
+    n_ubatch: '512',
     n_threads: '0',
     n_gpu_layers: '-1',
+    parallel: '1',
     tensor_split: '',
     cache_type_k: null,
     cache_type_v: null,
   },
+  vram: {
+    min_n_ctx: '256',
+    oom_shrink_factor: '0.75',
+    max_oom_retries: '4',
+    max_auto_n_ctx: '32768',
+  },
 };
 
 function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
-  const gpu = config?.gpu ?? {};
+  const gpu = (config?.gpu ?? {}) as Record<string, unknown>;
+  const vram = (config?.vram_management ?? {}) as Record<string, unknown>;
   return {
     enable_embeddings: Boolean(config?.enable_embeddings),
+    enable_mtp: config?.enable_mtp === true,
     gpu: {
-      attempt_dual_gpu_split: gpu.attempt_dual_gpu_split ?? true,
-      split_mode: gpu.split_mode ?? 'tensor',
-      flash_attn: gpu.flash_attn ?? true,
-      force_cublas: gpu.force_cublas ?? true,
-      offload_kqv: gpu.offload_kqv ?? true,
-      use_mmap: gpu.use_mmap ?? true,
+      split_mode: ((gpu.split_mode as SplitMode) ?? 'layer'),
+      flash_attn: gpu.flash_attn === undefined ? true : Boolean(gpu.flash_attn),
       n_ctx: gpu.n_ctx === undefined ? 'max' : String(gpu.n_ctx),
       n_batch: gpu.n_batch === undefined ? '1024' : String(gpu.n_batch),
+      n_ubatch: gpu.n_ubatch === undefined ? '512' : String(gpu.n_ubatch),
       n_threads: gpu.n_threads === undefined ? '0' : String(gpu.n_threads),
       n_gpu_layers: gpu.n_gpu_layers === undefined ? '-1' : String(gpu.n_gpu_layers),
-      tensor_split: gpu.tensor_split?.join(',') ?? '',
-      cache_type_k: gpu.cache_type_k ?? null,
-      cache_type_v: gpu.cache_type_v ?? null,
+      parallel: gpu.parallel === undefined ? '1' : String(gpu.parallel),
+      tensor_split: Array.isArray(gpu.tensor_split) ? gpu.tensor_split.join(',') : '',
+      cache_type_k: (gpu.cache_type_k as CacheType) ?? null,
+      cache_type_v: (gpu.cache_type_v as CacheType) ?? null,
+    },
+    vram: {
+      min_n_ctx: vram.min_n_ctx === undefined ? '256' : String(vram.min_n_ctx),
+      oom_shrink_factor: vram.oom_shrink_factor === undefined ? '0.75' : String(vram.oom_shrink_factor),
+      max_oom_retries: vram.max_oom_retries === undefined ? '4' : String(vram.max_oom_retries),
+      max_auto_n_ctx: vram.max_auto_n_ctx === undefined ? '32768' : String(vram.max_auto_n_ctx),
     },
   };
+}
+
+function intOrUndefined(value: string): number | undefined {
+  const parsed = parseInt(value, 10);
+  return Number.isNaN(parsed) ? undefined : parsed;
 }
 
 /** Build the partial DeploymentConfig from the form state (undefined = unset). */
 export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig | undefined {
   const resConfig: DeploymentConfig = {};
-  if (state.enable_embeddings) {
-    resConfig.enable_embeddings = true;
-  }
+  if (state.enable_embeddings) resConfig.enable_embeddings = true;
+  if (state.enable_mtp) resConfig.enable_mtp = true;
+
   const gpu: NonNullable<DeploymentConfig['gpu']> = {};
-  if (state.gpu.attempt_dual_gpu_split !== true) gpu.attempt_dual_gpu_split = state.gpu.attempt_dual_gpu_split;
-  if (state.gpu.split_mode !== 'tensor') gpu.split_mode = state.gpu.split_mode;
+  if (state.gpu.split_mode !== 'layer') gpu.split_mode = state.gpu.split_mode;
   if (state.gpu.flash_attn !== true) gpu.flash_attn = state.gpu.flash_attn;
-  if (state.gpu.force_cublas !== true) gpu.force_cublas = state.gpu.force_cublas;
-  if (state.gpu.offload_kqv !== true) gpu.offload_kqv = state.gpu.offload_kqv;
-  if (state.gpu.use_mmap !== true) gpu.use_mmap = state.gpu.use_mmap;
   if (state.gpu.n_ctx !== 'max') {
-    const parsed = parseInt(state.gpu.n_ctx, 10);
-    if (!Number.isNaN(parsed)) gpu.n_ctx = parsed;
+    const parsed = intOrUndefined(state.gpu.n_ctx);
+    if (parsed !== undefined) gpu.n_ctx = parsed;
   }
   if (state.gpu.n_batch !== '1024') {
-    const parsed = parseInt(state.gpu.n_batch, 10);
-    if (!Number.isNaN(parsed)) gpu.n_batch = parsed;
+    const parsed = intOrUndefined(state.gpu.n_batch);
+    if (parsed !== undefined) gpu.n_batch = parsed;
+  }
+  if (state.gpu.n_ubatch !== '512') {
+    const parsed = intOrUndefined(state.gpu.n_ubatch);
+    if (parsed !== undefined) gpu.n_ubatch = parsed;
   }
   if (state.gpu.n_threads !== '0') {
-    const parsed = parseInt(state.gpu.n_threads, 10);
-    if (!Number.isNaN(parsed)) gpu.n_threads = parsed;
+    const parsed = intOrUndefined(state.gpu.n_threads);
+    if (parsed !== undefined) gpu.n_threads = parsed;
   }
   if (state.gpu.n_gpu_layers !== '-1') {
-    const parsed = parseInt(state.gpu.n_gpu_layers, 10);
-    if (!Number.isNaN(parsed)) gpu.n_gpu_layers = parsed;
+    const parsed = intOrUndefined(state.gpu.n_gpu_layers);
+    if (parsed !== undefined) gpu.n_gpu_layers = parsed;
+  }
+  if (state.gpu.parallel !== '1') {
+    const parsed = intOrUndefined(state.gpu.parallel);
+    if (parsed !== undefined) gpu.parallel = parsed;
   }
   const split = state.gpu.tensor_split
     .split(',')
     .map((s) => parseFloat(s.trim()))
     .filter((n) => !Number.isNaN(n));
   if (split.length > 0) gpu.tensor_split = split;
-
-  // TurboQuant KV cache quantization: only emit when enabled (non-null).
-  if (state.gpu.cache_type_k) gpu.cache_type_k = state.gpu.cache_type_k as NonNullable<typeof gpu.cache_type_k>;
-  if (state.gpu.cache_type_v) gpu.cache_type_v = state.gpu.cache_type_v as NonNullable<typeof gpu.cache_type_v>;
-
+  if (state.gpu.cache_type_k) gpu.cache_type_k = state.gpu.cache_type_k;
+  if (state.gpu.cache_type_v) gpu.cache_type_v = state.gpu.cache_type_v;
   if (Object.keys(gpu).length > 0) resConfig.gpu = gpu;
+
+  const vram: NonNullable<DeploymentConfig['vram_management']> = {};
+  if (state.vram.min_n_ctx !== '256') {
+    const parsed = intOrUndefined(state.vram.min_n_ctx);
+    if (parsed !== undefined) vram.min_n_ctx = parsed;
+  }
+  if (state.vram.oom_shrink_factor !== '0.75') {
+    const parsed = parseFloat(state.vram.oom_shrink_factor);
+    if (!Number.isNaN(parsed)) vram.oom_shrink_factor = parsed;
+  }
+  if (state.vram.max_oom_retries !== '4') {
+    const parsed = intOrUndefined(state.vram.max_oom_retries);
+    if (parsed !== undefined) vram.max_oom_retries = parsed;
+  }
+  if (state.vram.max_auto_n_ctx !== '32768') {
+    const parsed = intOrUndefined(state.vram.max_auto_n_ctx);
+    if (parsed !== undefined) vram.max_auto_n_ctx = parsed;
+  }
+  if (Object.keys(vram).length > 0) resConfig.vram_management = vram;
 
   return Object.keys(resConfig).length > 0 ? resConfig : undefined;
 }
@@ -164,9 +205,12 @@ function Row({
 export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaConfigFieldsProps) {
   const [open, setOpen] = useState(false);
   const gpu = value.gpu;
+  const vram = value.vram;
 
   const set = (patch: Partial<LlamaConfigState['gpu']>) =>
     onChange({ ...value, gpu: { ...gpu, ...patch } });
+  const setVram = (patch: Partial<LlamaConfigState['vram']>) =>
+    onChange({ ...value, vram: { ...vram, ...patch } });
 
   return (
     <div className="rounded-md border border-border/60 bg-background/40">
@@ -178,15 +222,16 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
       >
         <span className="flex items-center gap-2 text-sm font-medium text-foreground">
           <Cpu className="w-4 h-4 text-muted-foreground" />
-          llama.cpp / GPU settings
+          llama-server / GPU settings
         </span>
         <span className="flex items-center gap-2">
           {!open && (
             <span className="text-[11px] text-muted-foreground font-mono">
               {gpu.split_mode}
-              {singleGpu ? '' : ` · ${gpu.attempt_dual_gpu_split ? 'dual-GPU' : 'single'}`}
+              {singleGpu ? '' : ` · ${gpu.n_gpu_layers === '-1' ? 'all-layers' : gpu.n_gpu_layers}`}
               {gpu.n_ctx !== 'max' ? ` · ${gpu.n_ctx}` : ''}
               {gpu.cache_type_k ? ` · TQ:${gpu.cache_type_k.toUpperCase()}` : ''}
+              {value.enable_mtp ? ' · MTP' : ''}
             </span>
           )}
           <ChevronDown className={cn('w-4 h-4 text-muted-foreground transition-transform', open && 'rotate-180')} />
@@ -202,7 +247,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 Enable Vector Embeddings
               </Label>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Loads model with <code className="font-mono text-[11px] text-amber-400">ENABLE_EMBEDDINGS="1"</code> to serve <code className="font-mono text-[11px] text-amber-400">POST /v1/embeddings</code> API calls.
+                Launches llama-server with <code className="font-mono text-[11px] text-amber-400">--embeddings</code> to serve <code className="font-mono text-[11px] text-amber-400">POST /v1/embeddings</code>.
               </p>
             </div>
             <Switch
@@ -213,20 +258,38 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </div>
 
-          {/* TurboQuant KV Cache Quantization */}
+          {/* Native MTP speculative decoding */}
+          <div className="flex items-center justify-between gap-3 p-2.5 rounded-md border border-violet-500/20 bg-violet-500/5">
+            <div>
+              <Label className="text-foreground text-sm font-semibold flex items-center gap-1.5 cursor-pointer" htmlFor="switch-enable-mtp">
+                Native MTP speculative decoding
+              </Label>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Adds <code className="font-mono text-[11px] text-violet-400">--spec-type draft-mtp</code>. Only enable for models that ship an MTP head.
+              </p>
+            </div>
+            <Switch
+              id="switch-enable-mtp"
+              checked={value.enable_mtp}
+              onCheckedChange={(v) => onChange({ ...value, enable_mtp: v })}
+              data-testid="switch-enable-mtp"
+            />
+          </div>
+
+          {/* KV Cache Quantization */}
           <div className="rounded-md border border-cyan-500/20 bg-cyan-500/5 p-2.5 space-y-2.5">
             <div className="flex items-center justify-between gap-3">
               <div>
-                <Label className="text-foreground text-sm font-semibold flex items-center gap-1.5 cursor-pointer" htmlFor="switch-turboquant">
-                  TurboQuant KV Cache
+                <Label className="text-foreground text-sm font-semibold flex items-center gap-1.5 cursor-pointer" htmlFor="switch-kv-cache">
+                  KV Cache Quantization
                 </Label>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  Quantize the KV cache to save VRAM with minimal quality loss.{' '}
-                  <code className="font-mono text-[11px] text-cyan-400">Q4_0</code> recommended on T4: saves ~75% KV VRAM, only ~4% TPS drop, 0% quality loss.
+                  Quantize the KV cache (<code className="font-mono text-[11px] text-cyan-400">--cache-type-k/-v</code>) to save VRAM with minimal quality loss.{' '}
+                  <code className="font-mono text-[11px] text-cyan-400">Q4_0</code> recommended on T4: saves ~75% KV VRAM, only ~4% TPS drop.
                 </p>
               </div>
               <Switch
-                id="switch-turboquant"
+                id="switch-kv-cache"
                 checked={gpu.cache_type_k !== null}
                 onCheckedChange={(enabled) => {
                   if (enabled) {
@@ -243,75 +306,52 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 <Label className="text-foreground text-xs mb-1 block">Quantization level</Label>
                 <Select
                   value={gpu.cache_type_k ?? 'q4_0'}
-                  onValueChange={(v) => set({ cache_type_k: v, cache_type_v: v })}
+                  onValueChange={(v) => set({ cache_type_k: v as CacheType, cache_type_v: v as CacheType })}
                 >
                   <SelectTrigger className="bg-background border-border font-mono text-sm" data-testid="select-turboquant-level">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="q4_0" title="4-bit quantized KV cache. Best on Turing (T4) GPUs: ~4% TPS drop, 75% KV VRAM saved, 0% quality loss.">
+                    <SelectItem value="q4_0" title="4-bit quantized KV cache. Best on Turing (T4) GPUs: ~4% TPS drop, 75% KV VRAM saved.">
                       Q4_0 (4-bit, recommended)
                     </SelectItem>
-                    <SelectItem value="q8_0" title="8-bit quantized KV cache. Avoid on T4: 26% TPS penalty. Better for Ampere+ GPUs.">
+                    <SelectItem value="q8_0" title="8-bit quantized KV cache. Avoid on T4: higher TPS penalty. Better for Ampere+ GPUs.">
                       Q8_0 (8-bit)
                     </SelectItem>
                   </SelectContent>
                 </Select>
-                <p className="text-[11px] text-muted-foreground mt-1">
-                  {gpu.cache_type_k === 'q4_0'
-                    ? 'Saves ~3.2 GB VRAM at 262K ctx. ~48.7 TPS (vs 50.7 FP16). Zero quality loss on retrieval benchmarks.'
-                    : 'Saves ~1.7 GB VRAM at 262K ctx. ~37.3 TPS (vs 50.7 FP16). Avoid on Turing T4 due to dequantization overhead.'}
-                </p>
               </div>
             )}
           </div>
 
-          {/* Dual GPU / tensor parallelism */}
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <Label className="text-foreground text-sm">Use both GPUs</Label>
-              <p className="text-xs text-muted-foreground">
-                Split across all detected GPUs when available.
-              </p>
-            </div>
-            <Switch
-              checked={gpu.attempt_dual_gpu_split}
-              onCheckedChange={(v) => set({ attempt_dual_gpu_split: v })}
-              disabled={singleGpu}
-              data-testid="switch-dual-gpu"
-            />
-          </div>
-
           <Row
-            label="Tensor parallelism"
-            hint="split mode"
-            description="Controls how model layers are split across GPUs. TENSOR is fastest on dual-T4 setups."
+            label="Split mode"
+            hint="--split-mode"
+            description="How the model is split across GPUs. LAYER is the safe default on Turing (T4); ROW requires split-buffer support (Ampere+) and fails on T4. NONE forces a single GPU."
           >
             <Select
               value={gpu.split_mode}
-              onValueChange={(v) =>
-                set({ split_mode: v as LlamaConfigState['gpu']['split_mode'] })
-              }
-              disabled={!gpu.attempt_dual_gpu_split}
+              onValueChange={(v) => set({ split_mode: v as SplitMode })}
+              disabled={singleGpu}
             >
               <SelectTrigger className="bg-background border-border font-mono text-sm" data-testid="select-split-mode">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="tensor" title="Split tensors across GPUs (fastest, ~2× LAYER on dual-T4)">
-                  TENSOR
+                <SelectItem value="row" title="Split rows across GPUs (requires split-buffer support; not available on T4)">
+                  ROW
                 </SelectItem>
                 <SelectItem value="layer" title="Split whole layers across GPUs">
                   LAYER
                 </SelectItem>
-                <SelectItem value="auto" title="Try TENSOR, fall back to LAYER">
-                  AUTO
+                <SelectItem value="none" title="Single GPU (no split)">
+                  NONE
                 </SelectItem>
               </SelectContent>
             </Select>
           </Row>
 
-          <Row label="Flash attention" hint="llama.cpp">
+          <Row label="Flash attention" hint="--flash-attn on">
             <Switch
               checked={gpu.flash_attn}
               onCheckedChange={(v) => set({ flash_attn: v })}
@@ -319,31 +359,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="Force CUBLAS" hint="GGML_CUDA_FORCE_CUBLAS=1">
-            <Switch
-              checked={gpu.force_cublas}
-              onCheckedChange={(v) => set({ force_cublas: v })}
-              data-testid="switch-force-cublas"
-            />
-          </Row>
-
-          <Row label="Offload KQV" hint="offload_kqv=True">
-            <Switch
-              checked={gpu.offload_kqv}
-              onCheckedChange={(v) => set({ offload_kqv: v })}
-              data-testid="switch-offload-kqv"
-            />
-          </Row>
-
-          <Row label="Use mmap" hint="use_mmap=True">
-            <Switch
-              checked={gpu.use_mmap}
-              onCheckedChange={(v) => set({ use_mmap: v })}
-              data-testid="switch-use-mmap"
-            />
-          </Row>
-
-          <Row label="Context window (n_ctx)" hint='"max" = GGUF train ctx'>
+          <Row label="Context window (n_ctx)" hint='"max" = auto from OOM cap'>
             <Input
               value={gpu.n_ctx}
               onChange={(e) => set({ n_ctx: e.target.value })}
@@ -353,13 +369,23 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="Batch size (n_batch)">
+          <Row label="Batch size (n_batch)" hint="--batch-size">
             <Input
               type="number"
               value={gpu.n_batch}
               onChange={(e) => set({ n_batch: e.target.value })}
               className="bg-background font-mono text-sm border-border"
               data-testid="input-n-batch"
+            />
+          </Row>
+
+          <Row label="Micro-batch size (n_ubatch)" hint="--ubatch-size">
+            <Input
+              type="number"
+              value={gpu.n_ubatch}
+              onChange={(e) => set({ n_ubatch: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              data-testid="input-n-ubatch"
             />
           </Row>
 
@@ -383,6 +409,16 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
+          <Row label="Parallel slots (parallel)" hint="1 = strict cancellation">
+            <Input
+              type="number"
+              value={gpu.parallel}
+              onChange={(e) => set({ parallel: e.target.value })}
+              className="bg-background font-mono text-sm border-border"
+              data-testid="input-parallel"
+            />
+          </Row>
+
           <Row label="Tensor split ratios" hint="e.g. 0.5, 0.5; empty = auto">
             <Input
               value={gpu.tensor_split}
@@ -392,6 +428,53 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
               data-testid="input-tensor-split"
             />
           </Row>
+
+          {/* OOM / context-shrink policy */}
+          <div className="rounded-md border border-orange-500/20 bg-orange-500/5 p-2.5 space-y-3">
+            <div>
+              <Label className="text-foreground text-sm font-semibold">Resource OOM policy</Label>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Controls how the worker shrinks context and retries when llama-server runs out of memory at startup.
+              </p>
+            </div>
+            <Row label="Max auto context (max_auto_n_ctx)" hint="starting n_ctx for 'max'">
+              <Input
+                type="number"
+                value={vram.max_auto_n_ctx}
+                onChange={(e) => setVram({ max_auto_n_ctx: e.target.value })}
+                className="bg-background font-mono text-sm border-border"
+                data-testid="input-max-auto-n-ctx"
+              />
+            </Row>
+            <Row label="Minimum context (min_n_ctx)" hint="OOM shrink floor">
+              <Input
+                type="number"
+                value={vram.min_n_ctx}
+                onChange={(e) => setVram({ min_n_ctx: e.target.value })}
+                className="bg-background font-mono text-sm border-border"
+                data-testid="input-min-n-ctx"
+              />
+            </Row>
+            <Row label="OOM shrink factor" hint="per retry, e.g. 0.75">
+              <Input
+                type="number"
+                step="0.05"
+                value={vram.oom_shrink_factor}
+                onChange={(e) => setVram({ oom_shrink_factor: e.target.value })}
+                className="bg-background font-mono text-sm border-border"
+                data-testid="input-oom-shrink-factor"
+              />
+            </Row>
+            <Row label="Max OOM retries" hint="before giving up">
+              <Input
+                type="number"
+                value={vram.max_oom_retries}
+                onChange={(e) => setVram({ max_oom_retries: e.target.value })}
+                className="bg-background font-mono text-sm border-border"
+                data-testid="input-max-oom-retries"
+              />
+            </Row>
+          </div>
         </div>
       )}
     </div>

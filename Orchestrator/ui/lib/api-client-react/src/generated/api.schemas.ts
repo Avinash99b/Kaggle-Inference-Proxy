@@ -128,19 +128,19 @@ export interface Deployment {
 }
 
 /**
- * tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.
+ * llama-server --split-mode. none = single GPU; layer = split layers across GPUs; row = split rows (best decode TPS on dual-T4).
  */
 export type DeploymentConfigGpuSplitMode = typeof DeploymentConfigGpuSplitMode[keyof typeof DeploymentConfigGpuSplitMode];
 
 
 export const DeploymentConfigGpuSplitMode = {
-  tensor: 'tensor',
+  none: 'none',
   layer: 'layer',
-  auto: 'auto',
+  row: 'row',
 } as const;
 
 /**
- * TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
+ * KV cache quantization for K tensors (--cache-type-k). null = disabled (FP16 default). "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM. Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
  * @nullable
  */
 export type DeploymentConfigGpuCacheTypeK = typeof DeploymentConfigGpuCacheTypeK[keyof typeof DeploymentConfigGpuCacheTypeK] | null;
@@ -152,7 +152,7 @@ export const DeploymentConfigGpuCacheTypeK = {
 } as const;
 
 /**
- * TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).
+ * KV cache quantization for V tensors (--cache-type-v). Should normally match cache_type_k. null = disabled (FP16 default).
  * @nullable
  */
 export type DeploymentConfigGpuCacheTypeV = typeof DeploymentConfigGpuCacheTypeV[keyof typeof DeploymentConfigGpuCacheTypeV] | null;
@@ -164,41 +164,37 @@ export const DeploymentConfigGpuCacheTypeV = {
 } as const;
 
 /**
- * llama.cpp / GPU load settings.
+ * llama-server GPU / context load settings (maps to CLI flags).
  */
 export type DeploymentConfigGpu = {
-  /** Use both GPUs when available (2+ GPUs detected). */
-  attempt_dual_gpu_split?: boolean;
-  /** tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer. */
+  /** llama-server --split-mode. none = single GPU; layer = split layers across GPUs; row = split rows (best decode TPS on dual-T4). */
   split_mode?: DeploymentConfigGpuSplitMode;
   /**
-     * Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (1/GPU_COUNT each).
+     * Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (equal split).
      * @nullable
      */
   tensor_split?: number[] | null;
-  /** Enable llama.cpp flash attention (small decode boost; requires CUDA build). */
+  /** Enable llama-server flash attention (--flash-attn on). */
   flash_attn?: boolean;
-  /** Force CUBLAS (GGML_CUDA_FORCE_CUBLAS=1) when loading model in llama-cpp. */
-  force_cublas?: boolean;
-  /** Offload KV cache and KQV tensors to GPU (offload_kqv=True). */
-  offload_kqv?: boolean;
-  /** Use mmap for model loading (use_mmap=True). */
-  use_mmap?: boolean;
-  /** Context window size, or "max" to use the GGUF train context. */
+  /** Context window size (--ctx-size), or "max" to start from vram_management.max_auto_n_ctx. */
   n_ctx?: number | string;
-  /** Prompt batch size passed to llama.cpp (1024 measured best on dual-T4). */
+  /** Logical batch size (--batch-size; 1024 measured best on dual-T4). */
   n_batch?: number;
-  /** CPU thread count (0 = auto). */
+  /** Physical micro-batch size (--ubatch-size). */
+  n_ubatch?: number;
+  /** CPU thread count (--threads; 0 = auto). */
   n_threads?: number;
-  /** Number of layers to offload to GPU (-1 = all). */
+  /** Layers to offload to GPU (--n-gpu-layers; -1 = all). */
   n_gpu_layers?: number;
+  /** Concurrent request slots (--parallel). The worker uses 1 for cancellation guarantees. */
+  parallel?: number;
   /**
-     * TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
+     * KV cache quantization for K tensors (--cache-type-k). null = disabled (FP16 default). "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM. Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
      * @nullable
      */
   cache_type_k?: DeploymentConfigGpuCacheTypeK;
   /**
-     * TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).
+     * KV cache quantization for V tensors (--cache-type-v). Should normally match cache_type_k. null = disabled (FP16 default).
      * @nullable
      */
   cache_type_v?: DeploymentConfigGpuCacheTypeV;
@@ -231,17 +227,22 @@ export type DeploymentConfigDefaultGeneration = {
 };
 
 /**
- * Optional per-deployment worker/llama.cpp settings. Each section is merged key-by-key over the worker's DEFAULT_CONFIG at notebook run time (see the worker's load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker's inference_server_config.json shape.
+ * Optional per-deployment worker settings for the native llama-server backend. Each section is merged key-by-key over the worker's DEFAULT_CONFIG at notebook run time (see the worker's load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker's inference_server_config.json shape.
  */
 export interface DeploymentConfig {
-  /** Enable vector embedding output mode on the worker model. */
+  /** Launch llama-server with --embeddings to serve /v1/embeddings. */
   enable_embeddings?: boolean;
   /**
-     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null/absent = disabled (no capability detection).
+     * @nullable
+     */
+  enable_mtp?: boolean | null;
+  /**
+     * Optional multimodal projector GGUF filename (maps to llama-server --mmproj).
      * @nullable
      */
   mmproj_file?: string | null;
-  /** llama.cpp / GPU load settings. */
+  /** llama-server GPU / context load settings (maps to CLI flags). */
   gpu?: DeploymentConfigGpu;
   /** VRAM / context-shrink safety knobs. */
   vram_management?: DeploymentConfigVramManagement;

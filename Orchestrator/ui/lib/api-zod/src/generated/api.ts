@@ -106,23 +106,22 @@ export const CreateDeploymentBody = zod.object({
   "model_name": zod.string().nullish(),
   "estimated_quota_hours": zod.number(),
   "config": zod.object({
-  "enable_embeddings": zod.boolean().optional().describe('Enable vector embedding output mode on the worker model.'),
-  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
+  "enable_embeddings": zod.boolean().optional().describe('Launch llama-server with --embeddings to serve \/v1\/embeddings.'),
+  "enable_mtp": zod.boolean().nullish().describe('Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null\/absent = disabled (no capability detection).\n'),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (maps to llama-server --mmproj).'),
   "gpu": zod.object({
-  "attempt_dual_gpu_split": zod.boolean().optional().describe('Use both GPUs when available (2+ GPUs detected).'),
-  "split_mode": zod.enum(['tensor', 'layer', 'auto']).optional().describe('tensor = split tensors across GPUs (best decode TPS, ~2x LAYER on dual-T4); layer = split whole layers; auto = try tensor then fall back to layer.\n'),
-  "tensor_split": zod.array(zod.number()).nullish().describe('Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (1\/GPU_COUNT each).'),
-  "flash_attn": zod.boolean().optional().describe('Enable llama.cpp flash attention (small decode boost; requires CUDA build).'),
-  "force_cublas": zod.boolean().optional().describe('Force CUBLAS (GGML_CUDA_FORCE_CUBLAS=1) when loading model in llama-cpp.'),
-  "offload_kqv": zod.boolean().optional().describe('Offload KV cache and KQV tensors to GPU (offload_kqv=True).'),
-  "use_mmap": zod.boolean().optional().describe('Use mmap for model loading (use_mmap=True).'),
-  "n_ctx": zod.union([zod.number().describe('Context window size, or \"max\" to use the GGUF train context.'),zod.string().describe('Context window size, or \"max\" to use the GGUF train context.')]).optional().describe('Context window size, or \"max\" to use the GGUF train context.'),
-  "n_batch": zod.number().optional().describe('Prompt batch size passed to llama.cpp (1024 measured best on dual-T4).'),
-  "n_threads": zod.number().optional().describe('CPU thread count (0 = auto).'),
-  "n_gpu_layers": zod.number().optional().describe('Number of layers to offload to GPU (-1 = all).'),
-  "cache_type_k": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  \"q4_0\" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid \"q8_0\" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).\n'),
-  "cache_type_v": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('TurboQuant KV cache quantization for V tensors.  Should normally match cache_type_k.  null = disabled (FP16 default).\n')
-}).optional().describe('llama.cpp \/ GPU load settings.'),
+  "split_mode": zod.enum(['none', 'layer', 'row']).optional().describe('llama-server --split-mode. none = single GPU; layer = split layers across GPUs; row = split rows (best decode TPS on dual-T4).\n'),
+  "tensor_split": zod.array(zod.number()).nullish().describe('Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (equal split).'),
+  "flash_attn": zod.boolean().optional().describe('Enable llama-server flash attention (--flash-attn on).'),
+  "n_ctx": zod.union([zod.number().describe('Context window size (--ctx-size), or \"max\" to start from vram_management.max_auto_n_ctx.'),zod.string().describe('Context window size (--ctx-size), or \"max\" to start from vram_management.max_auto_n_ctx.')]).optional().describe('Context window size (--ctx-size), or \"max\" to start from vram_management.max_auto_n_ctx.'),
+  "n_batch": zod.number().optional().describe('Logical batch size (--batch-size; 1024 measured best on dual-T4).'),
+  "n_ubatch": zod.number().optional().describe('Physical micro-batch size (--ubatch-size).'),
+  "n_threads": zod.number().optional().describe('CPU thread count (--threads; 0 = auto).'),
+  "n_gpu_layers": zod.number().optional().describe('Layers to offload to GPU (--n-gpu-layers; -1 = all).'),
+  "parallel": zod.number().optional().describe('Concurrent request slots (--parallel). The worker uses 1 for cancellation guarantees.'),
+  "cache_type_k": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('KV cache quantization for K tensors (--cache-type-k). null = disabled (FP16 default). \"q4_0\" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM. Avoid \"q8_0\" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).\n'),
+  "cache_type_v": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('KV cache quantization for V tensors (--cache-type-v). Should normally match cache_type_k. null = disabled (FP16 default).\n')
+}).optional().describe('llama-server GPU \/ context load settings (maps to CLI flags).'),
   "vram_management": zod.object({
   "headroom_fraction": zod.number().optional().describe('Fraction of VRAM kept as headroom (0.05 = 5%).'),
   "min_n_ctx": zod.number().optional().describe('Floor for automatic context shrinking on OOM.'),
@@ -135,7 +134,7 @@ export const CreateDeploymentBody = zod.object({
   "top_p": zod.number().optional(),
   "max_tokens": zod.number().nullish()
 }).optional().describe('Default generation sampling settings.')
-}).optional().describe('Optional per-deployment worker\/llama.cpp settings. Each section is merged key-by-key over the worker\'s DEFAULT_CONFIG at notebook run time (see the worker\'s load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker\'s inference_server_config.json shape.\n'),
+}).optional().describe('Optional per-deployment worker settings for the native llama-server backend. Each section is merged key-by-key over the worker\'s DEFAULT_CONFIG at notebook run time (see the worker\'s load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker\'s inference_server_config.json shape.\n'),
   "enable_gpu": zod.boolean().optional(),
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),

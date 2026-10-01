@@ -300,9 +300,14 @@ class Orchestrator:
 
     def _build_notebook_generator(self) -> NotebookGenerator:
         """
-        Builds the NotebookGenerator from local file sources (never URLs):
-        the inference client source is mandatory; the subprocess runner
-        source and ssm checkpoint manager source are embedded too.
+        Builds the NotebookGenerator from local file sources (never URLs).
+
+        The native llama-server worker is composed of four sources embedded
+        into the notebook via %%writefile cells, in dependency order:
+        llama_server_binary.py, llama_server_supervisor.py,
+        llama_server_client.py, then the worker entrypoint
+        (inferece_client.py). The entrypoint is mandatory; the three
+        support modules must also be present for a working notebook.
         """
         if not self.config:
             raise RuntimeError("Cannot build NotebookGenerator without config.")
@@ -310,21 +315,27 @@ class Orchestrator:
         worker_source = _load_source_file(
             self.config.inference_client_file, "inference client script"
         )
-        subprocess_source = None
-        if self.config.inference_subprocess_file:
-            subprocess_source = _load_source_file(
-                self.config.inference_subprocess_file, "inference subprocess script"
+        binary_source = None
+        if self.config.llama_server_binary_file:
+            binary_source = _load_source_file(
+                self.config.llama_server_binary_file, "llama-server binary module"
             )
-        _orchestrator_dir = Path(__file__).resolve().parent
-        caps_file = self.config.model_capabilities_file or str(_orchestrator_dir.parent / "Proxy-Client" / "model_capabilities.py")
-        caps_source = None
-        if caps_file and os.path.exists(caps_file):
-            caps_source = _load_source_file(caps_file, "model capabilities script")
-        ssm_file = self.config.ssm_checkpoint_manager_file or str(_orchestrator_dir.parent / "Proxy-Client" / "ssm_checkpoint_manager.py")
-        ssm_source = None
-        if ssm_file and os.path.exists(ssm_file):
-            ssm_source = _load_source_file(ssm_file, "ssm checkpoint manager script")
-        return NotebookGenerator(worker_source, subprocess_source, ssm_source, caps_source)
+        supervisor_source = None
+        if self.config.llama_server_supervisor_file:
+            supervisor_source = _load_source_file(
+                self.config.llama_server_supervisor_file, "llama-server supervisor module"
+            )
+        client_module_source = None
+        if self.config.llama_server_client_file:
+            client_module_source = _load_source_file(
+                self.config.llama_server_client_file, "llama-server client module"
+            )
+        return NotebookGenerator(
+            worker_source,
+            llama_server_binary_source=binary_source,
+            llama_server_supervisor_source=supervisor_source,
+            llama_server_client_source=client_module_source,
+        )
 
     def _load_quotas_from_redis(self) -> None:
         """
@@ -458,7 +469,8 @@ class Orchestrator:
             if missing:
                 logger.warning(
                     f"{len(missing)} account(s) have no cached session: {sorted(missing)}. "
-                    f"Session login in orchestrator is disabled; please seed sessions via generate_kaggle_sessions_redis.py."
+                    f"Session login in orchestrator is disabled; seed sessions into Redis "
+                    f"via generate_kaggle_sessions_env.py (or add them through the GUI)."
                 )
                 for missing_acc in missing:
                     self.sessions._mark_expired(missing_acc, "No cached session found on startup")
@@ -489,7 +501,7 @@ class Orchestrator:
                             logger.warning(f"Failed to load deployment {dep_id} from Redis: {e}")
                     logger.info(f"Loaded {len(self.deployments)} deployment(s) from Redis.")
 
-            logger.info("Starting background tasks (lazy quota refresh, reconciliation & accounts_seeded monitor)...")
+            logger.info("Starting background tasks (lazy quota refresh, status check, reconciliation)...")
             self.start_background_tasks()
 
             logger.info(f"Orchestrator started (lazy): {len(self.accounts)} accounts, "
@@ -500,13 +512,12 @@ class Orchestrator:
             raise
 
     def start_background_tasks(self):
-        """Starts background tasks for quota refresh, status check, reconcile, and Redis seed monitoring."""
+        """Starts background tasks for quota refresh, status check, and reconcile."""
         task1 = asyncio.create_task(self.quota_refresh_loop())
         task2 = asyncio.create_task(self.deployment_status_loop())
         task3 = asyncio.create_task(self.deployment_reconcile_loop())
-        task4 = asyncio.create_task(self._accounts_seeded_monitor_loop())
         asyncio.create_task(self._lazy_refresh_quotas())
-        self.background_tasks = [task1, task2, task3, task4]
+        self.background_tasks = [task1, task2, task3]
 
     async def shutdown(self):
         """Cleanup on process shutdown (closes background tasks, sessions, Redis)."""
@@ -777,45 +788,6 @@ class Orchestrator:
             self.state.save(self.accounts, self.deployments)
         except Exception as e:
             logger.error(f"Lazy quota refresh error: {e}")
-
-    async def _accounts_seeded_monitor_loop(self):
-        """
-        Background task: monitors Redis key 'accounts_seeded' every 2 to 3 seconds.
-        When set to true, reloads sessions, refreshes quotas, resets the flag,
-        and broadcasts updates over WebSocket.
-        """
-        while True:
-            try:
-                await asyncio.sleep(2.5)
-                if self.sessions.redis and self.sessions.redis.available:
-                    raw_val = self.sessions.redis.get("accounts_seeded")
-                    is_seeded = False
-                    if raw_val is not None:
-                        val_str = str(raw_val).strip().lower()
-                        is_seeded = val_str in ("true", "1", "yes")
-
-                    if is_seeded:
-                        logger.info("[ACCOUNTS_SEEDED] Detected accounts_seeded flag in Redis. Reloading sessions and quotas...")
-                        # Reload sessions for all accounts from Redis
-                        self.sessions.load_sessions_from_redis(set(self.accounts.keys()))
-
-                        # Reload all accounts quotas
-                        await self.refresh_quotas(manual_refresh=True)
-                        self.save_state()
-
-                        # Reset the flag in Redis so it triggers only once per seed event
-                        self.sessions.redis.set("accounts_seeded", "false")
-
-                        # Broadcast account and quota updates over WebSocket
-                        await self.websocket.broadcast({
-                            "event": "accounts_updated",
-                            "accounts": [account_to_safe_dict(acc) for acc in self.accounts.values()],
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        })
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Error in _accounts_seeded_monitor_loop: {e}")
 
     async def quota_refresh_loop(self):
         """Background task: refresh quotas periodically."""

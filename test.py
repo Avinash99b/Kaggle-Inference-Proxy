@@ -753,7 +753,7 @@ def main():
         print()
         print("  CONCLUSION: This IP is NOT blocked by Kaggle.")
         print("  If quota checks still fail, the session cookies are expired.")
-        print("  Re-generate sessions with generate_kaggle_sessions_redis.py.")
+        print("  Re-generate sessions with generate_kaggle_sessions_env.py.")
     elif not homepage_ok and quota_no_cookies_ok:
         print()
         print("  CONCLUSION: Homepage gets challenged but API endpoint is reachable.")

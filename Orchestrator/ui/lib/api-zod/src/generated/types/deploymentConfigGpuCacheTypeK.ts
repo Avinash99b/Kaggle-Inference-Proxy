@@ -7,7 +7,7 @@
  */
 
 /**
- * TurboQuant KV cache quantization for K tensors.  null = disabled (FP16 default).  "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM.  Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
+ * KV cache quantization for K tensors (--cache-type-k). null = disabled (FP16 default). "q4_0" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM. Avoid "q8_0" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).
  * @nullable
  */
 export type DeploymentConfigGpuCacheTypeK = typeof DeploymentConfigGpuCacheTypeK[keyof typeof DeploymentConfigGpuCacheTypeK] | null;

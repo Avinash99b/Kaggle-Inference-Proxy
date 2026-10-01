@@ -3,17 +3,16 @@
   "default_generation": {
     "temperature": 0.8,
     "top_p": 0.95,
-    "max_tokens": 512
+    "max_tokens": null
   },
   "transport": {
-    "prefer_websocket": true,
     "ws_path": "/worker/ws",
     "heartbeat_interval_seconds": 5,
+    "ws_ping_interval_seconds": 30,
+    "ws_ping_timeout_seconds": 45,
     "reconnect_initial_backoff_seconds": 2,
     "reconnect_max_backoff_seconds": 60,
-    "ws_failure_threshold_before_poll_fallback": 3,
-    "poll_interval_seconds": 2,
-    "long_poll_wait_seconds": 40
+    "stream_token_stall_timeout_seconds": 300
   },
   "download": {
     "max_retries": 4,
@@ -30,21 +29,46 @@
     "min_n_ctx": 256,
     "oom_shrink_factor": 0.75,
     "max_oom_retries": 4,
-    "max_auto_n_ctx": 65536
-  },
-  "backend_build": {
-    "prefer_prebuilt_wheel": true,
-    "cmake_cuda_args": "-DGGML_CUDA=on"
+    "max_auto_n_ctx": 32768
   },
   "gpu": {
-    "attempt_dual_gpu_split": true,
-    "split_mode": "tensor",
-    "tensor_split": null,
-    "flash_attn": true,
     "n_ctx": "max",
     "n_batch": 1024,
+    "n_ubatch": 512,
     "n_threads": 0,
-    "n_gpu_layers": -1
+    "n_gpu_layers": -1,
+    "split_mode": "layer",
+    "tensor_split": null,
+    "parallel": 1,
+    "flash_attn": true,
+    "cache_type_k": null,
+    "cache_type_v": null
+  },
+  "llama_server": {
+    "binary_url": "https://your-domain.example/movies/llama-server-sm75",
+    "binary_sha256": "c4bd7bae522f60d7380e1aec967e1e6ef5b7d4a20c7ed8ebee73d5e75ee1cd47",
+    "binary_dir": null,
+    "binary_path": null,
+    "host": "127.0.0.1",
+    "port": 0,
+    "build_flags": [
+      "--jinja",
+      "--cont-batching"
+    ],
+    "startup_timeout_seconds": 300,
+    "stop_timeout_seconds": 10,
+    "port_bind_retries": 3,
+    "parent_death_signal": true,
+    "stream_include_usage": false,
+    "request_timeout_seconds": null,
+    "ctx_size": null,
+    "embeddings": false,
+    "enable_mtp": false,
+    "mmproj": null
+  },
+  "cancellation": {
+    "graceful_term_timeout_seconds": 2.0,
+    "job_lock_wait_timeout_seconds": 30
   },
   "logging": {
     "level": "INFO",

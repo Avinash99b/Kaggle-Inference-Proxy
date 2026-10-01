@@ -1,0 +1,453 @@
+"""
+llama_server_client.py
+================================================================================
+Thin HTTP client that forwards worker jobs to the local ``llama-server``
+backend and translates its responses into the worker's existing wire format.
+
+Responsibilities:
+  * Map each job kind to the correct localhost path:
+      - chat       -> POST /v1/chat/completions
+      - completion -> POST /v1/completions
+      - embeddings -> POST /v1/embeddings
+  * Preserve backend error bodies distinctly (so the proxy can surface the
+    real status/detail instead of a generic inference_error).
+  * Non-streaming responses are mapped to the current worker result shape
+    (``text``, ``tool_calls``, ``finish_reason``, ``usage`` /
+    ``embeddings``).
+  * Streaming responses are parsed as real SSE framing incrementally (a
+    response may split a ``data:`` line across chunk boundaries) and emitted
+    as the existing ``stream_chunk`` / ``stream_done``-compatible callbacks.
+  * Tool-call deltas and backend ``usage`` are carried through.
+  * A single active request at a time; ``cancel()`` closes the underlying
+    HTTP response which aborts the in-flight generation.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any, Callable, Dict, List, Optional
+
+try:
+    import requests
+except Exception:  # pragma: no cover
+    requests = None
+
+logger = logging.getLogger("worker.llama_server_client")
+
+
+class BackendError(RuntimeError):
+    """A non-2xx response from llama-server, preserving status and body."""
+
+    def __init__(self, status_code: int, body_text: str, url: str):
+        self.status_code = status_code
+        self.body_text = body_text
+        self.url = url
+        super().__init__(self._format())
+
+    def _format(self) -> str:
+        detail = self.body_text.strip()
+        try:
+            parsed = json.loads(detail)
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    detail = err.get("message") or detail
+                elif isinstance(err, str):
+                    detail = err
+        except Exception:
+            pass
+        return f"backend_error: HTTP {self.status_code}: {detail[:800]}"
+
+
+# --------------------------------------------------------------------------- #
+# Job -> backend request translation
+# --------------------------------------------------------------------------- #
+
+def _clean_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy generation params and drop worker-only keys the backend rejects."""
+    out = dict(params or {})
+    # These are proxy/worker internal hints, not OpenAI/llama-server fields.
+    out.pop("enable_thinking", None)
+    # max_tokens=None means unlimited in our contract; omit it so the backend
+    # generates until EOS/context limit rather than defaulting to a small cap.
+    if out.get("max_tokens") is None:
+        out.pop("max_tokens", None)
+    return out
+
+
+def build_chat_body(payload: Dict[str, Any]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {
+        "messages": payload.get("messages", []),
+        "stream": bool(payload.get("stream", False)),
+    }
+    params = _clean_params(payload.get("params") or {})
+    body.update(params)
+    # Preserve structured tool-calling controls if present at top level.
+    for key in ("tools", "tool_choice", "parallel_tool_calls"):
+        if payload.get(key) is not None:
+            body[key] = payload[key]
+    return body
+
+
+def build_completion_body(payload: Dict[str, Any]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {
+        "prompt": payload.get("prompt", ""),
+        "stream": bool(payload.get("stream", False)),
+    }
+    body.update(_clean_params(payload.get("params") or {}))
+    return body
+
+
+def build_embeddings_body(payload: Dict[str, Any]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"input": payload.get("input", [])}
+    if payload.get("encoding_format") is not None:
+        body["encoding_format"] = payload["encoding_format"]
+    if payload.get("dimensions") is not None:
+        body["dimensions"] = payload["dimensions"]
+    return body
+
+
+def backend_path_for_kind(kind: str) -> str:
+    if kind == "chat":
+        return "/v1/chat/completions"
+    if kind == "embeddings":
+        return "/v1/embeddings"
+    return "/v1/completions"
+
+
+# --------------------------------------------------------------------------- #
+# Response normalization
+# --------------------------------------------------------------------------- #
+
+def _extract_tool_calls(message: Dict[str, Any]) -> Optional[List[dict]]:
+    tool_calls = message.get("tool_calls")
+    if not tool_calls:
+        return None
+    return tool_calls
+
+
+def normalize_completion_response(kind: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a non-streaming backend response to the worker result shape."""
+    choices = data.get("choices") or []
+    usage = data.get("usage") or {}
+
+    if kind == "embeddings":
+        vectors = []
+        for item in data.get("data", []) or []:
+            if isinstance(item, dict) and "embedding" in item:
+                vectors.append(item["embedding"])
+        result: Dict[str, Any] = {"embeddings": vectors}
+        if usage:
+            result["usage"] = usage
+        elif "prompt_tokens" in data:
+            result["usage"] = {
+                "prompt_tokens": data.get("prompt_tokens", 0),
+                "total_tokens": data.get("total_tokens", data.get("prompt_tokens", 0)),
+            }
+        return result
+
+    text = ""
+    tool_calls: Optional[List[dict]] = None
+    finish_reason = "stop"
+    if choices:
+        choice = choices[0]
+        finish_reason = choice.get("finish_reason") or "stop"
+        if kind == "chat":
+            message = choice.get("message") or {}
+            text = message.get("content") or ""
+            tool_calls = _extract_tool_calls(message)
+        else:
+            text = choice.get("text") or ""
+
+    result = {"text": text, "finish_reason": finish_reason, "usage": usage}
+    if tool_calls:
+        result["tool_calls"] = tool_calls
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# SSE parsing
+# --------------------------------------------------------------------------- #
+
+class SSEParser:
+    """Incremental Server-Sent Events parser.
+
+    Feed raw byte/text chunks; get back complete event ``data`` strings. This
+    handles ``data:`` lines split across network chunk boundaries and ignores
+    comment/keepalive lines, exactly as the SSE spec requires.
+    """
+
+    def __init__(self):
+        self._buffer = ""
+        self._data_lines: List[str] = []
+
+    def feed(self, chunk: str) -> List[str]:
+        events: List[str] = []
+        self._buffer += chunk
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            line = line.rstrip("\r")
+            if line == "":
+                if self._data_lines:
+                    events.append("\n".join(self._data_lines))
+                    self._data_lines = []
+                continue
+            if line.startswith(":"):
+                continue  # comment / keepalive
+            if line.startswith("data:"):
+                value = line[len("data:"):]
+                if value.startswith(" "):
+                    value = value[1:]
+                self._data_lines.append(value)
+        return events
+
+    def close(self) -> List[str]:
+        events: List[str] = []
+        if self._buffer:
+            line = self._buffer.rstrip("\r")
+            if line.startswith("data:"):
+                value = line[len("data:"):]
+                if value.startswith(" "):
+                    value = value[1:]
+                self._data_lines.append(value)
+            self._buffer = ""
+        if self._data_lines:
+            events.append("\n".join(self._data_lines))
+            self._data_lines = []
+        return events
+
+
+# --------------------------------------------------------------------------- #
+# Client
+# --------------------------------------------------------------------------- #
+
+class LlamaServerClient:
+    """HTTP client bound to one running llama-server base URL.
+
+    Only one request may be active at a time. The active response is tracked
+    so ``cancel()`` can abort it by closing the socket.
+    """
+
+    def __init__(self, base_url: str, request_timeout: Optional[float] = None,
+                 stream_include_usage: bool = False):
+        self.base_url = base_url.rstrip("/")
+        self.request_timeout = request_timeout
+        # Whether to ask llama-server to emit a usage object in streaming mode
+        # via ``stream_options``. Off by default: some builds reject unknown
+        # request fields, and usage is still captured when the backend sends
+        # it unprompted.
+        self.stream_include_usage = bool(stream_include_usage)
+        self._active_response = None
+        self._session = requests.Session() if requests is not None else None
+
+    # -- request plumbing --------------------------------------------------
+    def _timeout(self) -> Any:
+        if self.request_timeout is None:
+            return (30, None)  # connect timeout, no read timeout (streaming)
+        return (30, self.request_timeout)
+
+    def _post(self, path: str, body: dict, stream: bool):
+        if self._session is None:
+            raise RuntimeError("requests is not available")
+        url = f"{self.base_url}{path}"
+        logger.debug("POST %s (stream=%s)", url, stream)
+        resp = self._session.post(url, json=body, stream=stream, timeout=self._timeout())
+        if resp.status_code >= 400:
+            text = ""
+            try:
+                text = resp.text
+            except Exception:
+                pass
+            raise BackendError(resp.status_code, text, url)
+        return resp
+
+    def close(self) -> None:
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+
+    # -- cancellation ------------------------------------------------------
+    def cancel(self) -> bool:
+        """Abort the active HTTP response, if any. Returns True if aborted."""
+        resp = self._active_response
+        if resp is None:
+            return False
+        try:
+            resp.close()
+            return True
+        except Exception as e:
+            logger.warning("Error closing active backend response: %s", e)
+            return False
+        finally:
+            self._active_response = None
+
+    # -- non-streaming -----------------------------------------------------
+    def run_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        kind = payload.get("kind", "chat")
+        path = backend_path_for_kind(kind)
+        if kind == "chat":
+            body = build_chat_body(payload)
+        elif kind == "embeddings":
+            body = build_embeddings_body(payload)
+        else:
+            body = build_completion_body(payload)
+        # Embeddings have no streaming form; do not inject a stream field the
+        # backend does not expect.
+        if kind != "embeddings":
+            body["stream"] = False
+        resp = self._post(path, body, stream=False)
+        self._active_response = resp
+        try:
+            data = resp.json()
+        finally:
+            self._active_response = None
+            try:
+                resp.close()
+            except Exception:
+                pass
+        return normalize_completion_response(kind, data)
+
+    # -- streaming ---------------------------------------------------------
+    def run_job_streaming(
+        self,
+        payload: Dict[str, Any],
+        on_chunk: Callable[[Optional[str], Optional[str], Optional[List[dict]], Optional[dict]], None],
+    ) -> Dict[str, Any]:
+        """Stream a chat/completion job.
+
+        ``on_chunk(delta_text, finish_reason, tool_calls, usage)`` is invoked
+        for each parsed SSE event that carries meaningful content. Returns the
+        final result dict in the worker shape (``text``, ``tool_calls``,
+        ``finish_reason``, ``usage``).
+
+        The callback signature intentionally matches the existing worker
+        ``on_token`` shape (delta, finish_reason, tool_calls) with an extra
+        usage argument; the worker adapter forwards it to the wire frame.
+        """
+        kind = payload.get("kind", "chat")
+        if kind == "embeddings":
+            raise RuntimeError("embeddings jobs do not support streaming")
+        path = backend_path_for_kind(kind)
+        body = build_chat_body(payload) if kind == "chat" else build_completion_body(payload)
+        body["stream"] = True
+        # Optionally ask llama-server for usage in the final streamed chunk.
+        if self.stream_include_usage and "stream_options" not in body:
+            body["stream_options"] = {"include_usage": True}
+
+        resp = self._post(path, body, stream=True)
+        self._active_response = resp
+
+        parser = SSEParser()
+        accumulated_text: List[str] = []
+        accumulated_tool_calls: List[dict] = []
+        finish_reason: Optional[str] = None
+        usage: Optional[dict] = None
+        got_done = False
+
+        try:
+            for raw_line in resp.iter_lines(decode_unicode=False):
+                if raw_line is None:
+                    continue
+                if isinstance(raw_line, bytes):
+                    line = raw_line.decode("utf-8", "replace")
+                else:
+                    line = raw_line
+                for data in parser.feed(line + "\n"):
+                    if data.strip() == "[DONE]":
+                        got_done = True
+                        break
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError:
+                        logger.debug("Skipping non-JSON SSE data: %r", data[:200])
+                        continue
+
+                    if isinstance(event.get("usage"), dict):
+                        usage = event["usage"]
+
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    if choice.get("finish_reason") is not None:
+                        finish_reason = choice["finish_reason"]
+
+                    delta_text = None
+                    tool_calls = None
+                    delta = choice.get("delta")
+                    if delta is None and kind == "completion":
+                        delta_text = choice.get("text")
+                    elif isinstance(delta, dict):
+                        delta_text = delta.get("content")
+                        tool_calls = delta.get("tool_calls")
+
+                    if delta_text:
+                        accumulated_text.append(delta_text)
+                    if tool_calls:
+                        _merge_tool_call_deltas(accumulated_tool_calls, tool_calls)
+                    if delta_text or tool_calls or choice.get("finish_reason") is not None:
+                        on_chunk(delta_text, choice.get("finish_reason"),
+                                 tool_calls, event.get("usage"))
+                if got_done:
+                    break
+            # Flush any trailing partial event.
+            for data in parser.close():
+                if data.strip() == "[DONE]":
+                    continue
+                try:
+                    event = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(event.get("usage"), dict):
+                    usage = event["usage"]
+        finally:
+            self._active_response = None
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+        result: Dict[str, Any] = {
+            "text": "".join(accumulated_text),
+            "finish_reason": finish_reason or ("tool_calls" if accumulated_tool_calls else "stop"),
+        }
+        if accumulated_tool_calls:
+            result["tool_calls"] = accumulated_tool_calls
+        if usage:
+            result["usage"] = usage
+        return result
+
+
+def _merge_tool_call_deltas(accumulated: List[dict], deltas: List[dict]) -> None:
+    """Merge OpenAI-style incremental tool_call deltas into full tool calls.
+
+    Each delta carries an ``index`` identifying which tool call it belongs to;
+    ``function.arguments`` arrives as fragments that must be concatenated.
+    """
+    for delta in deltas:
+        if not isinstance(delta, dict):
+            continue
+        # ``index`` may be missing OR explicitly null in some backends. A
+        # null/invalid index means "continue the current tool call", so fall
+        # back to the last accumulated entry (or 0 if none yet), never crash.
+        raw_idx = delta.get("index")
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+            idx = max(0, len(accumulated) - 1)
+        else:
+            idx = raw_idx
+        while len(accumulated) <= idx:
+            accumulated.append({"id": None, "type": "function",
+                                "function": {"name": "", "arguments": ""}})
+        target = accumulated[idx]
+        if delta.get("id"):
+            target["id"] = delta["id"]
+        if delta.get("type"):
+            target["type"] = delta["type"]
+        fn = delta.get("function") or {}
+        if fn.get("name"):
+            target["function"]["name"] = fn["name"]
+        if fn.get("arguments"):
+            target["function"]["arguments"] += fn["arguments"]

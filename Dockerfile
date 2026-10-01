@@ -20,7 +20,7 @@ COPY Orchestrator/ui/artifacts/dashboard/ artifacts/dashboard/
 RUN pnpm install --frozen-lockfile
 
 WORKDIR /workspace/lib/api-spec
-RUN pnpm run codegen || true
+RUN pnpm run codegen
 
 WORKDIR /workspace
 ENV BASE_PATH=/
@@ -55,8 +55,9 @@ RUN pip install -r /tmp/orch_reqs.txt -r /tmp/proxy_reqs.txt
 # Copy application files
 COPY Orchestrator/ ./Orchestrator/
 COPY Proxy-Server/ ./Proxy-Server/
-# Worker scripts (inferece_client.py / inference_runner_proc.py) are
-# embedded into generated Kaggle notebooks via %%writefile cells, so they
+# The four llama-server worker sources (inferece_client.py,
+# llama_server_binary.py, llama_server_supervisor.py, llama_server_client.py)
+# are embedded into generated Kaggle notebooks via %%writefile cells, so they
 # must be present in the image -- no URLs are fetched at deploy time.
 COPY Proxy-Client/ ./Proxy-Client/
 

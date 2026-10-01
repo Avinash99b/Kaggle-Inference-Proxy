@@ -386,7 +386,7 @@ export function DeploymentsTab() {
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-muted-foreground">Split</span>
                         <span className="font-mono text-foreground font-medium">
-                          {(dep.config as any).gpu.attempt_dual_gpu_split === false ? 'single' : (dep.config as any).gpu.split_mode ?? 'tensor'}
+                          {(dep.config as any).gpu.split_mode ?? 'layer'}
                         </span>
                       </div>
                     )}
