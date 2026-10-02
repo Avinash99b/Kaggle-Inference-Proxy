@@ -357,6 +357,7 @@ class SessionRotationCoordinator:
                 enable_gpu=getattr(deployment, "enable_gpu", True),
                 keep_alive=getattr(deployment, "keep_alive", False),
                 is_persistent=True,
+                is_public=getattr(deployment, "is_public", True),
                 rotation_strategy=strategy,
                 rotation_threshold_minutes=deployment.rotation_threshold_minutes,
                 rotation_parent_id=deployment_id,

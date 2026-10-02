@@ -36,6 +36,7 @@ import {
   Upload,
   Cpu,
   RotateCcw,
+  Globe,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -361,6 +362,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   // Execution & Hardware Settings
   const [enableGpu, setEnableGpu] = useState(true);
   const [isPersistent, setIsPersistent] = useState(false);
+  const [isPublic, setIsPublic] = useState(true);
   const [keepAlive, setKeepAlive] = useState(false);
   const [rotationStrategy, setRotationStrategy] = useState<'drain' | 'stop_then_start'>('drain');
 
@@ -425,6 +427,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
       setEnableGpu(initialDeployment.enable_gpu !== false);
       setIsPersistent(!!initialDeployment.is_persistent);
+      setIsPublic(initialDeployment.is_public !== false);
       setKeepAlive(!!initialDeployment.keep_alive);
       setRotationStrategy((initialDeployment.rotation_strategy as any) || 'drain');
 
@@ -457,6 +460,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       setNotebookEnvVars('');
       setEnableGpu(true);
       setIsPersistent(false);
+      setIsPublic(true);
       setKeepAlive(false);
       setRotationStrategy('drain');
       setHours('1');
@@ -587,6 +591,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       estimated_quota_hours: parseFloat(hours),
       enable_gpu: gpuSetting,
       is_persistent: isPersistent,
+      is_public: isPublic,
       keep_alive: keepAlive,
       rotation_strategy: rotationStrategy,
     };
@@ -1037,6 +1042,24 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                 type="checkbox"
                 checked={keepAlive}
                 onChange={(e) => setKeepAlive(e.target.checked)}
+                className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-1 border-t border-border/40">
+              <div className="space-y-0.5">
+                <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-sky-400" />
+                  Public Deployment
+                </Label>
+                <p className="text-[10px] text-muted-foreground">
+                  Make the Kaggle notebook publicly visible (defaults to public).
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={isPublic}
+                onChange={(e) => setIsPublic(e.target.checked)}
                 className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
               />
             </div>

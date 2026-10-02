@@ -96,6 +96,7 @@ export const ListDeploymentsResponse = zod.object({
   "enable_gpu": zod.boolean().optional(),
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
+  "is_public": zod.boolean().optional().describe('Whether the Kaggle notebook is public'),
   "rotation_status": zod.string().optional(),
   "rotation_target_id": zod.string().nullish(),
   "rotation_strategy": zod.string().nullish(),
@@ -108,6 +109,8 @@ export const ListDeploymentsResponse = zod.object({
 /**
  * @summary Deploy a model to a Kaggle account
  */
+export const createDeploymentBodyIsPublicDefault = true;
+
 export const CreateDeploymentBody = zod.object({
   "account_id": zod.string(),
   "workload_type": zod.enum(['model', 'script', 'notebook']).optional(),
@@ -150,6 +153,7 @@ export const CreateDeploymentBody = zod.object({
   "enable_gpu": zod.boolean().optional(),
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
+  "is_public": zod.boolean().default(createDeploymentBodyIsPublicDefault).describe('Whether the Kaggle notebook is public'),
   "rotation_strategy": zod.enum(['drain', 'stop_then_start']).optional(),
   "rotation_threshold_minutes": zod.number().optional()
 })
@@ -162,7 +166,8 @@ export const CreateDeploymentResponse = zod.object({
   "worker_id": zod.string().nullish(),
   "workload_type": zod.string().optional(),
   "enable_gpu": zod.boolean().optional(),
-  "is_persistent": zod.boolean().optional()
+  "is_persistent": zod.boolean().optional(),
+  "is_public": zod.boolean().optional()
 })
 
 
@@ -201,10 +206,11 @@ export const GetOrchestratorSettingsResponse = zod.record(zod.string(), zod.unkn
  * @summary Update orchestrator runtime settings
  */
 
-
+export const updateOrchestratorSettingsBodyDefaultDeploymentIsPublicDefault = true;
 
 export const UpdateOrchestratorSettingsBody = zod.object({
-  "max_deployments_per_account": zod.number().min(1).optional().describe('Maximum concurrent active deployments allowed per Kaggle account (minimum 1).')
+  "max_deployments_per_account": zod.number().min(1).optional().describe('Maximum concurrent active deployments allowed per Kaggle account (minimum 1).'),
+  "default_deployment_is_public": zod.boolean().default(updateOrchestratorSettingsBodyDefaultDeploymentIsPublicDefault).describe('Whether new deployments default to public on Kaggle.')
 })
 
 export const UpdateOrchestratorSettingsResponse = zod.record(zod.string(), zod.unknown())

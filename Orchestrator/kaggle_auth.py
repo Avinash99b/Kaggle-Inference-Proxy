@@ -692,13 +692,14 @@ class KaggleService:
                         f"({sorted(VALID_MACHINE_SHAPES)}); sending it through as-is."
                     )
 
+            is_public = getattr(deployment, "is_public", True)
             metadata = {
                 "id": kernel_id,
                 "title": notebook_slug,
                 "code_file": notebook_filename,
                 "language": "python",
                 "kernel_type": "notebook",
-                "is_private": True,
+                "is_private": not bool(is_public),
                 "enable_gpu": bool(enable_gpu),
                 "enable_tpu": bool(config.enable_tpu) if enable_gpu else False,
                 "enable_internet": True,

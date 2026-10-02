@@ -627,6 +627,54 @@ class TestMaxDeploymentsAdversarialRegressions(unittest.TestCase):
         self.assertEqual(dash_acc["active_deployment_id"], "d-dash")
         self.assertEqual(dash_acc["active_deployment_ids"], ["d-dash"])
 
+    def test_create_deployment_is_public_toggle_and_settings(self):
+        """7. Verify is_public toggle on creation and fallback to default_deployment_is_public setting."""
+        orch = Orchestrator()
+        orch.runtime_settings.max_deployments_per_account = 10
+        orch.generator = MagicMock()
+        orch.generator.generate.return_value = {"cells": []}
+        orch.kaggle = MagicMock()
+        orch.kaggle.upload_notebook = AsyncMock(return_value=("slug-1", "https://kaggle.com/code/user/slug-1"))
+        orch.kaggle.get_notebook_last_run_time = AsyncMock(return_value=123.4)
+
+        acc = AccountState(username="acc-pub", kaggle_api_token="tok")
+        orch.accounts["acc-pub"] = acc
+
+        # 1. Default creation -> is_public is True
+        dep1 = asyncio.run(orch.create_deployment(
+            account_id="acc-pub",
+            model_repo="r/m",
+            model_file="m.gguf",
+        ))
+        self.assertTrue(dep1.is_public)
+
+        # 2. Explicit is_public=False -> is_public is False
+        dep2 = asyncio.run(orch.create_deployment(
+            account_id="acc-pub",
+            model_repo="r/m",
+            model_file="m.gguf",
+            is_public=False,
+        ))
+        self.assertFalse(dep2.is_public)
+
+        # 3. Setting default_deployment_is_public=False
+        orch.runtime_settings.default_deployment_is_public = False
+        dep3 = asyncio.run(orch.create_deployment(
+            account_id="acc-pub",
+            model_repo="r/m",
+            model_file="m.gguf",
+        ))
+        self.assertFalse(dep3.is_public)
+
+        # 4. Explicit override beats setting
+        dep4 = asyncio.run(orch.create_deployment(
+            account_id="acc-pub",
+            model_repo="r/m",
+            model_file="m.gguf",
+            is_public=True,
+        ))
+        self.assertTrue(dep4.is_public)
+
 
 if __name__ == "__main__":
     unittest.main()

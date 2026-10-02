@@ -298,6 +298,82 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
             self.assertIn("last_quota_update", saved_dict)
             self.assertIsInstance(saved_dict["last_quota_update"], float)
 
+    def test_upload_notebook_metadata_is_public(self):
+        """Verify kernels_push kernel-metadata.json is generated with is_private=False."""
+        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
+        service = KaggleService(session_manager=KaggleSessionManager())
+
+        acc = AccountState(
+            username="test-acc",
+            kaggle_api_token="KGAT_test",
+        )
+        dep = DeploymentState(
+            deployment_id="dep-pub-1",
+            account_id="test-acc",
+            enable_gpu=True,
+        )
+        cfg = OrchestratorConfig(
+            proxy_url="http://proxy:8000",
+            proxy_shared_secret="secret",
+            orchestrator_api_shared_secret="secret",
+        )
+
+        with patch.object(service, "_authenticated_api") as mock_auth_ctx:
+            mock_api = MagicMock()
+            mock_api.kernels_push.return_value = MagicMock(error=None)
+            mock_auth_ctx.return_value.__enter__.return_value = mock_api
+
+            slug, url = asyncio.run(service.upload_notebook(acc, {"cells": []}, dep, cfg))
+
+            self.assertEqual(slug, "orchestrated-inference-dep-pub-1")
+            self.assertIn("test-acc/orchestrated-inference-dep-pub-1", url)
+            mock_api.kernels_push.assert_called_once()
+            kernel_dir = mock_api.kernels_push.call_args[0][0]
+            metadata_path = os.path.join(kernel_dir, "kernel-metadata.json")
+            self.assertTrue(os.path.exists(metadata_path))
+            with open(metadata_path) as f:
+                metadata = json.load(f)
+            self.assertFalse(metadata["is_private"])
+            self.assertTrue(metadata["enable_internet"])
+
+    def test_upload_notebook_metadata_is_private_when_configured(self):
+        """Verify kernels_push kernel-metadata.json sets is_private=True when is_public=False."""
+        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
+        service = KaggleService(session_manager=KaggleSessionManager())
+
+        acc = AccountState(
+            username="test-acc",
+            kaggle_api_token="KGAT_test",
+        )
+        dep = DeploymentState(
+            deployment_id="dep-priv-1",
+            account_id="test-acc",
+            enable_gpu=True,
+            is_public=False,
+        )
+        cfg = OrchestratorConfig(
+            proxy_url="http://proxy:8000",
+            proxy_shared_secret="secret",
+            orchestrator_api_shared_secret="secret",
+        )
+
+        with patch.object(service, "_authenticated_api") as mock_auth_ctx:
+            mock_api = MagicMock()
+            mock_api.kernels_push.return_value = MagicMock(error=None)
+            mock_auth_ctx.return_value.__enter__.return_value = mock_api
+
+            slug, url = asyncio.run(service.upload_notebook(acc, {"cells": []}, dep, cfg))
+
+            mock_api.kernels_push.assert_called_once()
+            kernel_dir = mock_api.kernels_push.call_args[0][0]
+            metadata_path = os.path.join(kernel_dir, "kernel-metadata.json")
+            self.assertTrue(os.path.exists(metadata_path))
+            with open(metadata_path) as f:
+                metadata = json.load(f)
+            self.assertTrue(metadata["is_private"])
+            self.assertTrue(metadata["enable_internet"])
+
+
 
 class TestSessionLifetimeAndRotation(unittest.TestCase):
     """Tests covering session lifetime calculation and rotation coordinator logic."""

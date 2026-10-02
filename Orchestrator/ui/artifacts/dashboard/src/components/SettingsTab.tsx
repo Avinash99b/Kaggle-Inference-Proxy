@@ -116,6 +116,7 @@ export function SettingsTab() {
         deployment_status_check_interval_seconds: d.deployment_status_check_interval_seconds ?? 30,
         deployment_reconcile_interval_seconds: d.deployment_reconcile_interval_seconds ?? 3600,
         max_deployments_per_account: d.max_deployments_per_account ?? 1,
+        default_deployment_is_public: d.default_deployment_is_public ?? true,
         quota_refresh_interval_minutes: q.quota_refresh_interval_minutes ?? 10.0,
         scheduled_auto_kill_enabled: s.scheduled_auto_kill_enabled ?? false,
         scheduled_auto_kill_time: s.scheduled_auto_kill_time ?? '03:00',
@@ -661,6 +662,17 @@ export function SettingsTab() {
               <Switch
                 checked={Boolean(orchDraft.enable_tpu)}
                 onCheckedChange={(checked) => setOrchDraft({ ...orchDraft, enable_tpu: checked })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-border/50">
+              <div className="space-y-0.5">
+                <Label className="text-xs font-medium text-foreground">Default Deployment Visibility (Public)</Label>
+                <p className="text-[11px] text-muted-foreground">Make Kaggle notebooks publicly accessible by default on creation.</p>
+              </div>
+              <Switch
+                checked={orchDraft.default_deployment_is_public !== false}
+                onCheckedChange={(checked) => setOrchDraft({ ...orchDraft, default_deployment_is_public: checked })}
               />
             </div>
           </div>

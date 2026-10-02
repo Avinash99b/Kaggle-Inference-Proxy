@@ -17,4 +17,5 @@ export interface DeploymentResult {
   workload_type?: string;
   enable_gpu?: boolean;
   is_persistent?: boolean;
+  is_public?: boolean;
 }

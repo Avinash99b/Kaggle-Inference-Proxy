@@ -42,6 +42,8 @@ export interface Deployment {
   enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
+  /** Whether the Kaggle notebook is public */
+  is_public?: boolean;
   rotation_status?: string;
   /** @nullable */
   rotation_target_id?: string | null;

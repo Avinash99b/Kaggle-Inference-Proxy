@@ -326,6 +326,7 @@ class Orchestrator:
                 "deployment_status_check_interval_seconds": self.runtime_settings.deployment_status_check_interval_seconds,
                 "deployment_reconcile_interval_seconds": self.runtime_settings.deployment_reconcile_interval_seconds,
                 "max_deployments_per_account": self.runtime_settings.max_deployments_per_account,
+                "default_deployment_is_public": getattr(self.runtime_settings, "default_deployment_is_public", True),
             },
             "quotas": {
                 "quota_refresh_interval_minutes": self.runtime_settings.quota_refresh_interval_minutes,
@@ -542,6 +543,7 @@ class Orchestrator:
                 max_deployments_per_account=coerce_max_deployments_per_account(
                     self.config.max_deployments_per_account
                 ),
+                default_deployment_is_public=bool(self.config.default_deployment_is_public),
                 logging_level=str(self.config.logging_level),
             )
 
@@ -1168,6 +1170,7 @@ class Orchestrator:
                     enable_gpu=getattr(deployment, "enable_gpu", True),
                     keep_alive=getattr(deployment, "keep_alive", False),
                     is_persistent=getattr(deployment, "is_persistent", False),
+                    is_public=getattr(deployment, "is_public", True),
                     rotation_strategy=getattr(deployment, "rotation_strategy", ROTATION_STRATEGY_DRAIN),
                     rotation_threshold_minutes=deployment.rotation_threshold_minutes,
                 )
@@ -1221,11 +1224,17 @@ class Orchestrator:
         enable_gpu: bool = True,
         keep_alive: bool = False,
         is_persistent: bool = False,
+        is_public: Optional[bool] = None,
         rotation_strategy: str = ROTATION_STRATEGY_DRAIN,
         rotation_threshold_minutes: float = DEFAULT_ROTATION_THRESHOLD_MINUTES,
         rotation_parent_id: Optional[str] = None,
     ) -> DeploymentState:
         """Create and deploy a new workload (Model, Python Script, or Jupyter Notebook)."""
+
+        if is_public is None:
+            is_public = getattr(self.runtime_settings, "default_deployment_is_public", True)
+        else:
+            is_public = bool(is_public)
 
         if workload_type not in VALID_WORKLOAD_TYPES:
             raise HTTPException(
@@ -1353,6 +1362,7 @@ class Orchestrator:
                 enable_gpu=enable_gpu,
                 keep_alive=keep_alive,
                 is_persistent=is_persistent,
+                is_public=is_public,
                 rotation_status="none",
                 rotation_strategy=rotation_strategy,
                 rotation_threshold_minutes=rotation_threshold_minutes,
@@ -1387,6 +1397,7 @@ class Orchestrator:
                 "account_id": account_id,
                 "workload_type": workload_type,
                 "is_persistent": is_persistent,
+                "is_public": is_public,
                 "notebook_url": notebook_url,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             })

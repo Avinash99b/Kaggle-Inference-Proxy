@@ -241,6 +241,7 @@ async def list_deployments():
                 "enable_gpu": getattr(d, "enable_gpu", True),
                 "keep_alive": getattr(d, "keep_alive", False),
                 "is_persistent": getattr(d, "is_persistent", False),
+                "is_public": getattr(d, "is_public", True),
                 "rotation_status": getattr(d, "rotation_status", "none"),
                 "rotation_target_id": getattr(d, "rotation_target_id", None),
                 "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
@@ -282,6 +283,7 @@ async def get_deployment(deployment_id: str):
         "enable_gpu": getattr(d, "enable_gpu", True),
         "keep_alive": getattr(d, "keep_alive", False),
         "is_persistent": getattr(d, "is_persistent", False),
+        "is_public": getattr(d, "is_public", True),
         "rotation_status": getattr(d, "rotation_status", "none"),
         "rotation_target_id": getattr(d, "rotation_target_id", None),
         "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
@@ -487,6 +489,11 @@ async def deploy(body: dict):
         enable_gpu = bool(body.get("enable_gpu", True)) if body.get("enable_gpu") is not None else True
         keep_alive = bool(body.get("keep_alive", False))
         is_persistent = bool(body.get("is_persistent", False))
+        is_public = body.get("is_public")
+        if is_public is not None:
+            is_public = bool(is_public)
+        else:
+            is_public = getattr(orch.runtime_settings, "default_deployment_is_public", True)
         rotation_strategy = body.get("rotation_strategy") or "drain"
         rotation_threshold_minutes = float(body.get("rotation_threshold_minutes") or 45.0)
 
@@ -523,6 +530,7 @@ async def deploy(body: dict):
             enable_gpu=enable_gpu,
             keep_alive=keep_alive,
             is_persistent=is_persistent,
+            is_public=is_public,
             rotation_strategy=rotation_strategy,
             rotation_threshold_minutes=rotation_threshold_minutes,
         )
@@ -536,6 +544,7 @@ async def deploy(body: dict):
             "workload_type": deployment.workload_type,
             "enable_gpu": deployment.enable_gpu,
             "is_persistent": deployment.is_persistent,
+            "is_public": getattr(deployment, "is_public", True),
         }
 
     except HTTPException:
@@ -627,6 +636,7 @@ async def dashboard_json():
             "enable_gpu": getattr(d, "enable_gpu", True),
             "keep_alive": getattr(d, "keep_alive", False),
             "is_persistent": getattr(d, "is_persistent", False),
+            "is_public": getattr(d, "is_public", True),
             "rotation_status": getattr(d, "rotation_status", "none"),
             "rotation_target_id": getattr(d, "rotation_target_id", None),
             "rotation_strategy": getattr(d, "rotation_strategy", "drain"),

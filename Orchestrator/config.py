@@ -238,6 +238,7 @@ class DeploymentState:
     enable_gpu: bool = True
     keep_alive: bool = False
     is_persistent: bool = False
+    is_public: bool = True
     rotation_status: str = "none"  # "none" | "active" | "triggered" | "provisioning" | "validating" | "handover" | "draining" | "retiring" | "completed" | "failed"
     rotation_target_id: Optional[str] = None
     rotation_parent_id: Optional[str] = None
@@ -275,6 +276,7 @@ class DeploymentState:
         enable_gpu: bool = True,
         keep_alive: bool = False,
         is_persistent: bool = False,
+        is_public: bool = True,
         rotation_status: str = "none",
         rotation_target_id: Optional[str] = None,
         rotation_parent_id: Optional[str] = None,
@@ -312,6 +314,7 @@ class DeploymentState:
         self.enable_gpu = enable_gpu
         self.keep_alive = keep_alive
         self.is_persistent = is_persistent
+        self.is_public = is_public
         self.rotation_status = rotation_status
         self.rotation_target_id = rotation_target_id
         self.rotation_parent_id = rotation_parent_id
@@ -463,6 +466,7 @@ class OrchestratorRuntimeSettings:
     scheduled_auto_kill_time: str = "03:00"
     session_limit_hours: float = 11.0
     max_deployments_per_account: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT
+    default_deployment_is_public: bool = True
     logging_level: str = "INFO"
 
 
@@ -495,6 +499,7 @@ class OrchestratorConfig:
     scheduled_auto_kill_time: str = "03:00"
     session_limit_hours: float = 11.0
     max_deployments_per_account: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT
+    default_deployment_is_public: bool = True
     logging_level: str = "INFO"
 
 
@@ -602,6 +607,7 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
             max_deployments_per_account=coerce_max_deployments_per_account(
                 config_dict.get("max_deployments_per_account")
             ),
+            default_deployment_is_public=bool(config_dict.get("default_deployment_is_public", True)),
             logging_level=str(config_dict.get("logging_level", "INFO")),
         )
     except HTTPException:

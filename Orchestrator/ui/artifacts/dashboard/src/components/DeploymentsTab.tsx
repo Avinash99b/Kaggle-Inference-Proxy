@@ -328,6 +328,15 @@ export function DeploymentsTab() {
                           persistent
                         </span>
                       )}
+                      {dep.is_public === false ? (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/20" title="Private Kaggle notebook">
+                          private
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" title="Public Kaggle notebook">
+                          public
+                        </span>
+                      )}
                     </div>
                   </CardTitle>
                   <CardDescription className="text-xs font-mono truncate text-muted-foreground" title={dep.model_repo || ''}>

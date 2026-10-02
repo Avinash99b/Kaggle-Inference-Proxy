@@ -12,5 +12,7 @@ export interface OrchestratorSettingsInput {
      * @minimum 1
      */
   max_deployments_per_account?: number;
+  /** Whether new deployments default to public on Kaggle. */
+  default_deployment_is_public?: boolean;
   [key: string]: unknown;
  }

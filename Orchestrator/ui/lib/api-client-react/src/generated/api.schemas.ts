@@ -19,6 +19,8 @@ export interface OrchestratorSettingsInput {
      * @minimum 1
      */
   max_deployments_per_account?: number;
+  /** Whether new deployments default to public on Kaggle. */
+  default_deployment_is_public?: boolean;
   [key: string]: unknown;
  }
 
@@ -140,6 +142,8 @@ export interface Deployment {
   enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
+  /** Whether the Kaggle notebook is public */
+  is_public?: boolean;
   rotation_status?: string;
   /** @nullable */
   rotation_target_id?: string | null;
@@ -318,6 +322,8 @@ export interface DeploymentInput {
   enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
+  /** Whether the Kaggle notebook is public */
+  is_public?: boolean;
   rotation_strategy?: DeploymentInputRotationStrategy;
   rotation_threshold_minutes?: number;
 }
@@ -333,6 +339,7 @@ export interface DeploymentResult {
   workload_type?: string;
   enable_gpu?: boolean;
   is_persistent?: boolean;
+  is_public?: boolean;
 }
 
 export interface StopResult {

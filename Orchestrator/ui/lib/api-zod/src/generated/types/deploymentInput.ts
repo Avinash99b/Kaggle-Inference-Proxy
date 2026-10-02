@@ -30,6 +30,8 @@ export interface DeploymentInput {
   enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
+  /** Whether the Kaggle notebook is public */
+  is_public?: boolean;
   rotation_strategy?: DeploymentInputRotationStrategy;
   rotation_threshold_minutes?: number;
 }

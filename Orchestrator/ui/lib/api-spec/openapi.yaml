@@ -435,6 +435,10 @@ components:
           type: integer
           minimum: 1
           description: Maximum concurrent active deployments allowed per Kaggle account (minimum 1).
+        default_deployment_is_public:
+          type: boolean
+          default: true
+          description: Whether new deployments default to public on Kaggle.
       additionalProperties: true
     OrchestratorAccountInput:
       type: object
@@ -617,6 +621,9 @@ components:
           type: boolean
         is_persistent:
           type: boolean
+        is_public:
+          type: boolean
+          description: Whether the Kaggle notebook is public
         rotation_status:
           type: string
         rotation_target_id:
@@ -816,6 +823,10 @@ components:
           type: boolean
         is_persistent:
           type: boolean
+        is_public:
+          type: boolean
+          default: true
+          description: Whether the Kaggle notebook is public
         rotation_strategy:
           type: string
           enum:
@@ -848,6 +859,8 @@ components:
         enable_gpu:
           type: boolean
         is_persistent:
+          type: boolean
+        is_public:
           type: boolean
       required:
       - deployment_id
