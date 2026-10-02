@@ -123,6 +123,7 @@ export const CreateDeploymentBody = zod.object({
   "config": zod.object({
   "enable_embeddings": zod.boolean().optional().describe('Launch llama-server with --embeddings to serve \/v1\/embeddings.'),
   "enable_mtp": zod.boolean().nullish().describe('Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null\/absent = disabled (no capability detection).\n'),
+  "spec_draft_n_max": zod.number().nullish().describe('Maximum draft tokens for MTP speculative decoding (--spec-draft-n-max). Only valid when enable_mtp is true. Controls how many speculative tokens the draft model generates per generation step.\n'),
   "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (maps to llama-server --mmproj).'),
   "gpu": zod.object({
   "split_mode": zod.enum(['none', 'layer', 'row']).optional().describe('llama-server --split-mode. none = single GPU; layer = split layers across GPUs; row = split rows (best decode TPS on dual-T4).\n'),

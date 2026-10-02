@@ -21,6 +21,11 @@ export interface DeploymentConfig {
      */
   enable_mtp?: boolean | null;
   /**
+     * Maximum draft tokens for MTP speculative decoding (--spec-draft-n-max). Only valid when enable_mtp is true. Controls how many speculative tokens the draft model generates per generation step.
+     * @nullable
+     */
+  spec_draft_n_max?: number | null;
+  /**
      * Optional multimodal projector GGUF filename (maps to llama-server --mmproj).
      * @nullable
      */

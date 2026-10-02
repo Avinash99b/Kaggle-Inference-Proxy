@@ -668,6 +668,14 @@ components:
             Explicitly enable native MTP speculative decoding. When true the
             worker adds --spec-type draft-mtp to llama-server. null/absent =
             disabled (no capability detection).
+        spec_draft_n_max:
+          type:
+          - integer
+          - 'null'
+          description: >
+            Maximum draft tokens for MTP speculative decoding (--spec-draft-n-max).
+            Only valid when enable_mtp is true. Controls how many speculative
+            tokens the draft model generates per generation step.
         mmproj_file:
           type:
           - string

@@ -28,6 +28,7 @@ type CacheType = 'q4_0' | 'q8_0';
 export interface LlamaConfigState {
   enable_embeddings: boolean;
   enable_mtp: boolean;
+  spec_draft_n_max?: number | null;
   gpu: {
     split_mode: SplitMode;
     flash_attn: boolean;
@@ -52,6 +53,7 @@ export interface LlamaConfigState {
 export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
   enable_embeddings: false,
   enable_mtp: false,
+  spec_draft_n_max: null,
   gpu: {
     split_mode: 'layer',
     flash_attn: true,
@@ -79,6 +81,7 @@ function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
   return {
     enable_embeddings: Boolean(config?.enable_embeddings),
     enable_mtp: config?.enable_mtp === true,
+    spec_draft_n_max: config?.spec_draft_n_max ?? null,
     gpu: {
       split_mode: ((gpu.split_mode as SplitMode) ?? 'layer'),
       flash_attn: gpu.flash_attn === undefined ? true : Boolean(gpu.flash_attn),
@@ -110,7 +113,12 @@ function intOrUndefined(value: string): number | undefined {
 export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig | undefined {
   const resConfig: DeploymentConfig = {};
   if (state.enable_embeddings) resConfig.enable_embeddings = true;
-  if (state.enable_mtp) resConfig.enable_mtp = true;
+  if (state.enable_mtp) {
+    resConfig.enable_mtp = true;
+    if (typeof state.spec_draft_n_max === 'number') {
+      resConfig.spec_draft_n_max = state.spec_draft_n_max;
+    }
+  }
 
   const gpu: NonNullable<DeploymentConfig['gpu']> = {};
   if (state.gpu.split_mode !== 'layer') gpu.split_mode = state.gpu.split_mode;
@@ -265,7 +273,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 Native MTP speculative decoding
               </Label>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Adds <code className="font-mono text-[11px] text-violet-400">--spec-type draft-mtp</code>. Only enable for models that ship an MTP head.
+                Enables draft model for speculative decoding (<code className="font-mono text-[11px] text-violet-400">--spec-type draft-mtp</code>). Only enable for models with MTP layers.
               </p>
             </div>
             <Switch
@@ -275,6 +283,39 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
               data-testid="switch-enable-mtp"
             />
           </div>
+
+          {/* MTP Draft N-Max */}
+          {value.enable_mtp && (
+            <div className="rounded-md border border-violet-500/20 bg-violet-500/5 p-2.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <Label className="text-foreground text-sm font-semibold flex items-center gap-1.5 cursor-pointer" htmlFor="select-spec-draft-n-max">
+                    Draft tokens per step (--spec-draft-n-max)
+                  </Label>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Maximum number of speculative tokens the draft model generates per generation step. Higher values increase speculative throughput but use more VRAM. Recommended: 2-6 tokens.
+                  </p>
+                </div>
+                <Select
+                  value={value.spec_draft_n_max ? value.spec_draft_n_max.toString() : 'auto'}
+                  onValueChange={(str) => onChange({ ...value, spec_draft_n_max: (str && str !== 'auto') ? parseInt(str, 10) : null })}
+                  data-testid="select-spec-draft-n-max"
+                >
+                  <SelectTrigger className="bg-background border-border font-mono text-sm" disabled={!value.enable_mtp}>
+                    <SelectValue placeholder="Default (server default)" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto" title="Use server default (auto-detected based on model architecture).">Default (auto)</SelectItem>
+                    <SelectItem value="1" title="Single-token draft. Conservative, minimal VRAM usage.">1 (single token)</SelectItem>
+                    <SelectItem value="2" title="2-token draft. Good balance of speed and VRAM efficiency. Recommended default.">2 (tokens)</SelectItem>
+                    <SelectItem value="3" title="3-token draft. Higher throughput, moderate VRAM usage.">3 (tokens)</SelectItem>
+                    <SelectItem value="4" title="4-token draft. Maximum speculative acceleration, higher VRAM usage.">4 (tokens)</SelectItem>
+                    <SelectItem value="6" title="6-token draft. Maximum speculative tokens. Best for models with strong MTP support.">6 (tokens)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+          )}
 
           {/* KV Cache Quantization */}
           <div className="rounded-md border border-cyan-500/20 bg-cyan-500/5 p-2.5 space-y-2.5">

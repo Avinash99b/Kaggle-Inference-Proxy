@@ -508,6 +508,10 @@ def build_llama_server_build_flags(config: dict) -> list:
     if resolve_enable_mtp(config):
         if "--spec-type" not in flags:
             flags += ["--spec-type", "draft-mtp"]
+        # Add --spec-draft-n-max if specified
+        spec_draft_n_max = config.get("spec_draft_n_max")
+        if spec_draft_n_max is not None and "--spec-draft-n-max" not in flags:
+            flags += ["--spec-draft-n-max", str(int(spec_draft_n_max))]
     return flags
 
 

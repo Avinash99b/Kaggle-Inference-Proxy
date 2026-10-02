@@ -240,7 +240,7 @@ class LlamaServerSupervisor:
     # unknown flag is treated as a lone flag (safe default).
     _KNOWN_VALUE_FLAGS = _STRUCTURED_VALUE_FLAGS | {
         "--host", "--port", "--model", "--parallel", "--spec-type",
-        "--flash-attn",
+        "--flash-attn", "--spec-draft-n-max",
     }
 
     def _normalize_build_flags(self, flags: List[str]) -> List[str]:
