@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { useListDeployments, useStopDeployment, customFetch } from '@workspace/api-client-react';
+import { useListDeployments, useStopDeployment, useDeleteDeployment, customFetch } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
@@ -7,7 +7,7 @@ import { DeployModal } from './DeployModal';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2 } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -16,6 +16,16 @@ import {
   CardTitle,
   CardDescription,
 } from '@/components/ui/card';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { cn } from '@/lib/utils';
 import { getListDeploymentsQueryKey } from '@workspace/api-client-react';
 
@@ -53,12 +63,14 @@ function isDefaultVisible(dep: { notebook_status?: string | null; status?: strin
 export function DeploymentsTab() {
   const { data, isLoading, isFetching } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const stopDeployment = useStopDeployment();
+  const deleteDeployment = useDeleteDeployment();
   const { invalidateAll, invalidateDeployments } = useQueryInvalidation();
   const { toast } = useToast();
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [showAll, setShowAll] = useState(false);
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
   const [lockingId, setLockingId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Deployment | null>(null);
 
   const handleToggleLock = async (depId: string) => {
     try {
@@ -95,6 +107,29 @@ export function DeploymentsTab() {
       },
     });
   };
+
+  const handleDelete = (dep: Deployment) => {
+    deleteDeployment.mutate({ deploymentId: dep.deployment_id }, {
+      onSuccess: () => {
+        toast({ title: 'Deployment deleted' });
+        setDeleteTarget(null);
+        invalidateAll();
+      },
+      onError: (error) => {
+        toast({
+          variant: 'destructive',
+          title: 'Kaggle notebook delete failed',
+          description:
+            'The deployment was removed from memory. If the notebook still exists it will be rediscovered by reconciliation. ' +
+            (String(error) || ''),
+        });
+        setDeleteTarget(null);
+        invalidateAll();
+      },
+    });
+  };
+
+  const isDeleting = deleteDeployment.isPending;
 
   const allDeployments = useMemo(
     () => data?.deployments
@@ -460,6 +495,18 @@ export function DeploymentsTab() {
                       Stop
                     </Button>
                   )}
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-shrink-0 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    onClick={() => setDeleteTarget(dep)}
+                    disabled={deleteDeployment.isPending && deleteDeployment.variables?.deploymentId === dep.deployment_id}
+                    title="Delete deployment and the underlying Kaggle notebook"
+                    data-testid={`button-delete-${dep.deployment_id}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </Button>
                 </CardFooter>
               </Card>
             );
@@ -472,6 +519,36 @@ export function DeploymentsTab() {
         onClose={() => setRedeployTarget(null)}
         initialDeployment={redeployTarget}
       />
+
+      <AlertDialog open={!!deleteTarget} onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete deployment?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes <span className="font-mono">{deleteTarget?.deployment_id}</span> from the
+              deployment list and deletes its Kaggle notebook
+              {deleteTarget?.notebook_url ? ` (${deleteTarget.account_id})` : ''}. This action cannot
+              be undone. If the Kaggle notebook still exists after the delete, reconciliation will
+              rediscover and re-add the deployment.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={isDeleting}
+              onClick={(e) => {
+                e.preventDefault();
+                if (deleteTarget) handleDelete(deleteTarget);
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              data-testid="button-confirm-delete"
+            >
+              {isDeleting ? <Loader2 className="w-3 h-3 mr-1.5 animate-spin" /> : <Trash2 className="w-3 h-3 mr-1.5" />}
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

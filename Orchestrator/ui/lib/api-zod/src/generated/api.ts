@@ -185,6 +185,20 @@ export const StopDeploymentResponse = zod.object({
 
 
 /**
+ * Explicit user deletion. Removes the deployment record from application memory and deletes the underlying Kaggle notebook. If the notebook still exists, reconciliation will rediscover and recreate the deployment (this is not a permanent blacklist).
+ * @summary Delete a deployment from application memory and Kaggle
+ */
+export const DeleteDeploymentParams = zod.object({
+  "deploymentId": zod.coerce.string()
+})
+
+export const DeleteDeploymentResponse = zod.object({
+  "status": zod.string(),
+  "deployment_id": zod.string().optional()
+})
+
+
+/**
  * @summary List GGUF files in a Hugging Face model repo
  */
 export const ListModelFilesQueryParams = zod.object({

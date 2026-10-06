@@ -51,6 +51,7 @@ try:
         TERMINAL_DEPLOYMENT_STATUSES,
         coerce_max_deployments_per_account,
         is_active_deployment_status,
+        is_deployment_kill_protected,
         is_terminal_deployment_status,
     )
     from Orchestrator.accounts import (
@@ -84,6 +85,7 @@ except (ImportError, ValueError):
         TERMINAL_DEPLOYMENT_STATUSES,
         coerce_max_deployments_per_account,
         is_active_deployment_status,
+        is_deployment_kill_protected,
         is_terminal_deployment_status,
     )
     from accounts import (  # type: ignore
@@ -151,6 +153,13 @@ class Orchestrator:
         # creates cannot both pass the per-account limit check.
         self._capacity_lock: Optional[asyncio.Lock] = None
         self._pending_reservations: Dict[str, Set[str]] = {}
+        # Transient guard: deployment ids whose explicit delete is currently in
+        # flight. Reconciliation skips these so a list_notebooks() that races
+        # the Kaggle delete cannot resurrect the record. This is NOT a permanent
+        # blacklist — the id is removed as soon as the delete call returns
+        # (success or failure), after which a still-existing notebook is
+        # rediscovered normally.
+        self._purging_deployment_ids: Set[str] = set()
 
     def _get_capacity_lock(self) -> asyncio.Lock:
         if self._capacity_lock is None:
@@ -260,11 +269,26 @@ class Orchestrator:
                 "runtime_settings": asdict(self.runtime_settings),
             }
         )
-        # Also persist deployments and settings to Redis if available
+        # Also persist deployments and settings to Redis if available.
+        # Completed-record history must outlive the base Redis TTL when the
+        # configured retention window is longer, or an orchestrator restart
+        # could lose a still-retained record. Give records a TTL that covers
+        # the retention window (plus a margin).
         if self.sessions.redis and self.sessions.redis.available:
+            deployment_ttl = None
+            try:
+                retention_days = float(
+                    getattr(self.runtime_settings, "completed_deployment_retention_days", 0) or 0
+                )
+            except (TypeError, ValueError):
+                retention_days = 0.0
+            if retention_days > 0:
+                deployment_ttl = int((retention_days + 1) * 86400)
             for dep_id, deployment in self.deployments.items():
                 try:
-                    self.sessions.redis.save_deployment(dep_id, asdict(deployment))
+                    self.sessions.redis.save_deployment(
+                        dep_id, asdict(deployment), ttl=deployment_ttl
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to save deployment {dep_id} to Redis: {e}")
             try:
@@ -640,8 +664,17 @@ class Orchestrator:
             logger.info("Starting background tasks (lazy quota refresh, status check, reconciliation)...")
             self.start_background_tasks()
 
+            # Startup reconciliation: Kaggle is the source of truth. Rebuild the
+            # in-memory deployment registry from live Kaggle state so records are
+            # recovered after a restart / state loss (and retained history is not
+            # discarded just because a terminal record is absent from Redis).
+            try:
+                await self.discover_existing_deployments()
+            except Exception as e:
+                logger.error(f"Startup discovery failed (continuing): {e}")
+
             logger.info(f"Orchestrator started (lazy): {len(self.accounts)} accounts, "
-                       f"{len(self.deployments)} deployments loaded from Redis")
+                       f"{len(self.deployments)} deployments loaded/rediscovered")
 
         except Exception as e:
             logger.error(f"Startup failed: {e}")
@@ -672,14 +705,30 @@ class Orchestrator:
         except Exception as e:
             logger.warning(f"Error during RedisStore shutdown: {e}")
 
-    async def _reconcile_account_deployment(self, account: AccountState) -> List[str]:
+    async def _reconcile_account_deployment(
+        self, account: AccountState, prune_terminal: bool = True
+    ) -> List[str]:
         """
         Reconciles EVERY orchestrator-owned Kaggle kernel for `account` against
         local state (an account may now host multiple concurrent deployments).
 
-        Returns the list of active deployment ids for the account. Local
-        deployment records for this account whose kernels are no longer present
-        on Kaggle are removed. Errors leave existing local state untouched.
+        Kaggle is the source of truth: notebooks whose deployment id is missing
+        from the in-memory registry are (re)created here, and existing records
+        are refreshed with live status. This makes the operation idempotent —
+        running it repeatedly never creates duplicates because the registry is
+        keyed by deployment id.
+
+        Invariant: a deployment record is NEVER removed merely because its
+        Kaggle notebook is gone. The record is history whose lifetime is
+        independent of the notebook. For a local record with no matching kernel
+        this method only *reconciles its state* (an active record becomes
+        completed); the record is dropped solely when ``prune_terminal`` is set
+        AND it is past the configured completed-record retention window — i.e.
+        only the retention timeout (or explicit user deletion) removes records.
+
+        Reconciliation errors leave existing local state untouched.
+
+        Returns the list of active deployment ids for the account.
         """
         if not account.kaggle_api_token:
             logger.info(
@@ -713,12 +762,21 @@ class Orchestrator:
         now = time.time()
         max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 12.0
         max_age_seconds = max_age_hours * 3600
+        retention_days = (
+            getattr(self.runtime_settings, "completed_deployment_retention_days", 10.0)
+            if self.runtime_settings else 10.0
+        )
+        retention_seconds = retention_days * 86400 if retention_days and retention_days > 0 else None
 
         for deployment_id, slug, nb in matches:
             matched_ids.add(deployment_id)
             try:
                 notebook_url = f"https://www.kaggle.com/code/{account.username}/{slug}"
                 kaggle_last_run = nb.get("last_run_time")
+                existing = self.deployments.get(deployment_id)
+                # Probe for status. When the record already exists, seed the
+                # probe with its current status so a transient Kaggle API
+                # failure preserves the known status instead of degrading it.
                 probe = DeploymentState(
                     deployment_id=deployment_id,
                     account_id=account.username,
@@ -727,14 +785,48 @@ class Orchestrator:
                     model_file="",
                     notebook_id=slug,
                     notebook_url=notebook_url,
-                    notebook_status="unknown",
+                    notebook_status=(
+                        existing.notebook_status if existing is not None else "unknown"
+                    ),
                     worker_id=account.username,
                     created_at=time.time(),
                     started_at=kaggle_last_run if kaggle_last_run is not None else time.time(),
                 )
                 live_status = await self.kaggle.get_notebook_status(probe, account)
 
-                existing = self.deployments.get(deployment_id)
+                if deployment_id in self._purging_deployment_ids:
+                    # An explicit delete is in flight; don't race it by
+                    # resurrecting the record. Snapshot may be stale; a
+                    # suppressed id is dropped once the delete call returns.
+                    logger.info(
+                        f"Reconciliation: skipping notebook {slug!r} on "
+                        f"{account.username} (explicit delete in flight for "
+                        f"{deployment_id})."
+                    )
+                    matched_ids.discard(deployment_id)
+                    continue
+
+                if (
+                    existing is None
+                    and retention_seconds is not None
+                    and not is_active_deployment_status(live_status)
+                    and kaggle_last_run is not None
+                    and (now - kaggle_last_run) >= retention_seconds
+                ):
+                    # A truly finished notebook older than the retention window
+                    # whose record has already been purged must not be
+                    # resurrected on every cycle (that would be an endless
+                    # purge/recreate loop for records the user can never age
+                    # out). External existence of a live/active notebook still
+                    # always wins.
+                    logger.info(
+                        f"Reconciliation: finished notebook {slug!r} on "
+                        f"{account.username} is past retention "
+                        f"({retention_days}d); not recreating record."
+                    )
+                    matched_ids.discard(deployment_id)
+                    continue
+
                 if existing:
                     existing.notebook_id = slug
                     existing.notebook_url = notebook_url
@@ -746,6 +838,11 @@ class Orchestrator:
                         existing.started_at = kaggle_last_run
                     deployment = existing
                 else:
+                    logger.info(
+                        f"Reconciliation: discovered orchestrator notebook {slug!r} on "
+                        f"{account.username} missing from local state; reconstructing "
+                        f"deployment {deployment_id}."
+                    )
                     deployment = DeploymentState(
                         deployment_id=deployment_id,
                         account_id=account.username,
@@ -768,13 +865,30 @@ class Orchestrator:
                     deployment.started_at if deployment.started_at is not None
                     else (kaggle_last_run if kaggle_last_run is not None else deployment.created_at)
                 )
-                if start_ts is not None and (now - start_ts) >= max_age_seconds:
-                    if is_active_deployment_status(live_status):
-                        logger.info(
-                            f"Reconciliation: deployment {deployment_id} on {account.username} is {(now - start_ts)/3600:.1f}h old "
-                            f"(>= limit {max_age_hours}h); marking completed/expired."
-                        )
-                        deployment.notebook_status = "completed"
+                if (
+                    start_ts is not None
+                    and (now - start_ts) >= max_age_seconds
+                    and is_active_deployment_status(live_status)
+                    and not is_deployment_kill_protected(deployment)
+                ):
+                    # Persistent / kill-locked deployments are exempt from the
+                    # age timeout here too; they are kept alive by their own
+                    # mechanisms (rotation / lock), never aged out.
+                    logger.info(
+                        f"Reconciliation: deployment {deployment_id} on {account.username} is {(now - start_ts)/3600:.1f}h old "
+                        f"(>= limit {max_age_hours}h); marking completed/expired."
+                    )
+                    deployment.notebook_status = "completed"
+                elif (
+                    start_ts is not None
+                    and (now - start_ts) >= max_age_seconds
+                    and is_active_deployment_status(live_status)
+                    and is_deployment_kill_protected(deployment)
+                ):
+                    logger.info(
+                        f"Reconciliation: deployment {deployment_id} on {account.username} exceeds "
+                        f"the {max_age_hours}h age limit but is protected (lock/persistent); keeping alive."
+                    )
 
                 logger.info(f"Reconciled deployment: {deployment_id} (status={deployment.notebook_status})")
             except Exception as e:
@@ -784,19 +898,60 @@ class Orchestrator:
                     f"local state untouched."
                 )
 
-        # Remove local deployments for this account whose kernels vanished.
-        stale_ids = [
-            dep_id
-            for dep_id, dep in list(self.deployments.items())
-            if (getattr(dep, "account_id", None) or getattr(dep, "username", None)) == account.username
-            and dep_id not in matched_ids
-        ]
-        for dep_id in stale_ids:
-            self.deployments.pop(dep_id, None)
-            logger.info(
-                f"Cleared stale local deployment {dep_id} for account "
-                f"{account.username}: no matching kernel found on Kaggle."
-            )
+        # A deployment record is NEVER removed merely because its kernel
+        # vanished. The record is application history whose lifetime is
+        # independent of the Kaggle notebook's lifetime. It is removed only by:
+        #   1. explicit user deletion (purge_deployment), or
+        #   2. retention expiry (_purge_stale_deployment_records /
+        #      prune_terminal here), never before the configured window.
+        #
+        # So for local records with no matching kernel we only *reconcile the
+        # state*: an active record whose notebook is gone is marked completed
+        # (the session ended externally) but is retained for history.
+        retention_days = (
+            getattr(self.runtime_settings, "completed_deployment_retention_days", 10.0)
+            if self.runtime_settings else 10.0
+        )
+        terminal_cutoff = now - retention_days * 86400 if retention_days and retention_days > 0 else None
+
+        for dep_id, dep in list(self.deployments.items()):
+            dep_account = getattr(dep, "account_id", None) or getattr(dep, "username", None)
+            if dep_account != account.username:
+                continue
+
+            status = getattr(dep, "notebook_status", None)
+
+            if dep_id not in matched_ids:
+                if is_active_deployment_status(status):
+                    # Notebook is gone but the record is still active: the
+                    # session ended externally. Mark it completed; do NOT drop
+                    # the record.
+                    dep.notebook_status = "completed"
+                    dep.last_status_check = now
+                    logger.info(
+                        f"Reconciliation: active deployment {dep_id} on account "
+                        f"{account.username} no longer exists on Kaggle; marked completed "
+                        f"(record retained)."
+                    )
+                    continue
+            else:
+                # The notebook still exists. Refresh the record status.
+                if is_active_deployment_status(status):
+                    continue
+                # A terminal record whose notebook still lingers on Kaggle
+                # follows the same retention rule below.
+
+            # Terminal/historical record. Removed only past its retention
+            # window, and only on the prune-enabled (periodic) path.
+            if not prune_terminal or terminal_cutoff is None:
+                continue
+            created_at = dep.created_at if dep.created_at is not None else now
+            if created_at < terminal_cutoff:
+                self._remove_deployment_record(dep_id)
+                logger.info(
+                    f"Reconciliation: pruned completed record {dep_id} for account "
+                    f"{account.username} (past retention of {retention_days}d)."
+                )
 
         if not matches:
             logger.info(f"Account {account.username} has no active deployments on Kaggle.")
@@ -804,44 +959,63 @@ class Orchestrator:
         self._refresh_account_deployment_ids(account)
         return list(account.active_deployment_ids)
 
+    async def reconcile_all_accounts(self, prune_terminal: bool = True) -> int:
+        """Continuously search EVERY configured account for orchestrator notebooks.
+
+        Kaggle is treated as the source of truth: notebooks present on Kaggle but
+        missing from the in-memory registry are reconstructed, and local records
+        are refreshed. Idempotent — repeatedly discovering the same notebook does
+        not create duplicates (the registry is keyed by deployment id).
+
+        Returns the number of accounts whose active deployment set changed.
+        """
+        if not self.accounts:
+            return 0
+
+        accounts = list(self.accounts.values())
+        # Snapshot active sets BEFORE reconciliation so we can report changes.
+        before = {acc.username: set(acc.active_deployment_ids or []) for acc in accounts}
+
+        results = await asyncio.gather(
+            *[
+                self._reconcile_account_deployment(acc, prune_terminal=prune_terminal)
+                for acc in accounts
+            ],
+            return_exceptions=True,
+        )
+
+        changed = 0
+        for account, result in zip(accounts, results):
+            if isinstance(result, BaseException):
+                logger.error(
+                    f"Reconciliation: account {account.username} raised {result!r}; "
+                    f"leaving its local state untouched."
+                )
+                continue
+            new_ids = set(result or [])
+            if before.get(account.username, set()) != new_ids:
+                changed += 1
+        return changed
+
     async def discover_existing_deployments(self):
-        """Startup reconciliation: rebuilds self.deployments from live Kaggle state."""
-        restored_count = 0
-        stale_removed_count = 0
-        confirmed_deployment_ids: Set[str] = set()
+        """Startup reconciliation: rebuilds self.deployments from live Kaggle state.
 
+        Searches every account, reconstructing missing in-memory deployments
+        while preserving historical completed records. An active record whose
+        kernel is genuinely absent is marked completed (not dropped), so the
+        deployment history is retained; terminal records are never pruned here
+        (retention does that).
+        """
+        changed = 0
         if self.accounts:
-            results = await asyncio.gather(
-                *[self._reconcile_account_deployment(acc) for acc in self.accounts.values()],
-                return_exceptions=True
-            )
-            for res in results:
-                if isinstance(res, (list, set, tuple)):
-                    for dep_id in res:
-                        if dep_id:
-                            confirmed_deployment_ids.add(dep_id)
-                            restored_count += 1
-                elif isinstance(res, str) and res:
-                    confirmed_deployment_ids.add(res)
-                    restored_count += 1
-
-        stale_ids = [
-            dep_id for dep_id, d in list(self.deployments.items())
-            if is_active_deployment_status(getattr(d, "notebook_status", None))
-            and dep_id not in confirmed_deployment_ids
-        ]
-        for dep_id in stale_ids:
-            stale = self.deployments.pop(dep_id, None)
-            if stale is not None:
-                logger.info(f"Removed stale deployment: {dep_id}")
-                stale_removed_count += 1
+            changed = await self.reconcile_all_accounts(prune_terminal=False)
 
         self._refresh_all_account_deployment_ids()
         self.rotation_coordinator.recover_in_flight_rotations(self)
 
         logger.info(
-            f"Startup reconciliation complete: {restored_count} deployments restored, "
-            f"{stale_removed_count} stale deployments removed"
+            f"Startup reconciliation complete: {len(self.deployments)} deployment(s) "
+            f"tracked across {len(self.accounts)} account(s), {changed} account(s) changed."
         )
 
     async def refresh_quotas(
@@ -926,16 +1100,10 @@ class Orchestrator:
                     continue
                 await asyncio.sleep(interval)
 
-                changed = 0
-                for account in self.accounts.values():
-                    old_ids = set(account.active_deployment_ids)
-                    active_ids = await self._reconcile_account_deployment(account)
-                    if old_ids != set(active_ids):
-                        changed += 1
-                        logger.info(
-                            f"Reconciled deployments for {account.username}: "
-                            f"{sorted(old_ids)} -> {sorted(active_ids)}"
-                        )
+                # Continuously rediscover every account's orchestrator
+                # notebooks; prune_terminal lets retention-bounded historical
+                # records be removed here too (never before retention).
+                changed = await self.reconcile_all_accounts(prune_terminal=True)
 
                 if changed:
                     self.save_state()
@@ -965,7 +1133,7 @@ class Orchestrator:
             return
 
         for dep_id in stale_ids:
-            deployment = self.deployments.pop(dep_id, None)
+            deployment = self._remove_deployment_record(dep_id)
             if deployment is None:
                 continue
             age_days = (time.time() - deployment.created_at) / 86400
@@ -973,9 +1141,6 @@ class Orchestrator:
                 "Purging stale deployment record %s (status=%s, age=%.1fd > retention=%.1fd)",
                 dep_id, deployment.notebook_status, age_days, retention_days,
             )
-            account = self.accounts.get(deployment.account_id)
-            if account is not None:
-                self._refresh_account_deployment_ids(account)
 
         logger.info(
             "Stale deployment record purge complete: removed %d record(s) older than %.1f days.",
@@ -983,7 +1148,12 @@ class Orchestrator:
         )
 
     async def _cleanup_expired_deployments(self):
-        """Auto-clears any deployment older than max_deployment_age_hours."""
+        """Auto-clears any unprotected deployment older than max_deployment_age_hours.
+
+        Deployments protected by a worker kill lock OR persistent deployment are
+        excluded: they are kept alive regardless of the normal age timeout (a
+        persistent deployment is continuously handed over via session rotation).
+        """
         max_age_hours = self.runtime_settings.max_deployment_age_hours if self.runtime_settings else 12.0
         if max_age_hours is None or max_age_hours <= 0:
             return
@@ -995,6 +1165,7 @@ class Orchestrator:
             d.deployment_id
             for d in self.deployments.values()
             if is_active_deployment_status(d.notebook_status)
+            and not is_deployment_kill_protected(d)
             and (
                 (d.started_at is not None and (now - d.started_at) >= max_age_seconds)
                 or (d.created_at is not None and (now - d.created_at) >= max_age_seconds)
@@ -1036,6 +1207,11 @@ class Orchestrator:
                     if is_terminal_deployment_status(deployment.notebook_status):
                         continue
 
+                    # Protected sessions (kill lock or persistent) are kept
+                    # alive by their own mechanisms; poll their live status for
+                    # display, but never fail them over or age them out here.
+                    protected = is_deployment_kill_protected(deployment)
+
                     old_status = deployment.notebook_status
                     account = self.accounts.get(deployment.account_id)
                     deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
@@ -1064,7 +1240,7 @@ class Orchestrator:
                                 "timestamp": datetime.now(timezone.utc).isoformat(),
                             })
 
-                    if deployment.notebook_status == "idle":
+                    if deployment.notebook_status == "idle" and not protected:
                         if deployment.idle_since is None:
                             deployment.idle_since = deployment.started_at if deployment.started_at is not None else time.time()
 
@@ -1075,7 +1251,7 @@ class Orchestrator:
                                 f"has been idle/queued for {idle_duration:.1f}s (>60s). Initiating failover..."
                             )
                             await self._failover_idle_deployment(deployment)
-                    else:
+                    elif not protected:
                         deployment.idle_since = None
 
                 await self._cleanup_expired_deployments()
@@ -1089,7 +1265,12 @@ class Orchestrator:
                 logger.error(f"Deployment status loop error: {e}")
 
     async def _check_scheduled_auto_kill(self):
-        """Checks if the configured auto-kill time (IST Kolkata) has arrived."""
+        """Checks if the configured auto-kill time (IST Kolkata) has arrived.
+
+        Deployments protected by a worker kill lock OR persistent deployment are
+        skipped: a persistent deployment is protected exactly like a lock-locked
+        one for this automatic cleanup decision.
+        """
         if not self.scheduled_auto_kill_enabled or not self.scheduled_auto_kill_time:
             return
 
@@ -1102,17 +1283,22 @@ class Orchestrator:
             self.last_scheduled_kill_date = current_date_str
             logger.warning(
                 f"Scheduled worker kill triggered at {current_hhmm} IST (Kolkata time zone). "
-                f"Terminating active deployments without kill lock..."
+                f"Terminating active deployments that are neither kill-locked nor persistent..."
             )
 
             for deployment in list(self.deployments.values()):
                 if is_terminal_deployment_status(deployment.notebook_status):
                     continue
 
-                if deployment.kill_locked:
+                if is_deployment_kill_protected(deployment):
+                    reason = (
+                        "worker kill lock active"
+                        if getattr(deployment, "kill_locked", False)
+                        else "persistent deployment"
+                    )
                     logger.info(
                         f"Scheduled auto-kill: skipping deployment {deployment.deployment_id} "
-                        f"(worker kill lock active)."
+                        f"({reason})."
                     )
                     continue
 
@@ -1128,7 +1314,19 @@ class Orchestrator:
                     )
 
     async def _failover_idle_deployment(self, deployment: DeploymentState):
-        """Handles auto-failover when a deployment is queued with status 'idle' for >60s."""
+        """Handles auto-failover when a deployment is queued with status 'idle' for >60s.
+
+        Failover terminates the original (idle) deployment, so protected
+        deployments (kill lock or persistent) are left alone — persistent
+        sessions are managed by the rotation coordinator instead.
+        """
+        if is_deployment_kill_protected(deployment):
+            logger.info(
+                f"Idle failover: skipping protected deployment {deployment.deployment_id} "
+                f"(kill-locked or persistent)."
+            )
+            return
+
         old_dep_id = deployment.deployment_id
         quota_needed = deployment.quota_reserved_seconds or 3600
         estimated_hours = max(1, math.ceil(quota_needed / 3600)) if isinstance(quota_needed, (int, float)) else 1
@@ -1452,7 +1650,77 @@ class Orchestrator:
                 detail=f"Local deployment cleared, but Kaggle kernel delete failed: {remote_error}"
             )
 
-        logger.info(f"Deleted deployment {deployment_id}")
+        logger.info(f"Stopped deployment {deployment_id}")
+
+    def _remove_deployment_record(self, deployment_id: str) -> Optional[DeploymentState]:
+        """Drop a deployment from every persistence layer (memory + Redis)."""
+        deployment = self.deployments.pop(deployment_id, None)
+        try:
+            if self.sessions.redis and self.sessions.redis.available:
+                self.sessions.redis.delete_deployment(deployment_id)
+        except Exception as e:
+            logger.warning(f"Failed to delete deployment {deployment_id} from Redis: {e}")
+        if deployment is not None:
+            account = self.accounts.get(deployment.account_id)
+            if account is not None:
+                self._refresh_account_deployment_ids(account)
+        return deployment
+
+    async def purge_deployment(self, deployment_id: str):
+        """Explicitly delete a deployment: remove it from memory AND delete the
+        underlying Kaggle notebook.
+
+        This is an intentional user deletion, distinct from Stop (which retains
+        the completed history record for the retention period). If the notebook
+        deletion fails (or a reconciliation races the delete), the deployment is
+        NOT permanently suppressed: reconciliation will rediscover it if it
+        still exists on Kaggle.
+        """
+        deployment = self.deployments.get(deployment_id)
+        if deployment is None:
+            raise HTTPException(status_code=404, detail="Deployment not found")
+
+        account = self.accounts.get(deployment.account_id)
+
+        # Remove the record FIRST so the deployment is gone from application
+        # memory/state immediately (a hanging/failed Kaggle call cannot leave
+        # the record wedged), then attempt the external notebook deletion.
+        self._remove_deployment_record(deployment_id)
+        self.save_state()
+
+        remote_error: Optional[Exception] = None
+        # Suppress reconciliation while the delete is in flight so a
+        # list_notebooks() that races the Kaggle delete cannot resurrect the
+        # record. Transient only: removed in finally, so a surviving notebook is
+        # still rediscovered afterwards.
+        self._purging_deployment_ids.add(deployment_id)
+        try:
+            await self.kaggle.stop_notebook(deployment, account)
+        except Exception as e:
+            remote_error = e
+            logger.error(
+                f"purge_deployment: failed to delete Kaggle kernel for {deployment_id}: {e}. "
+                f"The record was removed; reconciliation will rediscover it if it still exists."
+            )
+        finally:
+            self._purging_deployment_ids.discard(deployment_id)
+
+        await self.websocket.broadcast({
+            "event": "deployment_deleted",
+            "deployment_id": deployment_id,
+            "kaggle_notebook_deleted": remote_error is None,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+        # No permanent blacklist: if the notebook still exists, the next
+        # reconciliation rediscovers it and re-adds the deployment.
+        if remote_error is not None:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Deployment removed locally, but Kaggle notebook delete failed: {remote_error}",
+            )
+
+        logger.info(f"Purged deployment {deployment_id} (notebook deleted)")
 
     async def refresh_deployment(self, deployment_id: str):
         """Force a status check for a deployment."""

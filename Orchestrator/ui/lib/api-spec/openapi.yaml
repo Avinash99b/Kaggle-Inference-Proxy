@@ -181,6 +181,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /deployments/{deploymentId}/delete:
+    delete:
+      operationId: deleteDeployment
+      tags:
+      - deployments
+      summary: Delete a deployment from application memory and Kaggle
+      description: >
+        Explicit user deletion. Removes the deployment record from application
+        memory and deletes the underlying Kaggle notebook. If the notebook still
+        exists, reconciliation will rediscover and recreate the deployment (this
+        is not a permanent blacklist).
+      parameters:
+      - name: deploymentId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deployment deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteResult'
+        '404':
+          description: Deployment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /models/list-files:
     get:
       operationId: listModelFiles
@@ -879,6 +915,15 @@ components:
       type: object
       properties:
         status:
+          type: string
+      required:
+      - status
+    DeleteResult:
+      type: object
+      properties:
+        status:
+          type: string
+        deployment_id:
           type: string
       required:
       - status

@@ -141,6 +141,20 @@ When `keep_alive: true` is configured, the container does not exit when the main
 
 ### 3. Persistent Deployment & Blue-Green Rotation (`is_persistent`)
 
+> **Protection:** a persistent deployment is treated like a kill-locked
+> deployment by every *automatic* cleanup path (scheduled auto-kill, max-age
+> expiry, scale-down, idle failover). It is only ever stopped explicitly by the
+> user or retired by the rotation coordinator.
+>
+> **History independence:** a deployment *record* is application history whose
+> lifetime is independent of its Kaggle notebook. Deleting/terminating a notebook
+> never removes the record. A record is removed only by (a) explicit user
+> deletion from the Deployments tab, or (b) expiry of the configured
+> `completed_deployment_retention_days`. Reconciliation continuously searches
+> every account and reconstructs records for notebooks that still exist, so an
+> explicit delete whose notebook deletion failed is rediscovered (never a
+> permanent blacklist).
+
 Kaggle enforces a maximum continuous execution limit of **12 hours** per GPU container session. With Persistent Deployment enabled, the Orchestrator continuously monitors the remaining session runtime and account GPU quota:
 
 - **Expiration Timing:** Computes remaining safe execution window as:

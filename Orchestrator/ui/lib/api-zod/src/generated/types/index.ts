@@ -10,6 +10,7 @@ export * from './account';
 export * from './accountsResponse';
 export * from './createOrchestratorSettingsAccount200';
 export * from './deleteOrchestratorSettingsAccount200';
+export * from './deleteResult';
 export * from './deployment';
 export * from './deploymentConfig';
 export * from './deploymentConfigDefaultGeneration';

@@ -351,6 +351,11 @@ export interface StopResult {
   status: string;
 }
 
+export interface DeleteResult {
+  status: string;
+  deployment_id?: string;
+}
+
 export interface ModelFilesResponse {
   repo: string;
   files: string[];

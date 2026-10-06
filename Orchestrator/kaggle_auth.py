@@ -747,8 +747,17 @@ class KaggleService:
     async def get_notebook_last_run_time(
         self, notebook_slug: str, account: AccountState
     ) -> Optional[float]:
-        """Looks up `notebook_slug`'s last_run_time (epoch seconds) directly from Kaggle."""
-        notebooks = await self.list_notebooks(account)
+        """Looks up `notebook_slug`'s last_run_time (epoch seconds) directly from Kaggle.
+
+        Best-effort: a Kaggle listing failure must not fail deployment creation.
+        """
+        try:
+            notebooks = await self.list_notebooks(account)
+        except Exception as e:
+            logger.warning(
+                f"get_notebook_last_run_time: listing failed for {account.username}: {e}"
+            )
+            return None
         for nb in notebooks:
             if nb.get("slug") == notebook_slug:
                 return nb.get("last_run_time")
@@ -775,8 +784,18 @@ class KaggleService:
             raw_status = await asyncio.get_event_loop().run_in_executor(None, _status)
         except Exception as e:
             self._log_http_error_detail(e, f"kernels_status failed for {deployment.notebook_id}")
-            logger.error(f"Failed to get notebook status: {e}")
-            return "error"
+            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            if status_code == 404 or "not found" in str(e).lower() or "404" in str(e):
+                # The kernel genuinely does not exist anymore.
+                return "stopped"
+            # Transient API failure: do NOT report "error" (a terminal status) —
+            # that would evict a healthy worker from active tracking. Preserve
+            # the last known status and let the next poll retry.
+            logger.warning(
+                f"Failed to get notebook status for {deployment.notebook_id}: {e}. "
+                f"Keeping last known status {deployment.notebook_status!r}."
+            )
+            return deployment.notebook_status
 
         mapping = {
             "complete": "completed",
@@ -890,6 +909,10 @@ class KaggleService:
         try:
             return await asyncio.get_event_loop().run_in_executor(None, _list)
         except Exception as e:
+            # Re-raise rather than returning an empty list: callers (notably
+            # reconciliation) must be able to distinguish "the account has no
+            # notebooks" from "the Kaggle API call failed" — treating a failure
+            # as emptiness could wrongly reap valid deployment state.
             self._log_http_error_detail(e, f"kernels_list failed for account {account.username}")
             logger.error(f"Failed to list notebooks for account {account.username}: {e}")
-            return []
+            raise

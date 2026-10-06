@@ -23,6 +23,7 @@ import type {
   AccountsResponse,
   CreateOrchestratorSettingsAccount200,
   DeleteOrchestratorSettingsAccount200,
+  DeleteResult,
   DeploymentInput,
   DeploymentResult,
   DeploymentsResponse,
@@ -586,6 +587,78 @@ export const useStopDeployment = <TError = ErrorType<ErrorResponse>,
         TContext
       > => {
       return useMutation(getStopDeploymentMutationOptions(options));
+    }
+
+export const getDeleteDeploymentUrl = (deploymentId: string,) => {
+
+
+
+
+  return `/api/deployments/${deploymentId}/delete`
+}
+
+/**
+ * Explicit user deletion. Removes the deployment record from application memory and deletes the underlying Kaggle notebook. If the notebook still exists, reconciliation will rediscover and recreate the deployment (this is not a permanent blacklist).
+ * @summary Delete a deployment from application memory and Kaggle
+ */
+export const deleteDeployment = async (deploymentId: string, options?: RequestInit): Promise<DeleteResult> => {
+
+  return customFetch<DeleteResult>(getDeleteDeploymentUrl(deploymentId),
+  {
+    ...options,
+    method: 'DELETE'
+
+
+  }
+);}
+
+
+
+
+
+export const getDeleteDeploymentMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteDeployment>>, TError,{deploymentId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof deleteDeployment>>, TError,{deploymentId: string}, TContext> => {
+
+const mutationKey = ['deleteDeployment'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof deleteDeployment>>, {deploymentId: string}> = (props) => {
+          const {deploymentId} = props ?? {};
+
+          return  deleteDeployment(deploymentId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type DeleteDeploymentMutationResult = NonNullable<Awaited<ReturnType<typeof deleteDeployment>>>
+
+    export type DeleteDeploymentMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Delete a deployment from application memory and Kaggle
+ */
+export const useDeleteDeployment = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteDeployment>>, TError,{deploymentId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof deleteDeployment>>,
+        TError,
+        {deploymentId: string},
+        TContext
+      > => {
+      return useMutation(getDeleteDeploymentMutationOptions(options));
     }
 
 export const getListModelFilesUrl = (params: ListModelFilesParams,) => {

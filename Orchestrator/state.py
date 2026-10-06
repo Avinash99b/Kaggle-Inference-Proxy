@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 # Alias in sys.modules for dual-import compatibility
 if __name__ == "state":
@@ -245,8 +245,14 @@ class RedisStore:
 
     # -- deployments ----------------------------------------------------------
 
-    def save_deployment(self, deployment_id: str, deployment: dict) -> bool:
-        return self.set_json(self.deployment_key(deployment_id), deployment, ttl=DEPLOYMENT_REDIS_TTL_SECONDS)
+    def save_deployment(
+        self, deployment_id: str, deployment: dict, ttl: Optional[int] = None
+    ) -> bool:
+        return self.set_json(
+            self.deployment_key(deployment_id),
+            deployment,
+            ttl=ttl if ttl is not None else DEPLOYMENT_REDIS_TTL_SECONDS,
+        )
 
     def load_deployment(self, deployment_id: str) -> Optional[dict]:
         return self.get_json(self.deployment_key(deployment_id))
@@ -352,6 +358,8 @@ class StateManager:
                 deployments[dep_id] = DeploymentState(**filtered_dep_data)
 
             settings = data.get("settings", {})
+            if not isinstance(settings, dict):
+                settings = {}
             logger.info(f"Loaded state: {len(accounts)} accounts, {len(deployments)} deployments")
             return accounts, deployments, settings
 

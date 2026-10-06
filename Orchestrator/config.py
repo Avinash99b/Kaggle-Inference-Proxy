@@ -96,6 +96,29 @@ def is_terminal_deployment_status(status: Any) -> bool:
     return not is_active_deployment_status(status)
 
 
+def is_deployment_kill_protected(deployment: Any) -> bool:
+    """True when a deployment must be excluded from *automatic* termination.
+
+    Both explicit user protection mechanisms have the same effect on scheduled
+    / automatic cleanup:
+
+    - ``kill_locked``: the legacy deployment lock (toggled from the UI).
+    - ``is_persistent``: a persistent deployment, which is continuously kept
+      alive by blue-green session rotation and must never be killed by the
+      scheduled auto-kill or any other automatic cleanup path.
+
+    A protected deployment can still be stopped explicitly by the user (or by
+    the rotation coordinator retiring the old session), but it must never be
+    reaped by a timeout-driven lifecycle decision.
+    """
+    if deployment is None:
+        return False
+    return bool(
+        getattr(deployment, "kill_locked", False)
+        or getattr(deployment, "is_persistent", False)
+    )
+
+
 def coerce_max_deployments_per_account(value: Any, default: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT) -> int:
     """Coerce a persisted/API value to a valid capacity (integer >= 1).
 

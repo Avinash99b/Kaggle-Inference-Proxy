@@ -33,11 +33,19 @@ elif __name__ == "Orchestrator.server":
     sys.modules.setdefault("server", sys.modules["Orchestrator.server"])
 
 try:
-    from Orchestrator.config import WS_CLOSE_POLICY_VIOLATION, is_active_deployment_status
+    from Orchestrator.config import (
+        WS_CLOSE_POLICY_VIOLATION,
+        is_active_deployment_status,
+        is_deployment_kill_protected,
+    )
     from Orchestrator.worker_pool import Orchestrator
     from Orchestrator.accounts import account_to_safe_dict, mask_secret
 except (ImportError, ValueError):
-    from config import WS_CLOSE_POLICY_VIOLATION, is_active_deployment_status  # type: ignore
+    from config import (  # type: ignore
+        WS_CLOSE_POLICY_VIOLATION,
+        is_active_deployment_status,
+        is_deployment_kill_protected,
+    )
     from worker_pool import Orchestrator  # type: ignore
     from accounts import account_to_safe_dict, mask_secret  # type: ignore
 
@@ -555,10 +563,23 @@ async def deploy(body: dict):
 
 
 async def undeploy(deployment_id: str):
-    """Stop deployment."""
+    """Stop deployment (retains the completed history record until retention)."""
     orch = get_orchestrator()
     await orch.delete_deployment(deployment_id)
     return {"status": "stopped"}
+
+
+async def delete_deployment(deployment_id: str):
+    """Explicitly delete a deployment: remove it from memory and delete the
+    underlying Kaggle notebook.
+
+    Only removes the record after attempting the notebook delete; if the
+    notebook still exists, reconciliation will rediscover it (no permanent
+    blacklist).
+    """
+    orch = get_orchestrator()
+    await orch.purge_deployment(deployment_id)
+    return {"status": "deleted", "deployment_id": deployment_id}
 
 
 async def refresh_status(deployment_id: str):
@@ -774,9 +795,13 @@ async def set_workers_count(body: dict):
 
     elif desired_count < current_count:
         to_remove = current_count - desired_count
-        # Sort deployments so non-locked and idle/older are terminated first
+        # Protected deployments (kill lock or persistent) are never scaled down.
+        # Sort the rest so idle/older ones are terminated first.
         candidates = sorted(
-            [d for d in active_deployments if not d.kill_locked],
+            [
+                d for d in active_deployments
+                if not is_deployment_kill_protected(d)
+            ],
             key=lambda d: (0 if d.notebook_status == "idle" else 1, d.created_at)
         )
         for dep in candidates[:to_remove]:
@@ -862,6 +887,8 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     app.add_api_route("/api/deployments/{deployment_id}/toggle-lock", toggle_deployment_lock, methods=["POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments", deploy, methods=["POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments/{deployment_id}", undeploy, methods=["DELETE"], dependencies=[Depends(require_shared_secret)])
+    # Explicit delete (removes record + Kaggle notebook); distinct from Stop.
+    app.add_api_route("/api/deployments/{deployment_id}/delete", delete_deployment, methods=["DELETE", "POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments/{deployment_id}/refresh-status", refresh_status, methods=["POST"], dependencies=[Depends(require_shared_secret)])
 
     # Settings - Orchestrator Runtime Settings
