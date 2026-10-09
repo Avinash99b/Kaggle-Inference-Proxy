@@ -69,7 +69,14 @@ function DeploymentRow({ dep }: { dep: Deployment }) {
 
       {/* Row 2: progress bar */}
       <div className="mb-2">
-        <div className="h-2 w-full bg-secondary/60 rounded-full overflow-hidden">
+        <div
+          className="h-2 w-full bg-secondary/60 rounded-full overflow-hidden"
+          role="progressbar"
+          aria-label="Session time consumed"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.min(100, Math.max(0, pct))}
+        >
           <div
             className={cn(
               'h-full rounded-full transition-all duration-700',
@@ -138,7 +145,7 @@ const TriggerButton = forwardRef<
       ref={ref}
       {...props}
       className={cn(
-        'relative flex items-center justify-center w-8 h-8 rounded-md transition-colors',
+        'relative flex items-center justify-center w-8 h-8 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
         count > 0 && topUrgency === 'critical'
           ? 'text-red-400 hover:text-red-300 hover:bg-red-500/10'
           : count > 0 && topUrgency === 'warning'
@@ -149,6 +156,7 @@ const TriggerButton = forwardRef<
         props.className,
       )}
       title={count > 0 ? `${count} running deployment${count !== 1 ? 's' : ''}` : 'No running deployments'}
+      aria-label={count > 0 ? `View ${count} running deployment${count !== 1 ? 's' : ''}` : 'No running deployments'}
       data-testid="button-running-deployments"
     >
       <Activity className={cn('w-4 h-4', count > 0 && topUrgency === 'critical' && 'animate-pulse')} />
@@ -180,7 +188,7 @@ TriggerButton.displayName = 'TriggerButton';
 export function RunningDeploymentsPanel() {
   const { data } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const now = useLiveClock(10_000); // coarse clock for urgency classification
-  const { sessionLimitSeconds } = useSettings();
+  const { sessionLimitSeconds, sessionLimitHours } = useSettings();
 
   const running = useMemo(
     () =>
@@ -203,7 +211,7 @@ export function RunningDeploymentsPanel() {
     if (urgencies.includes('critical')) return 'critical';
     if (urgencies.includes('warning')) return 'warning';
     return 'safe';
-  }, [running, now]);
+  }, [running, now, sessionLimitSeconds]);
 
   const criticalCount = useMemo(
     () => running.filter((d) => getSessionInfo(d.started_at ?? d.created_at, now, sessionLimitSeconds).urgency === 'critical').length,
@@ -268,10 +276,10 @@ export function RunningDeploymentsPanel() {
         {/* Footer */}
         {count > 0 && (
           <div className="px-4 py-2.5 border-t border-border/50 flex items-center justify-between">
-            <p className="text-[11px] text-muted-foreground/50 font-mono">
-              11h session cap · updates every 10s
+            <p className="text-[11px] text-muted-foreground/70 font-mono">
+              {sessionLimitHours}h session cap · updates every 10s
             </p>
-            <p className="text-[11px] text-muted-foreground/50 font-mono">
+            <p className="text-[11px] text-muted-foreground/70 font-mono">
               oldest first
             </p>
           </div>

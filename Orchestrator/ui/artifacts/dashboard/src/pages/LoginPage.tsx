@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
-import { Terminal, Lock, Eye, EyeOff, AlertCircle, Globe } from 'lucide-react';
+import { Terminal, Lock, Eye, EyeOff, AlertCircle, Globe, Loader2 } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
-import { getOrchestratorUrl } from '@/lib/auth';
+import { getOrchestratorUrl, setOrchestratorUrl } from '@/lib/auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -49,6 +49,32 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
 
     setError('');
     setIsSubmitting(true);
+
+    // Pre-flight check against the entered URL so a bad URL/secret shows an
+    // inline error instead of flashing the dashboard then getting bounced.
+    const previousUrl = getOrchestratorUrl();
+    try {
+      setOrchestratorUrl(trimmedUrl);
+      const res = await fetch(`${trimmedUrl}/api/health`, {
+        headers: { Authorization: `Bearer ${trimmedSecret}` },
+      });
+      if (res.status === 401 || res.status === 403) {
+        setError('Invalid shared secret — please try again.');
+        setIsSubmitting(false);
+        return;
+      }
+      if (!res.ok) {
+        setError(`Orchestrator responded with ${res.status}. Check the URL and try again.`);
+        setIsSubmitting(false);
+        return;
+      }
+    } catch {
+      setError('Could not reach the orchestrator at that URL. Check the address and your network.');
+      setIsSubmitting(false);
+      if (previousUrl) setOrchestratorUrl(previousUrl);
+      return;
+    }
+
     try {
       login(trimmedSecret, trimmedUrl);
       onSuccess();
@@ -87,7 +113,11 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
         <div className="bg-card border border-border/60 rounded-xl shadow-xl shadow-black/20 p-6">
           {/* Auth error banner */}
           {error && (
-            <div className="mb-4 flex items-start gap-2.5 px-3 py-2.5 rounded-lg bg-destructive/10 border border-destructive/20 text-destructive text-sm animate-in fade-in slide-in-from-top-1 duration-200">
+            <div
+              role="alert"
+              aria-live="polite"
+              className="mb-4 flex items-start gap-2.5 px-3 py-2.5 rounded-lg bg-destructive/10 border border-destructive-border/50 text-destructive-text text-sm animate-in fade-in slide-in-from-top-1 duration-200"
+            >
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
               <span>{error}</span>
             </div>
@@ -96,11 +126,12 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
           <form onSubmit={handleSubmit} className="space-y-4">
             {/* Orchestrator URL */}
             <div className="space-y-1.5">
-              <Label className="text-sm text-foreground flex items-center gap-1.5">
+              <Label htmlFor="login-url" className="text-sm text-foreground flex items-center gap-1.5">
                 <Globe className="w-3.5 h-3.5 text-muted-foreground" />
                 Orchestrator URL
               </Label>
               <Input
+                id="login-url"
                 type="url"
                 placeholder="https://your-orchestrator.example.com"
                 value={url}
@@ -114,12 +145,13 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
 
             {/* Shared secret */}
             <div className="space-y-1.5">
-              <Label className="text-sm text-foreground flex items-center gap-1.5">
+              <Label htmlFor="login-secret" className="text-sm text-foreground flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-muted-foreground" />
                 Shared Secret
               </Label>
               <div className="relative">
                 <Input
+                  id="login-secret"
                   type={showSecret ? 'text' : 'password'}
                   placeholder="Enter the shared secret…"
                   value={secret}
@@ -132,8 +164,8 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
                   type="button"
                   onClick={() => setShowSecret((s) => !s)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
-                  tabIndex={-1}
                   aria-label={showSecret ? 'Hide secret' : 'Show secret'}
+                  aria-pressed={showSecret}
                 >
                   {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
@@ -146,7 +178,14 @@ export function LoginPage({ authError, onSuccess }: LoginPageProps) {
               disabled={isSubmitting || !url.trim() || !secret.trim()}
               data-testid="button-connect"
             >
-              {isSubmitting ? 'Connecting…' : 'Connect'}
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                  Connecting…
+                </>
+              ) : (
+                'Connect'
+              )}
             </Button>
           </form>
         </div>

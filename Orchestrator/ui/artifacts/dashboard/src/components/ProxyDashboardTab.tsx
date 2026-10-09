@@ -5,6 +5,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
+import { ConfirmDialog } from './ConfirmDialog';
+import { QueryErrorState } from './QueryErrorState';
 import {
   Table,
   TableBody,
@@ -35,6 +37,7 @@ import {
   ExternalLink,
   Copy,
   Check,
+  Loader2,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
@@ -109,7 +112,7 @@ function JsonViewer({ data }: { data: unknown }) {
   const lines = jsonString.split('\n');
 
   return (
-    <div className="max-h-[400px] h-auto w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden shadow-inner">
+    <div className="max-h-[420px] h-auto w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all shadow-inner">
       <div className="table w-full border-collapse font-mono">
         {lines.map((line, lineIdx) => {
           let lastIndex = 0;
@@ -186,6 +189,8 @@ export function ProxyDashboardTab() {
   const [selectedLog, setSelectedLog] = useState<RequestLogEntry | null>(null);
   const [copiedReq, setCopiedReq] = useState(false);
   const [copiedRes, setCopiedRes] = useState(false);
+  const [killWorkerTarget, setKillWorkerTarget] = useState<string | null>(null);
+  const [killAllOpen, setKillAllOpen] = useState(false);
 
   const handleCopyJson = (data: unknown, type: 'req' | 'res') => {
     const jsonStr = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
@@ -231,6 +236,8 @@ export function ProxyDashboardTab() {
     data: healthData,
     isLoading: isHealthLoading,
     isFetching: isHealthFetching,
+    isError: isHealthError,
+    error: healthError,
     refetch: refetchHealth,
   } = useQuery<ProxyHealthResponse>({
     queryKey: ['proxy-health'],
@@ -242,6 +249,8 @@ export function ProxyDashboardTab() {
   const {
     data: logsData,
     isLoading: isLogsLoading,
+    isError: isLogsError,
+    error: logsError,
     refetch: refetchLogs,
   } = useQuery<{ logs: RequestLogEntry[] }>({
     queryKey: ['proxy-logs'],
@@ -336,15 +345,11 @@ export function ProxyDashboardTab() {
   };
 
   const handleKillWorker = (workerId: string) => {
-    if (confirm(`Kill worker "${workerId}"? This will cancel all in-flight jobs and reset the runner.`)) {
-      killWorkerMutation.mutate(workerId);
-    }
+    setKillWorkerTarget(workerId);
   };
 
   const handleKillAll = () => {
-    if (confirm('Kill ALL workers in the fleet? This resets all runner subprocesses and cancels active jobs.')) {
-      killAllMutation.mutate();
-    }
+    setKillAllOpen(true);
   };
 
   return (
@@ -385,6 +390,15 @@ export function ProxyDashboardTab() {
       </div>
 
       {/* Summary Cards */}
+      {isHealthError ? (
+        <QueryErrorState
+          title="Cannot reach the proxy fleet"
+          error={healthError}
+          onRetry={() => refetchHealth()}
+          isRetrying={isHealthFetching}
+        />
+      ) : (
+      <>
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <Card className="bg-card/50 border-border/60">
           <CardHeader className="flex flex-row items-center justify-between pb-2 space-y-0">
@@ -450,7 +464,7 @@ export function ProxyDashboardTab() {
                   <TableHead className="font-medium whitespace-nowrap px-4 py-3">Model</TableHead>
                   <TableHead className="font-medium whitespace-nowrap px-4 py-3">Context (n_ctx)</TableHead>
                   <TableHead className="font-medium whitespace-nowrap px-4 py-3">GPU & VRAM</TableHead>
-                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">Queue / In-Flight</TableHead>
+                  <TableHead className="font-medium whitespace-nowrap px-4 py-3">In-Flight / Queue</TableHead>
                   <TableHead className="font-medium whitespace-nowrap px-4 py-3">Heartbeat</TableHead>
                   <TableHead className="text-right font-medium whitespace-nowrap px-4 py-3">Actions</TableHead>
                 </TableRow>
@@ -514,15 +528,27 @@ export function ProxyDashboardTab() {
                               className="h-7 w-20 text-xs font-mono"
                               value={ctxInputs[w.worker_id] ?? ''}
                               onChange={(e) => setCtxInputs({ ...ctxInputs, [w.worker_id]: e.target.value })}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSetContext(w.worker_id);
+                                }
+                              }}
+                              aria-label={`Context size (n_ctx) for worker ${w.worker_id}`}
                             />
                             <Button
                               size="sm"
                               variant="outline"
                               className="h-7 px-2 text-xs"
                               onClick={() => handleSetContext(w.worker_id)}
-                              disabled={setContextMutation.isPending}
+                              disabled={setContextMutation.isPending && setContextMutation.variables?.workerId === w.worker_id}
+                              aria-label={`Set context size for worker ${w.worker_id}`}
                             >
-                              Set
+                              {setContextMutation.isPending && setContextMutation.variables?.workerId === w.worker_id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                'Set'
+                              )}
                             </Button>
                           </div>
                         </TableCell>
@@ -551,7 +577,8 @@ export function ProxyDashboardTab() {
                             variant="destructive"
                             className="h-7 px-2.5 text-xs"
                             onClick={() => handleKillWorker(w.worker_id)}
-                            disabled={killWorkerMutation.isPending}
+                            disabled={killWorkerMutation.isPending && killWorkerMutation.variables === w.worker_id}
+                            aria-label={`Kill worker ${w.worker_id}`}
                           >
                             <Skull className="w-3.5 h-3.5 mr-1" /> Kill
                           </Button>
@@ -565,6 +592,8 @@ export function ProxyDashboardTab() {
           </div>
         </CardContent>
       </Card>
+      </>
+      )}
 
       {/* Inference Request Logs (Token Counts & Request History) */}
       <Card className="border-border/60 shadow-sm overflow-hidden">
@@ -582,7 +611,14 @@ export function ProxyDashboardTab() {
           </div>
         </CardHeader>
         <CardContent className="space-y-3 overflow-x-auto w-full pb-4">
-          {!logsData?.logs || logsData.logs.length === 0 ? (
+          {isLogsError ? (
+            <QueryErrorState
+              title="Failed to load request logs"
+              error={logsError}
+              onRetry={() => refetchLogs()}
+              compact
+            />
+          ) : !logsData?.logs || logsData.logs.length === 0 ? (
             <div className="p-8 text-center text-muted-foreground font-mono text-xs border border-dashed rounded-md">
               No recent inference requests logged yet.
             </div>
@@ -597,8 +633,17 @@ export function ProxyDashboardTab() {
                 return (
                   <div
                     key={idx}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelectedLog(log)}
-                    className="border border-border/60 rounded-md bg-card p-3.5 space-y-2 font-mono text-xs cursor-pointer hover:border-primary/50 transition-colors shadow-sm overflow-x-auto scrollbar-thin"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedLog(log);
+                      }
+                    }}
+                    aria-label={`View ${log.method} ${log.endpoint} request details`}
+                    className="border border-border/60 rounded-md bg-card p-3.5 space-y-2 font-mono text-xs cursor-pointer hover:border-primary/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring transition-colors shadow-sm overflow-x-auto scrollbar-thin"
                   >
                     <div className="flex justify-between items-center min-w-max gap-4 pr-2">
                       <div className="flex items-center gap-2 whitespace-nowrap">
@@ -664,7 +709,7 @@ export function ProxyDashboardTab() {
             const totalTokens = selectedLog.response?.usage?.total_tokens ?? selectedLog.response?.total_tokens ?? (promptTokens + completionTokens);
 
             return (
-              <div className="flex-1 overflow-y-auto p-6 pt-4 space-y-5 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+              <div className="flex-1 overflow-y-auto p-6 pt-4 space-y-5">
                 {/* Token Summary */}
                 <div className="grid grid-cols-3 gap-2 w-full bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
                   <div className="min-w-0">
@@ -733,6 +778,34 @@ export function ProxyDashboardTab() {
           })()}
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={killAllOpen}
+        onOpenChange={setKillAllOpen}
+        title="Kill ALL workers in the fleet?"
+        description="This resets every runner subprocess and cancels all in-flight jobs across the fleet. Clients connected to any worker will be interrupted."
+        confirmLabel="Kill all workers"
+        loading={killAllMutation.isPending}
+        onConfirm={() => {
+          killAllMutation.mutate(undefined, { onSettled: () => setKillAllOpen(false) });
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!killWorkerTarget}
+        onOpenChange={(open) => { if (!open) setKillWorkerTarget(null); }}
+        title={`Kill worker ${killWorkerTarget ?? ''}?`}
+        description="This cancels all in-flight jobs on this worker and resets its runner subprocess. The worker will need to reload its model before serving again."
+        confirmLabel="Kill worker"
+        loading={killWorkerMutation.isPending}
+        onConfirm={() => {
+          if (killWorkerTarget) {
+            killWorkerMutation.mutate(killWorkerTarget, {
+              onSettled: () => setKillWorkerTarget(null),
+            });
+          }
+        }}
+      />
     </div>
   );
 }

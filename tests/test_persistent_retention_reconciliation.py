@@ -628,7 +628,9 @@ class TestDeploymentsTabUI(unittest.TestCase):
 
     def test_delete_confirmation_present(self):
         src = self._src()
-        self.assertIn("AlertDialog", src)
+        # Confirmation is provided by the shared ConfirmDialog (which renders a
+        # Radix AlertDialog). Accept either to keep the check behaviour-focused.
+        self.assertTrue("ConfirmDialog" in src or "AlertDialog" in src)
         self.assertIn("button-confirm-delete", src)
         lowered = " ".join(src.lower().split())
         self.assertIn("reconciliation will rediscover", lowered)

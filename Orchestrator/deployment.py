@@ -675,11 +675,18 @@ class HuggingFaceService:
                 response.raise_for_status()
 
                 data = response.json()
-                files = [
-                    item.get("path", "")
-                    for item in data.get("siblings", [])
-                    if item.get("path", "").endswith(".gguf")
-                ]
+                # The tree endpoint returns a JSON *array* of entries
+                # ({"type", "path", "size", ...}). Some older/gated responses use
+                # a {"siblings": [...]} envelope whose entries expose the file
+                # name as "rfilename". Support both shapes, preferring "path".
+                entries = data if isinstance(data, list) else data.get("siblings", [])
+                files = []
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    name = item.get("path") or item.get("rfilename") or ""
+                    if name.endswith(".gguf"):
+                        files.append(name)
 
                 self._cache[repo] = (files, time.time())
                 return files

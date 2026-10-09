@@ -1,20 +1,38 @@
-import { useEffect, useCallback, useState } from 'react';
+import { useEffect, useCallback, useState, lazy, Suspense } from 'react';
 import { QueryClient, QueryClientProvider, QueryCache, MutationCache } from '@tanstack/react-query';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
-import { Terminal, LogOut, Settings, Activity } from 'lucide-react';
+import { Terminal, LogOut, Settings, Activity, Users, Rocket, Loader2 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
 
 import { AccountsTab } from './components/AccountsTab';
 import { DeploymentsTab } from './components/DeploymentsTab';
-import { SettingsTab } from './components/SettingsTab';
-import { ProxyDashboardTab } from './components/ProxyDashboardTab';
 import { RunningDeploymentsPanel } from './components/RunningDeploymentsPanel';
 import { LoginPage } from './pages/LoginPage';
+import NotFound from './pages/not-found';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SettingsProvider } from './context/SettingsContext';
+import { useSettingsSync } from './hooks/useSettingsSync';
+
+// Heavy, below-the-fold tabs are code-split so the initial dashboard payload
+// stays small. Each is only fetched when its tab is first opened.
+const SettingsTab = lazy(() =>
+  import('./components/SettingsTab').then((m) => ({ default: m.SettingsTab })),
+);
+const ProxyDashboardTab = lazy(() =>
+  import('./components/ProxyDashboardTab').then((m) => ({ default: m.ProxyDashboardTab })),
+);
+
+function TabFallback() {
+  return (
+    <div className="flex items-center justify-center gap-2 py-24 text-sm text-muted-foreground font-mono">
+      <Loader2 className="w-4 h-4 animate-spin text-primary" />
+      Loading…
+    </div>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // QueryClient — dispatch auth:expired on 401 / 403 so AuthContext can logout
@@ -49,6 +67,7 @@ const queryClient = new QueryClient({
 // ---------------------------------------------------------------------------
 function Dashboard() {
   const { logout } = useAuth();
+  useSettingsSync();
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-background text-foreground selection:bg-primary/30">
@@ -85,20 +104,24 @@ function Dashboard() {
       <main className="flex-1 container mx-auto px-4 md:px-8 py-8 max-w-[1700px] w-full">
         <Tabs defaultValue="accounts" className="w-full">
           <div className="flex justify-center mb-8">
-            <TabsList className="grid w-full max-w-xl grid-cols-4 bg-card border border-border/60 shadow-sm p-1">
+            <TabsList className="grid w-full max-w-xl grid-cols-4 bg-card border border-border/60 shadow-sm p-1 h-auto">
               <TabsTrigger
                 value="accounts"
-                className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm"
+                className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-1.5"
                 data-testid="tab-accounts"
               >
-                Accounts
+                <Users className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Accounts</span>
+                <span className="sr-only sm:hidden">Accounts</span>
               </TabsTrigger>
               <TabsTrigger
                 value="deployments"
-                className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm"
+                className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-1.5"
                 data-testid="tab-deployments"
               >
-                Deployments
+                <Rocket className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Deployments</span>
+                <span className="sr-only sm:hidden">Deployments</span>
               </TabsTrigger>
               <TabsTrigger
                 value="proxy-dashboard"
@@ -106,7 +129,8 @@ function Dashboard() {
                 data-testid="tab-proxy-dashboard"
               >
                 <Activity className="w-3.5 h-3.5" />
-                Dashboard
+                <span className="hidden sm:inline">Dashboard</span>
+                <span className="sr-only sm:hidden">Dashboard</span>
               </TabsTrigger>
               <TabsTrigger
                 value="settings"
@@ -114,7 +138,8 @@ function Dashboard() {
                 data-testid="tab-settings"
               >
                 <Settings className="w-3.5 h-3.5" />
-                Settings
+                <span className="hidden sm:inline">Settings</span>
+                <span className="sr-only sm:hidden">Settings</span>
               </TabsTrigger>
             </TabsList>
           </div>
@@ -126,10 +151,14 @@ function Dashboard() {
             <DeploymentsTab />
           </TabsContent>
           <TabsContent value="proxy-dashboard" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
-            <ProxyDashboardTab />
+            <Suspense fallback={<TabFallback />}>
+              <ProxyDashboardTab />
+            </Suspense>
           </TabsContent>
           <TabsContent value="settings" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
-            <SettingsTab />
+            <Suspense fallback={<TabFallback />}>
+              <SettingsTab />
+            </Suspense>
           </TabsContent>
         </Tabs>
       </main>
@@ -192,9 +221,7 @@ function AppRoutes({
       </Route>
 
       <Route>
-        <div className="min-h-[100dvh] flex items-center justify-center bg-background text-foreground font-mono">
-          404 — SYSTEM NOT FOUND
-        </div>
+        <NotFound />
       </Route>
     </Switch>
   );

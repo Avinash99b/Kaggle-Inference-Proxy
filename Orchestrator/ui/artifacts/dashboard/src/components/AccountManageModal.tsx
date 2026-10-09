@@ -17,7 +17,7 @@ import {
   useUpdateOrchestratorSettingsAccount,
 } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
-import { Eye, EyeOff, KeyRound, User, Loader2, AlertCircle } from 'lucide-react';
+import { Eye, EyeOff, User, Loader2, AlertCircle } from 'lucide-react';
 
 export interface AccountManageModalProps {
   open: boolean;
@@ -148,7 +148,10 @@ export function AccountManageModal({
           </DialogHeader>
 
           {errorMessage && (
-            <div className="mt-4 p-3 rounded-md bg-destructive/10 border border-destructive/20 text-destructive text-xs flex items-start gap-2">
+            <div
+              role="alert"
+              className="mt-4 p-3 rounded-md bg-destructive/10 border border-destructive-border/50 text-destructive-text text-xs flex items-start gap-2"
+            >
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{errorMessage}</span>
             </div>
@@ -157,10 +160,11 @@ export function AccountManageModal({
           <div className="space-y-4 py-4">
             {/* Kaggle Username */}
             <div className="space-y-1.5">
-              <Label className="text-xs font-medium text-foreground">
-                Kaggle Username <span className="text-destructive">*</span>
+              <Label htmlFor="account-username" className="text-xs font-medium text-foreground">
+                Kaggle Username <span className="text-destructive-text">*</span>
               </Label>
               <Input
+                id="account-username"
                 type="text"
                 placeholder="e.g. your-kaggle-username"
                 value={kaggleUsername}
@@ -178,8 +182,8 @@ export function AccountManageModal({
             {/* Kaggle API Token */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <Label className="text-xs font-medium text-foreground">
-                  Kaggle API Token {!isEditing && <span className="text-destructive">*</span>}
+                <Label htmlFor="account-token" className="text-xs font-medium text-foreground">
+                  Kaggle API Token {!isEditing && <span className="text-destructive-text">*</span>}
                 </Label>
                 {isEditing && accountToEdit?.kaggle_token_configured && (
                   <span className="text-[11px] text-green-400 font-mono">
@@ -189,6 +193,7 @@ export function AccountManageModal({
               </div>
               <div className="relative">
                 <Input
+                  id="account-token"
                   type={showToken ? 'text' : 'password'}
                   placeholder={
                     isEditing && accountToEdit?.kaggle_token_configured
@@ -205,7 +210,8 @@ export function AccountManageModal({
                   type="button"
                   onClick={() => setShowToken(!showToken)}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                  tabIndex={-1}
+                  aria-label={showToken ? 'Hide API token' : 'Show API token'}
+                  aria-pressed={showToken}
                 >
                   {showToken ? (
                     <EyeOff className="w-3.5 h-3.5" />
@@ -222,7 +228,7 @@ export function AccountManageModal({
             {/* Enabled Switch */}
             <div className="flex items-center justify-between pt-2 border-t border-border/50">
               <div className="space-y-0.5">
-                <Label className="text-xs font-medium text-foreground">
+                <Label htmlFor="account-enabled" className="text-xs font-medium text-foreground">
                   Enable for Deployment
                 </Label>
                 <p className="text-[11px] text-muted-foreground">
@@ -230,6 +236,7 @@ export function AccountManageModal({
                 </p>
               </div>
               <Switch
+                id="account-enabled"
                 checked={enabled}
                 onCheckedChange={setEnabled}
                 data-testid="switch-account-enabled"

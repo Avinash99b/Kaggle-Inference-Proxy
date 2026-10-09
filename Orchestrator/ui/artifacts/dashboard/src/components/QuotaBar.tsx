@@ -26,9 +26,17 @@ export function QuotaBar({ total, remaining }: QuotaBarProps) {
     <div className="flex flex-col gap-1.5 w-full max-w-[200px]" data-testid={`quota-bar-${remaining}`}>
       <div className="flex justify-between items-center text-xs">
         <span className="text-muted-foreground font-mono">{formatSeconds(remaining)} left</span>
-        <span className="text-muted-foreground opacity-50 font-mono text-[10px]">{Math.round(percentage)}%</span>
+        <span className="text-muted-foreground opacity-70 font-mono text-[10px]">{Math.round(percentage)}%</span>
       </div>
-      <div className="h-1.5 w-full bg-secondary overflow-hidden rounded-full">
+      <div
+        className="h-1.5 w-full bg-secondary overflow-hidden rounded-full"
+        role="progressbar"
+        aria-label="GPU quota remaining"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(Math.min(100, Math.max(0, percentage)))}
+        aria-valuetext={`${formatSeconds(remaining)} of ${formatSeconds(total)} remaining`}
+      >
         <div 
           className={cn("h-full transition-all duration-500", colorClass)} 
           style={{ width: `${Math.min(100, Math.max(0, percentage))}%` }} 

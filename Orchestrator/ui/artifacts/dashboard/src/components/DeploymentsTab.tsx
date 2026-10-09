@@ -4,10 +4,12 @@ import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
 import { DeployModal } from './DeployModal';
+import { ConfirmDialog } from './ConfirmDialog';
+import { QueryErrorState } from './QueryErrorState';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2 } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2, Copy } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -16,16 +18,6 @@ import {
   CardTitle,
   CardDescription,
 } from '@/components/ui/card';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { cn } from '@/lib/utils';
 import { getListDeploymentsQueryKey } from '@workspace/api-client-react';
 
@@ -61,7 +53,7 @@ function isDefaultVisible(dep: { notebook_status?: string | null; status?: strin
 }
 
 export function DeploymentsTab() {
-  const { data, isLoading, isFetching } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
+  const { data, isLoading, isFetching, isError, error, refetch } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const stopDeployment = useStopDeployment();
   const deleteDeployment = useDeleteDeployment();
   const { invalidateAll, invalidateDeployments } = useQueryInvalidation();
@@ -71,6 +63,7 @@ export function DeploymentsTab() {
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
   const [lockingId, setLockingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Deployment | null>(null);
+  const [stopTarget, setStopTarget] = useState<Deployment | null>(null);
 
   const handleToggleLock = async (depId: string) => {
     try {
@@ -96,6 +89,7 @@ export function DeploymentsTab() {
     stopDeployment.mutate({ deploymentId: id }, {
       onSuccess: () => {
         toast({ title: 'Deployment stopped' });
+        setStopTarget(null);
         invalidateAll();
       },
       onError: (error) => {
@@ -106,6 +100,15 @@ export function DeploymentsTab() {
         });
       },
     });
+  };
+
+  const handleCopyError = async (message: string) => {
+    try {
+      await navigator.clipboard.writeText(message);
+      toast({ title: 'Error copied to clipboard' });
+    } catch {
+      toast({ variant: 'destructive', title: 'Could not copy error' });
+    }
   };
 
   const handleDelete = (dep: Deployment) => {
@@ -217,8 +220,9 @@ export function DeploymentsTab() {
               <button
                 key={key}
                 onClick={() => setActiveFilter(key)}
+                aria-pressed={isActive}
                 className={cn(
-                  'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border transition-all duration-150',
+                  'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border transition-all duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                   isActive ? ACTIVE_FILTER_COLORS[key] : FILTER_COLORS[key],
                 )}
                 data-testid={`filter-${key}`}
@@ -250,7 +254,14 @@ export function DeploymentsTab() {
       )}
 
       {/* Content */}
-      {isLoading ? (
+      {isError ? (
+        <QueryErrorState
+          title="Failed to load deployments"
+          error={error}
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+        />
+      ) : isLoading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {Array.from({ length: 3 }).map((_, i) => (
             <Card key={i} className="animate-pulse bg-card border-border/50">
@@ -333,6 +344,8 @@ export function DeploymentsTab() {
                         disabled={lockingId === dep.deployment_id}
                         onClick={() => handleToggleLock(dep.deployment_id)}
                         data-testid={`button-lock-${dep.deployment_id}`}
+                        aria-label={dep.kill_locked ? 'Unlock worker (allow scheduled auto-kill)' : 'Lock worker (prevent scheduled auto-kill)'}
+                        aria-pressed={!!dep.kill_locked}
                       >
                         {lockingId === dep.deployment_id ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -443,20 +456,35 @@ export function DeploymentsTab() {
                       </div>
                     )}
                     {dep.error_message && (
-                      <div className="mt-2 p-2 bg-destructive/10 text-destructive text-xs rounded-sm font-mono whitespace-pre-wrap break-all border border-destructive/20">
-                        {dep.error_message}
+                      <div className="mt-2 bg-destructive/10 rounded-sm border border-destructive/30">
+                        <div className="flex items-center justify-between gap-2 px-2 pt-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wide text-destructive-text">
+                            Error
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyError(dep.error_message!)}
+                            className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground transition-colors"
+                            aria-label="Copy error message"
+                          >
+                            <Copy className="w-3 h-3" /> Copy
+                          </button>
+                        </div>
+                        <pre className="max-h-32 overflow-y-auto px-2 pb-2 text-destructive-text text-xs font-mono whitespace-pre-wrap break-all">
+                          {dep.error_message}
+                        </pre>
                       </div>
                     )}
                   </div>
                 </CardContent>
 
-                <CardFooter className="pt-0 flex justify-between gap-2 border-t border-border/50 p-4 bg-muted/10">
+                <CardFooter className="pt-0 flex flex-wrap justify-end gap-2 border-t border-border/50 p-4 bg-muted/10">
                   {dep.notebook_url ? (
                     <Button
                       variant="secondary"
                       size="sm"
                       asChild
-                      className="flex-1 border border-border/50 bg-background hover:bg-muted"
+                      className="flex-1 min-w-[7rem] border border-border/50 bg-background hover:bg-muted"
                       data-testid={`link-notebook-${dep.deployment_id}`}
                     >
                       <a href={dep.notebook_url} target="_blank" rel="noreferrer">
@@ -481,10 +509,10 @@ export function DeploymentsTab() {
 
                   {isRunning && (
                     <Button
-                      variant="destructive"
+                      variant="outline"
                       size="sm"
-                      className="flex-shrink-0"
-                      onClick={() => handleStop(dep.deployment_id)}
+                      className="flex-shrink-0 border-destructive/40 text-destructive-text hover:bg-destructive/10 hover:text-destructive-text"
+                      onClick={() => setStopTarget(dep)}
                       disabled={isPending}
                       data-testid={`button-stop-${dep.deployment_id}`}
                     >
@@ -499,10 +527,11 @@ export function DeploymentsTab() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="flex-shrink-0 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    className="flex-shrink-0 border-destructive/40 text-destructive-text hover:bg-destructive/10 hover:text-destructive-text"
                     onClick={() => setDeleteTarget(dep)}
                     disabled={deleteDeployment.isPending && deleteDeployment.variables?.deploymentId === dep.deployment_id}
                     title="Delete deployment and the underlying Kaggle notebook"
+                    aria-label={`Delete deployment ${dep.model_name || dep.deployment_id}`}
                     data-testid={`button-delete-${dep.deployment_id}`}
                   >
                     <Trash2 className="w-3 h-3" />
@@ -520,35 +549,41 @@ export function DeploymentsTab() {
         initialDeployment={redeployTarget}
       />
 
-      <AlertDialog open={!!deleteTarget} onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete deployment?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This removes <span className="font-mono">{deleteTarget?.deployment_id}</span> from the
-              deployment list and deletes its Kaggle notebook
-              {deleteTarget?.notebook_url ? ` (${deleteTarget.account_id})` : ''}. This action cannot
-              be undone. If the Kaggle notebook still exists after the delete, reconciliation will
-              rediscover and re-add the deployment.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              disabled={isDeleting}
-              onClick={(e) => {
-                e.preventDefault();
-                if (deleteTarget) handleDelete(deleteTarget);
-              }}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              data-testid="button-confirm-delete"
-            >
-              {isDeleting ? <Loader2 className="w-3 h-3 mr-1.5 animate-spin" /> : <Trash2 className="w-3 h-3 mr-1.5" />}
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={!!stopTarget}
+        onOpenChange={(open) => { if (!open) setStopTarget(null); }}
+        title="Stop this deployment?"
+        description={
+          <>
+            <span className="font-mono text-foreground">{stopTarget?.model_name || stopTarget?.deployment_id}</span>{' '}
+            will be terminated and any active client requests will be dropped. The GPU session
+            (and its bootstrap time) cannot be resumed — you would need to redeploy.
+          </>
+        }
+        confirmLabel="Stop deployment"
+        destructive
+        loading={stopDeployment.isPending}
+        onConfirm={() => { if (stopTarget) handleStop(stopTarget.deployment_id); }}
+      />
+
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title="Delete deployment?"
+        description={
+          <>
+            This removes <span className="font-mono text-foreground">{deleteTarget?.deployment_id}</span> from the
+            deployment list and deletes its Kaggle notebook
+            {deleteTarget?.notebook_url ? ` (${deleteTarget.account_id})` : ''}. This action cannot
+            be undone. If the Kaggle notebook still exists after the delete, reconciliation will
+            rediscover and re-add the deployment.
+          </>
+        }
+        confirmLabel="Delete"
+        confirmTestId="button-confirm-delete"
+        loading={isDeleting}
+        onConfirm={() => { if (deleteTarget) handleDelete(deleteTarget); }}
+      />
     </div>
   );
 }

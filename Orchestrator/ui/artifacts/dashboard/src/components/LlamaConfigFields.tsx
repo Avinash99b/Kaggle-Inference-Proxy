@@ -191,17 +191,19 @@ function Row({
   label,
   hint,
   description,
+  htmlFor,
   children,
 }: {
   label: string;
   hint?: string;
   description?: string;
+  htmlFor?: string;
   children: React.ReactNode;
 }) {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <Label className="text-foreground text-sm">{label}</Label>
+        <Label htmlFor={htmlFor} className="text-foreground text-sm">{label}</Label>
         {hint && <span className="text-[11px] text-muted-foreground/70 font-mono">{hint}</span>}
       </div>
       {description && <p className="text-xs text-muted-foreground">{description}</p>}
@@ -225,7 +227,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between px-3 py-2.5 text-left"
+        aria-expanded={open}
+        aria-controls="llama-config-panel"
+        className="flex w-full items-center justify-between px-3 py-2.5 text-left rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         data-testid="toggle-llama-config"
       >
         <span className="flex items-center gap-2 text-sm font-medium text-foreground">
@@ -247,7 +251,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
       </button>
 
       {open && (
-        <div className="space-y-3.5 border-t border-border/60 px-3 py-3.5">
+        <div id="llama-config-panel" className="space-y-3.5 border-t border-border/60 px-3 py-3.5">
           {/* Enable Embeddings Toggle */}
           <div className="flex items-center justify-between gap-3 p-2.5 rounded-md border border-amber-500/20 bg-amber-500/5">
             <div>
@@ -301,7 +305,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                   onValueChange={(str) => onChange({ ...value, spec_draft_n_max: (str && str !== 'auto') ? parseInt(str, 10) : null })}
                   data-testid="select-spec-draft-n-max"
                 >
-                  <SelectTrigger className="bg-background border-border font-mono text-sm" disabled={!value.enable_mtp}>
+                  <SelectTrigger id="select-spec-draft-n-max" className="bg-background border-border font-mono text-sm" disabled={!value.enable_mtp}>
                     <SelectValue placeholder="Default (server default)" />
                   </SelectTrigger>
                   <SelectContent>
@@ -344,12 +348,12 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             </div>
             {gpu.cache_type_k !== null && (
               <div className="pt-1">
-                <Label className="text-foreground text-xs mb-1 block">Quantization level</Label>
+                <Label htmlFor="select-turboquant-level" className="text-foreground text-xs mb-1 block">Quantization level</Label>
                 <Select
                   value={gpu.cache_type_k ?? 'q4_0'}
                   onValueChange={(v) => set({ cache_type_k: v as CacheType, cache_type_v: v as CacheType })}
                 >
-                  <SelectTrigger className="bg-background border-border font-mono text-sm" data-testid="select-turboquant-level">
+                  <SelectTrigger id="select-turboquant-level" className="bg-background border-border font-mono text-sm" data-testid="select-turboquant-level">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -368,6 +372,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
           <Row
             label="Split mode"
             hint="--split-mode"
+            htmlFor="llama-split-mode"
             description="How the model is split across GPUs. LAYER is the safe default on Turing (T4); ROW requires split-buffer support (Ampere+) and fails on T4. NONE forces a single GPU."
           >
             <Select
@@ -375,7 +380,7 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
               onValueChange={(v) => set({ split_mode: v as SplitMode })}
               disabled={singleGpu}
             >
-              <SelectTrigger className="bg-background border-border font-mono text-sm" data-testid="select-split-mode">
+              <SelectTrigger id="llama-split-mode" className="bg-background border-border font-mono text-sm" data-testid="select-split-mode">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -392,16 +397,18 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             </Select>
           </Row>
 
-          <Row label="Flash attention" hint="--flash-attn on">
+          <Row label="Flash attention" hint="--flash-attn on" htmlFor="llama-flash-attn">
             <Switch
+              id="llama-flash-attn"
               checked={gpu.flash_attn}
               onCheckedChange={(v) => set({ flash_attn: v })}
               data-testid="switch-flash-attn"
             />
           </Row>
 
-          <Row label="Context window (n_ctx)" hint='"max" = auto from OOM cap'>
+          <Row label="Context window (n_ctx)" hint='"max" = auto from OOM cap' htmlFor="llama-n-ctx">
             <Input
+              id="llama-n-ctx"
               value={gpu.n_ctx}
               onChange={(e) => set({ n_ctx: e.target.value })}
               className="bg-background font-mono text-sm border-border"
@@ -410,8 +417,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="Batch size (n_batch)" hint="--batch-size">
+          <Row label="Batch size (n_batch)" hint="--batch-size" htmlFor="llama-n-batch">
             <Input
+              id="llama-n-batch"
               type="number"
               value={gpu.n_batch}
               onChange={(e) => set({ n_batch: e.target.value })}
@@ -420,8 +428,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="Micro-batch size (n_ubatch)" hint="--ubatch-size">
+          <Row label="Micro-batch size (n_ubatch)" hint="--ubatch-size" htmlFor="llama-n-ubatch">
             <Input
+              id="llama-n-ubatch"
               type="number"
               value={gpu.n_ubatch}
               onChange={(e) => set({ n_ubatch: e.target.value })}
@@ -430,8 +439,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="GPU layers (n_gpu_layers)" hint="-1 = all">
+          <Row label="GPU layers (n_gpu_layers)" hint="-1 = all" htmlFor="llama-n-gpu-layers">
             <Input
+              id="llama-n-gpu-layers"
               type="number"
               value={gpu.n_gpu_layers}
               onChange={(e) => set({ n_gpu_layers: e.target.value })}
@@ -440,8 +450,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="CPU threads (n_threads)" hint="0 = auto">
+          <Row label="CPU threads (n_threads)" hint="0 = auto" htmlFor="llama-n-threads">
             <Input
+              id="llama-n-threads"
               type="number"
               value={gpu.n_threads}
               onChange={(e) => set({ n_threads: e.target.value })}
@@ -450,8 +461,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="Parallel slots (parallel)" hint="1 = strict cancellation">
+          <Row label="Parallel slots (parallel)" hint="1 = strict cancellation" htmlFor="llama-parallel">
             <Input
+              id="llama-parallel"
               type="number"
               value={gpu.parallel}
               onChange={(e) => set({ parallel: e.target.value })}
@@ -460,8 +472,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
             />
           </Row>
 
-          <Row label="Tensor split ratios" hint="e.g. 0.5, 0.5; empty = auto">
+          <Row label="Tensor split ratios" hint="e.g. 0.5, 0.5; empty = auto" htmlFor="llama-tensor-split">
             <Input
+              id="llama-tensor-split"
               value={gpu.tensor_split}
               onChange={(e) => set({ tensor_split: e.target.value })}
               className="bg-background font-mono text-sm border-border"
@@ -478,8 +491,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 Controls how the worker shrinks context and retries when llama-server runs out of memory at startup.
               </p>
             </div>
-            <Row label="Max auto context (max_auto_n_ctx)" hint="starting n_ctx for 'max'">
+            <Row label="Max auto context (max_auto_n_ctx)" hint="starting n_ctx for 'max'" htmlFor="llama-max-auto-n-ctx">
               <Input
+                id="llama-max-auto-n-ctx"
                 type="number"
                 value={vram.max_auto_n_ctx}
                 onChange={(e) => setVram({ max_auto_n_ctx: e.target.value })}
@@ -487,8 +501,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 data-testid="input-max-auto-n-ctx"
               />
             </Row>
-            <Row label="Minimum context (min_n_ctx)" hint="OOM shrink floor">
+            <Row label="Minimum context (min_n_ctx)" hint="OOM shrink floor" htmlFor="llama-min-n-ctx">
               <Input
+                id="llama-min-n-ctx"
                 type="number"
                 value={vram.min_n_ctx}
                 onChange={(e) => setVram({ min_n_ctx: e.target.value })}
@@ -496,8 +511,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 data-testid="input-min-n-ctx"
               />
             </Row>
-            <Row label="OOM shrink factor" hint="per retry, e.g. 0.75">
+            <Row label="OOM shrink factor" hint="per retry, e.g. 0.75" htmlFor="llama-oom-shrink-factor">
               <Input
+                id="llama-oom-shrink-factor"
                 type="number"
                 step="0.05"
                 value={vram.oom_shrink_factor}
@@ -506,8 +522,9 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
                 data-testid="input-oom-shrink-factor"
               />
             </Row>
-            <Row label="Max OOM retries" hint="before giving up">
+            <Row label="Max OOM retries" hint="before giving up" htmlFor="llama-max-oom-retries">
               <Input
+                id="llama-max-oom-retries"
                 type="number"
                 value={vram.max_oom_retries}
                 onChange={(e) => setVram({ max_oom_retries: e.target.value })}

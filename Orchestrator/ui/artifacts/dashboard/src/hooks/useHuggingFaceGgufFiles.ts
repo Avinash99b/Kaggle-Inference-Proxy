@@ -1,8 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
+import {
+  listModelFiles,
+  getListModelFilesQueryKey,
+} from '@workspace/api-client-react';
 
 export interface GgufFile {
   path: string;
-  /** File size in bytes as reported by the HF API. */
+  /** File size in bytes, when known (0 if the size lookup was unavailable). */
   size: number;
 }
 
@@ -23,37 +27,73 @@ export function isMainModelFile(filename: string | undefined): boolean {
 interface HfTreeEntry {
   type: 'file' | 'directory';
   path: string;
-  size: number;
-  oid: string;
+  size?: number;
 }
 
-async function fetchGgufFiles(repo: string): Promise<GgufFile[]> {
-  // Encode each path segment individually so the literal "/" is preserved —
-  // HF rejects %2F (url-encoded slash) in the repo path.
+/**
+ * File sizes are a nice-to-have (they drive the "recommended quant" hints and
+ * the size label). The authoritative file *list* comes from the orchestrator so
+ * gated/private repos are accessible with the server-side HF token. Sizes are
+ * enriched best-effort from the public HF tree API; if that call fails (gated
+ * repo, rate limit) we degrade gracefully to paths without sizes.
+ */
+async function fetchSizes(repo: string): Promise<Record<string, number>> {
   const encodedRepo = repo.split('/').map(encodeURIComponent).join('/');
-  const url = `https://huggingface.co/api/models/${encodedRepo}/tree/main`;
-  const res = await fetch(url);
-
-  if (res.status === 404) {
-    throw new Error(`Repository "${repo}" not found on Hugging Face.`);
-  }
-  if (!res.ok) {
-    throw new Error(`Hugging Face API error: ${res.status} ${res.statusText}`);
-  }
-
+  const res = await fetch(`https://huggingface.co/api/models/${encodedRepo}/tree/main`);
+  if (!res.ok) return {};
   const entries: HfTreeEntry[] = await res.json();
-  return entries
-    .filter((e) => e.type === 'file' && e.path.endsWith('.gguf'))
-    .map((e) => ({ path: e.path, size: e.size }))
-    .sort((a, b) => a.size - b.size); // smallest first
+  const sizes: Record<string, number> = {};
+  for (const entry of entries) {
+    if (entry?.type === 'file' && typeof entry.path === 'string') {
+      sizes[entry.path] = typeof entry.size === 'number' ? entry.size : 0;
+    }
+  }
+  return sizes;
 }
 
 export function useHuggingFaceGgufFiles(repo: string) {
-  return useQuery<GgufFile[], Error>({
-    queryKey: ['hf-gguf-files-v2', repo],
-    queryFn: () => fetchGgufFiles(repo),
-    enabled: repo.length >= 3,
+  const enabled = repo.length >= 3;
+
+  const filesQuery = useQuery({
+    queryKey: getListModelFilesQueryKey({ repo }),
+    queryFn: ({ signal }) => listModelFiles({ repo }, { signal }),
+    enabled,
     staleTime: 5 * 60 * 1000,
     retry: 1,
   });
+
+  const paths = filesQuery.data?.files ?? [];
+
+  const sizesQuery = useQuery({
+    queryKey: ['hf-gguf-sizes-v3', repo],
+    queryFn: () => fetchSizes(repo),
+    enabled: enabled && paths.length > 0,
+    staleTime: 5 * 60 * 1000,
+    retry: 0,
+  });
+
+  const sizes = sizesQuery.data ?? {};
+  const data: GgufFile[] = paths.map((path) => ({ path, size: sizes[path] ?? 0 }));
+
+  // Sort smallest-first when sizes are known; otherwise keep server order
+  // (which is already deterministic) but always push mmproj files last.
+  const hasSizes = Object.keys(sizes).length > 0;
+  data.sort((a, b) => {
+    const aMm = isMmprojFile(a.path) ? 1 : 0;
+    const bMm = isMmprojFile(b.path) ? 1 : 0;
+    if (aMm !== bMm) return aMm - bMm;
+    if (hasSizes && a.size !== b.size) return a.size - b.size;
+    return a.path.localeCompare(b.path);
+  });
+
+  return {
+    data,
+    // Only the authoritative file-list fetch blocks the picker. Size
+    // enrichment is best-effort and must never lock the user out of selecting
+    // an already-loaded file.
+    isFetching: filesQuery.isFetching,
+    isEnriching: sizesQuery.isFetching,
+    error: filesQuery.error as Error | null,
+    refetch: filesQuery.refetch,
+  };
 }

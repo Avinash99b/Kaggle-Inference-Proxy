@@ -2,9 +2,10 @@ import { useState } from 'react';
 import { useListAccounts, useListDeployments, useRefreshAllAccounts, useRefreshAccount } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { QuotaBar, formatSeconds } from './QuotaBar';
+import { QueryErrorState } from './QueryErrorState';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Rocket, RefreshCw, Circle } from 'lucide-react';
+import { Rocket, RefreshCw, Circle, Users } from 'lucide-react';
 import { DeployModal } from './DeployModal';
 import {
   Table,
@@ -54,7 +55,15 @@ function SessionCell({ deployment }: SessionCellProps) {
       </div>
 
       {/* Track */}
-      <div className="h-1.5 w-full bg-secondary overflow-hidden rounded-full">
+      <div
+        className="h-1.5 w-full bg-secondary overflow-hidden rounded-full"
+        role="progressbar"
+        aria-label="Session time consumed"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.min(100, Math.max(0, pct))}
+        aria-valuetext={`${formatDuration(remainingSeconds)} remaining of ${formatDuration(sessionLimitSeconds)}`}
+      >
         <div
           className={cn(
             'h-full rounded-full transition-all duration-700',
@@ -128,10 +137,11 @@ function renderSessionAuthBadge(sessionStatus?: string) {
 // ---------------------------------------------------------------------------
 
 export function AccountsTab() {
-  const { data, isLoading, isFetching } = useListAccounts({ query: { refetchInterval: 5000, queryKey: getListAccountsQueryKey() } });
+  const { data, isLoading, isFetching, isError, error, refetch } = useListAccounts({ query: { refetchInterval: 5000, queryKey: getListAccountsQueryKey() } });
   const { data: deploymentsData } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const { invalidateAccounts } = useQueryInvalidation();
+  const { sessionLimitHours } = useSettings();
 
   const refreshAllAccounts = useRefreshAllAccounts();
   const refreshAccount = useRefreshAccount();
@@ -193,14 +203,23 @@ export function AccountsTab() {
       </div>
 
       <div className="rounded-md border border-border/60 bg-card overflow-hidden shadow-sm shadow-black/5">
-        <Table>
+        {isError ? (
+          <QueryErrorState
+            title="Failed to load Kaggle accounts"
+            error={error}
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
+        ) : (
+        <div className="w-full overflow-x-auto">
+        <Table className="min-w-[900px]">
           <TableHeader className="bg-muted/30">
             <TableRow className="hover:bg-transparent border-border/60">
               <TableHead className="font-medium text-foreground">Account Name</TableHead>
               <TableHead className="font-medium text-foreground">Status</TableHead>
               <TableHead className="font-medium text-foreground">Session Auth</TableHead>
               {hasAnySessions && (
-                <TableHead className="font-medium text-foreground">Active Run (11h cap)</TableHead>
+                <TableHead className="font-medium text-foreground">Active Run ({sessionLimitHours}h cap)</TableHead>
               )}
               <TableHead className="font-medium text-foreground">GPU Total</TableHead>
               <TableHead className="w-[200px] font-medium text-foreground">Quota Remaining</TableHead>
@@ -217,15 +236,22 @@ export function AccountsTab() {
                   {hasAnySessions && <TableCell><Skeleton className="h-5 w-28" /></TableCell>}
                   <TableCell><Skeleton className="h-5 w-12" /></TableCell>
                   <TableCell><Skeleton className="h-5 w-32" /></TableCell>
-                  <TableCell className="text-right space-x-2 flex justify-end"><Skeleton className="h-8 w-8" /><Skeleton className="h-8 w-32" /></TableCell>
+                  <TableCell className="text-right"><div className="flex justify-end gap-2"><Skeleton className="h-8 w-8" /><Skeleton className="h-8 w-32" /></div></TableCell>
                 </TableRow>
               ))
             ) : sortedAccounts.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={hasAnySessions ? 7 : 6} className="h-32 text-center text-muted-foreground">
-                  <div className="flex flex-col items-center justify-center">
-                    <Circle className="w-8 h-8 text-muted-foreground/30 mb-2" />
-                    <span>No accounts found.</span>
+                <TableCell colSpan={hasAnySessions ? 7 : 6} className="h-40 text-center text-muted-foreground">
+                  <div className="flex flex-col items-center justify-center gap-2.5">
+                    <div className="bg-muted/60 p-3 rounded-full">
+                      <Users className="w-6 h-6 text-muted-foreground/60" />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-medium text-foreground">No Kaggle accounts connected</p>
+                      <p className="text-xs text-muted-foreground max-w-sm">
+                        Add a Kaggle account in Settings to pool GPU quota and deploy models.
+                      </p>
+                    </div>
                   </div>
                 </TableCell>
               </TableRow>
@@ -285,7 +311,8 @@ export function AccountsTab() {
                       />
                     </TableCell>
 
-                    <TableCell className="text-right space-x-2 flex justify-end items-center">
+                    <TableCell className="text-right">
+                      <div className="flex justify-end items-center gap-2">
                       <Button
                         size="icon"
                         variant="ghost"
@@ -293,6 +320,7 @@ export function AccountsTab() {
                         onClick={() => handleRefreshAccount(account.username)}
                         disabled={refreshingAccount === account.username || refreshingAll}
                         title="Refresh account quota"
+                        aria-label={`Refresh quota for ${account.username}`}
                       >
                         <RefreshCw className={cn('w-4 h-4', (refreshingAccount === account.username) && 'animate-spin')} />
                       </Button>
@@ -305,6 +333,7 @@ export function AccountsTab() {
                       >
                         <Rocket className="w-4 h-4 mr-1.5" /> Deploy
                       </Button>
+                      </div>
                     </TableCell>
                   </TableRow>
                 );
@@ -312,6 +341,8 @@ export function AccountsTab() {
             )}
           </TableBody>
         </Table>
+        </div>
+        )}
       </div>
 
       <DeployModal

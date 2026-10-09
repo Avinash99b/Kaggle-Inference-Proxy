@@ -1,13 +1,15 @@
 import { useState, useEffect } from 'react';
 import { useSettings } from '@/context/SettingsContext';
 import { formatDuration } from '@/lib/sessionLimit';
-import { Slider } from '@/components/ui/slider';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
+import { Textarea } from '@/components/ui/textarea';
+import { ConfirmDialog } from './ConfirmDialog';
+import { QueryErrorState } from './QueryErrorState';
 import { useToast } from '@/hooks/use-toast';
 import {
   useGetOrchestratorSettings,
@@ -22,7 +24,6 @@ import { AccountManageModal } from './AccountManageModal';
 import {
   Clock,
   ShieldAlert,
-  Lock,
   Loader2,
   Server,
   Settings as SettingsIcon,
@@ -35,11 +36,9 @@ import {
   Trash2,
   Edit2,
   CheckCircle2,
-  AlertCircle,
   Network,
   Activity,
   Save,
-  RotateCcw,
   Circle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -55,18 +54,24 @@ export function SettingsTab() {
   const {
     data: orchData,
     isLoading: isLoadingOrch,
+    isError: isOrchError,
+    error: orchError,
     refetch: refetchOrch,
   } = useGetOrchestratorSettings();
 
   const {
     data: accountsData,
     isLoading: isLoadingAccounts,
+    isError: isAccountsError,
+    error: accountsError,
     refetch: refetchAccounts,
   } = useListOrchestratorSettingsAccounts();
 
   const {
     data: proxyData,
     isLoading: isLoadingProxy,
+    isError: isProxyError,
+    error: proxyError,
     refetch: refetchProxy,
   } = useGetProxySettings();
 
@@ -96,6 +101,7 @@ export function SettingsTab() {
   // -------------------------------------------------------------------------
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [selectedAccountToEdit, setSelectedAccountToEdit] = useState<any>(null);
+  const [accountToDelete, setAccountToDelete] = useState<string | null>(null);
 
   // Sync Orchestrator draft on data arrival
   useEffect(() => {
@@ -276,8 +282,13 @@ export function SettingsTab() {
   };
 
   // Delete account handler
-  const handleDeleteAccount = async (accId: string) => {
-    if (!confirm(`Are you sure you want to remove account '${accId}'?`)) return;
+  const handleDeleteAccount = (accId: string) => {
+    setAccountToDelete(accId);
+  };
+
+  const confirmDeleteAccount = async () => {
+    const accId = accountToDelete;
+    if (!accId) return;
     try {
       await deleteAccountMutation.mutateAsync({ accountId: accId });
       invalidateAccounts();
@@ -285,6 +296,7 @@ export function SettingsTab() {
         title: 'Account Removed',
         description: `Account '${accId}' was deleted from Redis.`,
       });
+      setAccountToDelete(null);
     } catch (err: any) {
       toast({
         title: 'Delete Failed',
@@ -336,6 +348,15 @@ export function SettingsTab() {
         {/* ORCHESTRATOR SETTINGS TAB */}
         {/* ----------------------------------------------------------------- */}
         <TabsContent value="orchestrator" className="space-y-6 focus-visible:outline-none">
+          {isOrchError && (
+            <QueryErrorState
+              title="Failed to load orchestrator settings"
+              error={orchError}
+              onRetry={() => refetchOrch()}
+              isRetrying={isLoadingOrch}
+              compact
+            />
+          )}
           {/* Section 1: Bootstrap & Connection Info */}
           <div className="rounded-xl border border-border/60 bg-card/60 p-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -387,7 +408,15 @@ export function SettingsTab() {
             </div>
 
             <div className="p-5">
-              {isLoadingAccounts ? (
+              {isAccountsError ? (
+                <QueryErrorState
+                  title="Failed to load configured accounts"
+                  error={accountsError}
+                  onRetry={() => refetchAccounts()}
+                  isRetrying={isLoadingAccounts}
+                  compact
+                />
+              ) : isLoadingAccounts ? (
                 <div className="flex items-center justify-center py-8 text-xs text-muted-foreground gap-2">
                   <Loader2 className="w-4 h-4 animate-spin text-primary" />
                   Loading accounts from Redis...
@@ -472,6 +501,7 @@ export function SettingsTab() {
                               setAccountModalOpen(true);
                             }}
                             title="Edit Account Token"
+                            aria-label={`Edit account ${acc.username}`}
                             data-testid={`button-edit-account-${acc.username}`}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -479,9 +509,10 @@ export function SettingsTab() {
                           <Button
                             size="icon"
                             variant="ghost"
-                            className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                            className="h-7 w-7 text-muted-foreground hover:text-destructive-text"
                             onClick={() => handleDeleteAccount(acc.username)}
                             title="Delete Account"
+                            aria-label={`Delete account ${acc.username}`}
                             data-testid={`button-delete-account-${acc.username}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -510,7 +541,7 @@ export function SettingsTab() {
                           Session: {acc.session_status === 'ok' ? (
                             <span className="text-green-500 font-medium">Logged In</span>
                           ) : acc.session_status === 'SESSION_EXPIRED' ? (
-                            <span className="text-destructive font-medium">Logged Out</span>
+                            <span className="text-destructive-text font-medium">Logged Out</span>
                           ) : (
                             <span className="text-muted-foreground">No Session</span>
                           )}
@@ -538,8 +569,9 @@ export function SettingsTab() {
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Session Limit Warning (Hours)</Label>
+                <Label htmlFor="orch-session-limit" className="text-xs font-medium text-foreground">Session Limit Warning (Hours)</Label>
                 <Input
+                  id="orch-session-limit"
                   type="number"
                   step="0.5"
                   min="0.5"
@@ -554,8 +586,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Max Deployment Age (Hours)</Label>
+                <Label htmlFor="orch-max-age" className="text-xs font-medium text-foreground">Max Deployment Age (Hours)</Label>
                 <Input
+                  id="orch-max-age"
                   type="number"
                   step="1"
                   min="1"
@@ -570,8 +603,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Completed Record Retention (Days)</Label>
+                <Label htmlFor="orch-retention" className="text-xs font-medium text-foreground">Completed Record Retention (Days)</Label>
                 <Input
+                  id="orch-retention"
                   type="number"
                   step="1"
                   min="1"
@@ -601,8 +635,9 @@ export function SettingsTab() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Default Accelerator Shape</Label>
+                <Label htmlFor="orch-machine-shape" className="text-xs font-medium text-foreground">Default Accelerator Shape</Label>
                 <Input
+                  id="orch-machine-shape"
                   type="text"
                   value={orchDraft.machine_shape ?? 'NvidiaTeslaT4'}
                   onChange={(e) => setOrchDraft({ ...orchDraft, machine_shape: e.target.value })}
@@ -614,8 +649,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Status Poll Interval (Seconds)</Label>
+                <Label htmlFor="orch-status-poll" className="text-xs font-medium text-foreground">Status Poll Interval (Seconds)</Label>
                 <Input
+                  id="orch-status-poll"
                   type="number"
                   min="5"
                   max="300"
@@ -632,8 +668,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Max Deployments Per Account</Label>
+                <Label htmlFor="orch-max-deployments" className="text-xs font-medium text-foreground">Max Deployments Per Account</Label>
                 <Input
+                  id="orch-max-deployments"
                   type="number"
                   min="1"
                   step="1"
@@ -656,10 +693,11 @@ export function SettingsTab() {
 
             <div className="flex items-center justify-between pt-2 border-t border-border/50">
               <div className="space-y-0.5">
-                <Label className="text-xs font-medium text-foreground">Enable Cloud TPU VM Mode</Label>
+                <Label htmlFor="orch-enable-tpu" className="text-xs font-medium text-foreground">Enable Cloud TPU VM Mode</Label>
                 <p className="text-[11px] text-muted-foreground">Request TPU v3-8 accelerator when launching notebooks.</p>
               </div>
               <Switch
+                id="orch-enable-tpu"
                 checked={Boolean(orchDraft.enable_tpu)}
                 onCheckedChange={(checked) => setOrchDraft({ ...orchDraft, enable_tpu: checked })}
               />
@@ -667,10 +705,11 @@ export function SettingsTab() {
 
             <div className="flex items-center justify-between pt-2 border-t border-border/50">
               <div className="space-y-0.5">
-                <Label className="text-xs font-medium text-foreground">Default Deployment Visibility (Public)</Label>
+                <Label htmlFor="orch-default-public" className="text-xs font-medium text-foreground">Default Deployment Visibility (Public)</Label>
                 <p className="text-[11px] text-muted-foreground">Make Kaggle notebooks publicly accessible by default on creation.</p>
               </div>
               <Switch
+                id="orch-default-public"
                 checked={orchDraft.default_deployment_is_public !== false}
                 onCheckedChange={(checked) => setOrchDraft({ ...orchDraft, default_deployment_is_public: checked })}
               />
@@ -691,8 +730,9 @@ export function SettingsTab() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Quota Refresh Interval (Minutes)</Label>
+                <Label htmlFor="orch-quota-refresh" className="text-xs font-medium text-foreground">Quota Refresh Interval (Minutes)</Label>
                 <Input
+                  id="orch-quota-refresh"
                   type="number"
                   step="0.5"
                   min="0.5"
@@ -709,8 +749,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Kernel Reconcile Interval (Seconds)</Label>
+                <Label htmlFor="orch-reconcile" className="text-xs font-medium text-foreground">Kernel Reconcile Interval (Seconds)</Label>
                 <Input
+                  id="orch-reconcile"
                   type="number"
                   min="30"
                   max="3600"
@@ -747,7 +788,9 @@ export function SettingsTab() {
             </div>
 
             <div className="space-y-1.5">
+              <Label htmlFor="orch-hf-token" className="text-xs font-medium text-foreground">Token</Label>
               <Input
+                id="orch-hf-token"
                 type="password"
                 placeholder={
                   (orchData as any)?.authentication?.hf_token_configured
@@ -774,6 +817,8 @@ export function SettingsTab() {
                 </div>
               </div>
               <Switch
+                id="orch-auto-kill"
+                aria-label="Enable scheduled worker auto-kill"
                 checked={Boolean(orchDraft.scheduled_auto_kill_enabled)}
                 onCheckedChange={(checked) =>
                   setOrchDraft({ ...orchDraft, scheduled_auto_kill_enabled: checked })
@@ -783,10 +828,11 @@ export function SettingsTab() {
 
             <div className="flex items-center justify-between">
               <div className="space-y-0.5">
-                <Label className="text-xs font-medium text-foreground">Auto-Kill Time (IST / Kolkata)</Label>
+                <Label htmlFor="orch-auto-kill-time" className="text-xs font-medium text-foreground">Auto-Kill Time (IST / Kolkata)</Label>
                 <p className="text-[11px] text-muted-foreground">Daily 24-hour execution time format (HH:MM).</p>
               </div>
               <Input
+                id="orch-auto-kill-time"
                 type="time"
                 value={orchDraft.scheduled_auto_kill_time ?? '03:00'}
                 onChange={(e) => setOrchDraft({ ...orchDraft, scheduled_auto_kill_time: e.target.value })}
@@ -819,6 +865,15 @@ export function SettingsTab() {
         {/* PROXY SETTINGS TAB */}
         {/* ----------------------------------------------------------------- */}
         <TabsContent value="proxy" className="space-y-6 focus-visible:outline-none">
+          {isProxyError && (
+            <QueryErrorState
+              title="Failed to load proxy settings"
+              error={proxyError}
+              onRetry={() => refetchProxy()}
+              isRetrying={isLoadingProxy}
+              compact
+            />
+          )}
           {/* Proxy Bootstrap Info */}
           <div className="rounded-xl border border-border/60 bg-card/60 p-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -849,12 +904,13 @@ export function SettingsTab() {
               </div>
             </div>
 
-            <textarea
+            <Textarea
               rows={3}
               value={clientApiKeysInput}
               onChange={(e) => setClientApiKeysInput(e.target.value)}
               placeholder="sk-your-api-key-1&#10;sk-your-api-key-2"
-              className="w-full rounded-md border border-border bg-background p-2.5 text-xs font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              aria-label="Client API keys, one per line"
+              className="min-h-[80px] bg-background text-xs font-mono"
               data-testid="textarea-proxy-api-keys"
             />
           </div>
@@ -873,8 +929,9 @@ export function SettingsTab() {
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Max Queue Per Worker</Label>
+                <Label htmlFor="proxy-max-queue" className="text-xs font-medium text-foreground">Max Queue Per Worker</Label>
                 <Input
+                  id="proxy-max-queue"
                   type="number"
                   value={proxyDraft.max_queue_size_per_worker ?? 100}
                   onChange={(e) =>
@@ -885,8 +942,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Request Timeout (Seconds)</Label>
+                <Label htmlFor="proxy-request-timeout" className="text-xs font-medium text-foreground">Request Timeout (Seconds)</Label>
                 <Input
+                  id="proxy-request-timeout"
                   type="number"
                   value={proxyDraft.request_timeout_seconds ?? 300}
                   onChange={(e) =>
@@ -897,8 +955,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Long-Poll Timeout (Seconds)</Label>
+                <Label htmlFor="proxy-longpoll-timeout" className="text-xs font-medium text-foreground">Long-Poll Timeout (Seconds)</Label>
                 <Input
+                  id="proxy-longpoll-timeout"
                   type="number"
                   value={proxyDraft.long_poll_timeout_seconds ?? 40}
                   onChange={(e) =>
@@ -909,8 +968,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Job Delivery ACK Timeout (s)</Label>
+                <Label htmlFor="proxy-ack-timeout" className="text-xs font-medium text-foreground">Job Delivery ACK Timeout (s)</Label>
                 <Input
+                  id="proxy-ack-timeout"
                   type="number"
                   value={proxyDraft.job_delivery_ack_timeout_seconds ?? 15}
                   onChange={(e) =>
@@ -924,8 +984,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Stalled Stream Watchdog (s)</Label>
+                <Label htmlFor="proxy-stalled-stream" className="text-xs font-medium text-foreground">Stalled Stream Watchdog (s)</Label>
                 <Input
+                  id="proxy-stalled-stream"
                   type="number"
                   value={proxyDraft.stalled_stream_grace_seconds ?? 15}
                   onChange={(e) =>
@@ -939,8 +1000,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Max Job Retries</Label>
+                <Label htmlFor="proxy-max-retries" className="text-xs font-medium text-foreground">Max Job Retries</Label>
                 <Input
+                  id="proxy-max-retries"
                   type="number"
                   value={proxyDraft.max_job_retries ?? 1}
                   onChange={(e) =>
@@ -966,8 +1028,9 @@ export function SettingsTab() {
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">WS Heartbeat Interval (s)</Label>
+                <Label htmlFor="proxy-ws-heartbeat-interval" className="text-xs font-medium text-foreground">WS Heartbeat Interval (s)</Label>
                 <Input
+                  id="proxy-ws-heartbeat-interval"
                   type="number"
                   value={proxyDraft.ws_heartbeat_interval ?? 20}
                   onChange={(e) =>
@@ -978,8 +1041,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">WS Heartbeat Timeout (s)</Label>
+                <Label htmlFor="proxy-ws-heartbeat-timeout" className="text-xs font-medium text-foreground">WS Heartbeat Timeout (s)</Label>
                 <Input
+                  id="proxy-ws-heartbeat-timeout"
                   type="number"
                   value={proxyDraft.ws_heartbeat_timeout ?? 60}
                   onChange={(e) =>
@@ -990,8 +1054,9 @@ export function SettingsTab() {
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-xs font-medium text-foreground">Worker Reconnect Grace (s)</Label>
+                <Label htmlFor="proxy-reconnect-grace" className="text-xs font-medium text-foreground">Worker Reconnect Grace (s)</Label>
                 <Input
+                  id="proxy-reconnect-grace"
                   type="number"
                   value={proxyDraft.worker_reconnect_grace_seconds ?? 30}
                   onChange={(e) =>
@@ -1012,23 +1077,25 @@ export function SettingsTab() {
               <div className="flex items-center gap-2.5">
                 <Network className="w-4 h-4 text-primary" />
                 <div>
-                  <h3 className="text-sm font-semibold text-foreground">CORS Origins</h3>
+                  <Label id="proxy-cors-label" className="text-sm font-semibold text-foreground">CORS Origins</Label>
                   <p className="text-xs text-muted-foreground">Allowed web origins for direct browser clients.</p>
                 </div>
               </div>
               <Switch
+                aria-labelledby="proxy-cors-label"
                 checked={Boolean(proxyDraft.cors_enabled)}
                 onCheckedChange={(checked) => setProxyDraft({ ...proxyDraft, cors_enabled: checked })}
               />
             </div>
 
-            <textarea
+            <Textarea
               rows={2}
               value={corsOriginsInput}
               onChange={(e) => setCorsOriginsInput(e.target.value)}
               placeholder="*&#10;https://my-app.example.com"
               disabled={!proxyDraft.cors_enabled}
-              className="w-full rounded-md border border-border bg-background p-2.5 text-xs font-mono focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+              aria-label="Allowed CORS origins, one per line"
+              className="bg-background text-xs font-mono"
             />
           </div>
 
@@ -1057,6 +1124,22 @@ export function SettingsTab() {
         open={accountModalOpen}
         onOpenChange={setAccountModalOpen}
         accountToEdit={selectedAccountToEdit}
+      />
+
+      <ConfirmDialog
+        open={!!accountToDelete}
+        onOpenChange={(open) => { if (!open) setAccountToDelete(null); }}
+        title="Remove Kaggle account?"
+        description={
+          <>
+            Account <span className="font-mono text-foreground">{accountToDelete}</span> will be
+            deleted from Redis along with its stored credentials. Any running deployments on this
+            account are unaffected until they stop, but it can no longer be scheduled.
+          </>
+        }
+        confirmLabel="Remove account"
+        loading={deleteAccountMutation.isPending}
+        onConfirm={confirmDeleteAccount}
       />
     </div>
   );

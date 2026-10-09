@@ -4,6 +4,7 @@ import type { Deployment } from '@workspace/api-client-react';
 import { useHuggingFaceGgufFiles, isMmprojFile, isMainModelFile } from '@/hooks/useHuggingFaceGgufFiles';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { useToast } from '@/hooks/use-toast';
+import { ConfirmDialog } from './ConfirmDialog';
 import {
   LlamaConfigFields,
   DEFAULT_LLAMA_CONFIG,
@@ -20,6 +21,16 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Switch } from '@/components/ui/switch';
+import { Textarea } from '@/components/ui/textarea';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { useSettings } from '@/context/SettingsContext';
 import {
   Loader2,
   AlertCircle,
@@ -75,11 +86,15 @@ interface ModelFilePickerProps {
 function FileRow({
   file,
   isSelected,
+  isActive = false,
   onSelect,
+  onHover,
 }: {
   file: { path: string; size: number };
   isSelected: boolean;
+  isActive?: boolean;
   onSelect: (path: string) => void;
+  onHover?: () => void;
 }) {
   const quant = extractQuant(file.path);
   const isRecommended = quant ? RECOMMENDED_QUANTS.has(quant) : false;
@@ -88,9 +103,13 @@ function FileRow({
   return (
     <button
       type="button"
+      role="option"
+      aria-selected={isSelected}
       onClick={() => onSelect(file.path)}
+      onMouseEnter={onHover}
       className={cn(
         'flex w-full items-start gap-2 px-3 py-3 text-left active:bg-accent sm:py-2.5 sm:hover:bg-accent',
+        isActive && 'bg-accent',
         isSelected && 'bg-primary/5',
       )}
     >
@@ -145,7 +164,10 @@ function ModelFilePicker({
 }: ModelFilePickerProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     function onClickOutside(e: MouseEvent) {
@@ -157,6 +179,13 @@ function ModelFilePicker({
     return () => document.removeEventListener('mousedown', onClickOutside);
   }, []);
 
+  useEffect(() => {
+    if (!open) return;
+    setActiveIndex(0);
+    const id = requestAnimationFrame(() => searchRef.current?.focus());
+    return () => cancelAnimationFrame(id);
+  }, [open]);
+
   const handleOpen = () => {
     if (disabled) return;
     setSearch('');
@@ -166,6 +195,7 @@ function ModelFilePicker({
   const handleClose = () => {
     setOpen(false);
     setSearch('');
+    triggerRef.current?.focus();
   };
 
   const handleSelect = (path: string) => {
@@ -178,6 +208,30 @@ function ModelFilePicker({
     const lower = search.toLowerCase();
     return files.filter((f) => f.path.toLowerCase().includes(lower));
   }, [files, search]);
+
+  const handleTriggerKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handleOpen();
+    }
+  };
+
+  const handleListKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      handleClose();
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((i) => Math.min(i + 1, Math.max(filtered.length - 1, 0)));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((i) => Math.max(i - 1, 0));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const file = filtered[activeIndex];
+      if (file) handleSelect(file.path);
+    }
+  };
 
   const selected = files.find((f) => f.path === value);
   const displayName = selected ? (selected.path.split('/').pop() ?? selected.path) : null;
@@ -204,12 +258,14 @@ function ModelFilePicker({
       </div>
     );
   } else {
-    listContent = filtered.map((file) => (
+    listContent = filtered.map((file, idx) => (
       <FileRow
         key={file.path}
         file={file}
         isSelected={file.path === value}
+        isActive={idx === activeIndex}
         onSelect={handleSelect}
+        onHover={() => setActiveIndex(idx)}
       />
     ));
   }
@@ -217,9 +273,13 @@ function ModelFilePicker({
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         onClick={handleOpen}
+        onKeyDown={handleTriggerKeyDown}
+        aria-haspopup="listbox"
+        aria-expanded={open}
         className={cn(
           'flex h-10 w-full items-center justify-between rounded-md border border-border bg-background px-3 py-2 text-sm',
           'hover:bg-accent/50 focus:outline-none focus:ring-1 focus:ring-ring transition-colors',
@@ -261,16 +321,19 @@ function ModelFilePicker({
             <div className="relative">
               <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground/60" />
               <input
+                ref={searchRef}
                 type="text"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => { setSearch(e.target.value); setActiveIndex(0); }}
+                onKeyDown={handleListKeyDown}
                 placeholder="Search files…"
+                aria-label="Search model files"
                 className="w-full h-8 pl-7 pr-2 rounded border border-transparent bg-background text-xs font-mono focus:outline-none focus:border-border"
               />
             </div>
           </div>
 
-          <div className="overflow-y-auto divide-y divide-border/40">
+          <div role="listbox" aria-label="Model files" className="overflow-y-auto divide-y divide-border/40">
             {listContent}
           </div>
 
@@ -328,6 +391,7 @@ interface DeployModalProps {
 type WorkloadTab = 'model' | 'script' | 'notebook';
 
 export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: DeployModalProps) {
+  const { sessionLimitHours } = useSettings();
   const { data: accountsData } = useListAccounts();
   const accounts = useMemo(() => {
     const list = accountsData?.accounts ?? [];
@@ -365,6 +429,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   const [isPublic, setIsPublic] = useState(true);
   const [keepAlive, setKeepAlive] = useState(false);
   const [rotationStrategy, setRotationStrategy] = useState<'drain' | 'stop_then_start'>('drain');
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const { toast } = useToast();
   const { invalidateAll } = useQueryInvalidation();
@@ -677,11 +742,53 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
     (activeTab === 'script' && !scriptSource.trim()) ||
     (activeTab === 'notebook' && !notebookJson);
 
+  // Detect meaningful unsaved input so a backdrop click doesn't silently
+  // discard a pasted script or uploaded notebook.
+  const isDirty = useMemo(() => {
+    if (initialDeployment) return false; // editing an existing deployment is re-submitted
+    return Boolean(
+      repo.trim() ||
+      modelName.trim() ||
+      (activeTab === 'script' && scriptSource.trim() !== "print('Hello from Kaggle Workload!')") ||
+      (activeTab === 'notebook' && notebookJson) ||
+      scriptRequirements.trim() ||
+      scriptEnvVars.trim() ||
+      notebookRequirements.trim() ||
+      notebookEnvVars.trim(),
+    );
+  }, [initialDeployment, repo, modelName, activeTab, scriptSource, notebookJson, scriptRequirements, scriptEnvVars, notebookRequirements, notebookEnvVars]);
+
+  const requestClose = () => {
+    if (isDirty) {
+      setConfirmDiscard(true);
+    } else {
+      onClose();
+    }
+  };
+
   return (
-    <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
+    <>
+    <Dialog
+      open={isOpen}
+      onOpenChange={(open) => {
+        if (!open) requestClose();
+      }}
+    >
       <DialogContent
         className="sm:max-w-[540px] max-h-[90vh] overflow-y-auto border-border bg-card shadow-xl shadow-black/20"
         data-testid="modal-deploy"
+        onPointerDownOutside={(e) => {
+          if (isDirty) {
+            e.preventDefault();
+            setConfirmDiscard(true);
+          }
+        }}
+        onEscapeKeyDown={(e) => {
+          if (isDirty) {
+            e.preventDefault();
+            setConfirmDiscard(true);
+          }
+        }}
       >
         <DialogHeader>
           <DialogTitle className="text-foreground flex items-center gap-2">
@@ -706,25 +813,29 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
         {/* Target Account Selector */}
         <div className="space-y-1.5 pt-1">
-          <Label className="text-foreground text-xs">Target Kaggle Account</Label>
-          <select
-            value={selectedAccountId}
-            onChange={(e) => setSelectedAccountId(e.target.value)}
-            className="w-full h-9 rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-ring"
-            data-testid="select-target-account"
-          >
-            {accounts.map((acc: any) => {
-              const label = getAccountDeploymentLabel(acc);
-              const full = isAccountAtCapacity(acc);
-              return (
-                <option key={acc.username} value={acc.username} disabled={full}>
-                  {acc.username} — {label} — {(acc.gpu_quota_remaining_seconds / 3600).toFixed(1)}h GPU remaining{full ? ' (Full)' : ''}
-                </option>
-              );
-            })}
-          </select>
+          <Label htmlFor="deploy-account" className="text-foreground text-xs">Target Kaggle Account</Label>
+          <Select value={selectedAccountId} onValueChange={setSelectedAccountId}>
+            <SelectTrigger
+              id="deploy-account"
+              className="w-full h-9 border-border bg-background text-xs text-foreground font-mono"
+              data-testid="select-target-account"
+            >
+              <SelectValue placeholder="Select an account" />
+            </SelectTrigger>
+            <SelectContent>
+              {accounts.map((acc: any) => {
+                const label = getAccountDeploymentLabel(acc);
+                const full = isAccountAtCapacity(acc);
+                return (
+                  <SelectItem key={acc.username} value={acc.username} disabled={full} className="font-mono text-xs">
+                    {acc.username} — {label} — {(acc.gpu_quota_remaining_seconds / 3600).toFixed(1)}h GPU remaining{full ? ' (Full)' : ''}
+                  </SelectItem>
+                );
+              })}
+            </SelectContent>
+          </Select>
           {isSelectedAccountFull && (
-            <p className="text-[11px] text-destructive flex items-center gap-1 font-mono mt-1">
+            <p className="text-[11px] text-destructive-text flex items-center gap-1 font-mono mt-1" role="alert">
               <AlertCircle className="w-3 h-3 shrink-0" />
               Account has reached its deployment limit ({getAccountDeploymentLabel(selectedAccount)}). Choose another account or increase the limit in Settings.
             </p>
@@ -732,12 +843,15 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         </div>
 
         {/* Workload Type Switcher */}
-        <div className="grid grid-cols-3 gap-1 bg-muted/60 p-1 rounded-lg border border-border/40 mt-1">
+        <div role="tablist" aria-label="Workload type" className="grid grid-cols-3 gap-1 bg-muted/60 p-1 rounded-lg border border-border/40 mt-1">
           <button
             type="button"
+            role="tab"
+            id="deploy-tab-model"
+            aria-selected={activeTab === 'model'}
             onClick={() => setActiveTab('model')}
             className={cn(
-              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all',
+              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               activeTab === 'model'
                 ? 'bg-background text-foreground shadow-sm'
                 : 'text-muted-foreground hover:text-foreground',
@@ -748,9 +862,12 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
           </button>
           <button
             type="button"
+            role="tab"
+            id="deploy-tab-script"
+            aria-selected={activeTab === 'script'}
             onClick={() => setActiveTab('script')}
             className={cn(
-              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all',
+              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               activeTab === 'script'
                 ? 'bg-background text-foreground shadow-sm'
                 : 'text-muted-foreground hover:text-foreground',
@@ -761,9 +878,12 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
           </button>
           <button
             type="button"
+            role="tab"
+            id="deploy-tab-notebook"
+            aria-selected={activeTab === 'notebook'}
             onClick={() => setActiveTab('notebook')}
             className={cn(
-              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all',
+              'flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-all focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               activeTab === 'notebook'
                 ? 'bg-background text-foreground shadow-sm'
                 : 'text-muted-foreground hover:text-foreground',
@@ -777,10 +897,11 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         <form onSubmit={handleSubmit} className="space-y-4 pt-2">
           {/* TAB 1: MODEL */}
           {activeTab === 'model' && (
-            <div className="space-y-3.5">
+            <div role="tabpanel" id="deploy-panel-model" aria-labelledby="deploy-tab-model" className="space-y-3.5">
               <div className="space-y-1.5">
-                <Label className="text-foreground text-xs">HuggingFace Repo ID</Label>
+                <Label htmlFor="deploy-repo" className="text-foreground text-xs">HuggingFace Repo ID</Label>
                 <Input
+                  id="deploy-repo"
                   placeholder="e.g. Qwen/Qwen3-8B-GGUF"
                   value={repo}
                   onChange={(e) => setRepo(e.target.value)}
@@ -829,8 +950,9 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               )}
 
               <div className="space-y-1.5">
-                <Label className="text-foreground text-xs">Deployment Name (optional)</Label>
+                <Label htmlFor="deploy-model-name" className="text-foreground text-xs">Deployment Name (optional)</Label>
                 <Input
+                  id="deploy-model-name"
                   placeholder={modelFile ? modelFile.split('/').pop()?.replace('.gguf', '') : 'My model'}
                   value={modelName}
                   onChange={(e) => setModelName(e.target.value)}
@@ -844,35 +966,38 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
           {/* TAB 2: PYTHON SCRIPT */}
           {activeTab === 'script' && (
-            <div className="space-y-3.5">
+            <div role="tabpanel" id="deploy-panel-script" aria-labelledby="deploy-tab-script" className="space-y-3.5">
               <div className="flex items-center justify-between">
-                <Label className="text-foreground text-xs">Python Script Source (.py)</Label>
+                <Label htmlFor="deploy-script-source" className="text-foreground text-xs">Python Script Source (.py)</Label>
                 <label className="cursor-pointer text-[11px] font-medium text-primary hover:underline flex items-center gap-1">
                   <Upload className="w-3 h-3" /> Upload .py file
                   <input type="file" accept=".py" className="hidden" onChange={handleScriptFileUpload} />
                 </label>
               </div>
 
-              <textarea
+              <Textarea
+                id="deploy-script-source"
                 value={scriptSource}
                 onChange={(e) => setScriptSource(e.target.value)}
                 placeholder="# Enter Python script here..."
                 rows={7}
-                className="w-full rounded-md border border-border bg-background p-2.5 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                className="min-h-[160px] rounded-md border-border bg-background p-2.5 font-mono text-xs text-foreground focus-visible:ring-ring"
               />
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1.5">
-                  <Label className="text-foreground text-xs">Workload Name</Label>
+                  <Label htmlFor="deploy-script-name" className="text-foreground text-xs">Workload Name</Label>
                   <Input
+                    id="deploy-script-name"
                     value={scriptName}
                     onChange={(e) => setScriptName(e.target.value)}
                     className="bg-background text-xs border-border"
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-foreground text-xs">Pip Dependencies (comma separated)</Label>
+                  <Label htmlFor="deploy-script-reqs" className="text-foreground text-xs">Pip Dependencies (comma separated)</Label>
                   <Input
+                    id="deploy-script-reqs"
                     placeholder="e.g. pandas, requests, torch"
                     value={scriptRequirements}
                     onChange={(e) => setScriptRequirements(e.target.value)}
@@ -882,13 +1007,14 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-foreground text-xs">Environment Variables (KEY=VALUE per line)</Label>
-                <textarea
+                <Label htmlFor="deploy-script-env" className="text-foreground text-xs">Environment Variables (KEY=VALUE per line)</Label>
+                <Textarea
+                  id="deploy-script-env"
                   value={scriptEnvVars}
                   onChange={(e) => setScriptEnvVars(e.target.value)}
                   placeholder="API_KEY=xyz&#10;BATCH_SIZE=32"
                   rows={2}
-                  className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                  className="min-h-[60px] rounded-md border-border bg-background p-2 font-mono text-xs text-foreground focus-visible:ring-ring"
                 />
               </div>
             </div>
@@ -896,11 +1022,12 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
           {/* TAB 3: NOTEBOOK */}
           {activeTab === 'notebook' && (
-            <div className="space-y-3.5">
+            <div role="tabpanel" id="deploy-panel-notebook" aria-labelledby="deploy-tab-notebook" className="space-y-3.5">
               <div className="space-y-1.5">
-                <Label className="text-foreground text-xs">Upload Jupyter Notebook (.ipynb)</Label>
+                <Label htmlFor="deploy-notebook-file" className="text-foreground text-xs">Upload Jupyter Notebook (.ipynb)</Label>
                 <div className="flex items-center gap-2">
                   <Input
+                    id="deploy-notebook-file"
                     type="file"
                     accept=".ipynb"
                     onChange={handleNotebookFileUpload}
@@ -916,16 +1043,18 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1.5">
-                  <Label className="text-foreground text-xs">Workload Name</Label>
+                  <Label htmlFor="deploy-notebook-name" className="text-foreground text-xs">Workload Name</Label>
                   <Input
+                    id="deploy-notebook-name"
                     value={notebookName}
                     onChange={(e) => setNotebookName(e.target.value)}
                     className="bg-background text-xs border-border"
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label className="text-foreground text-xs">Extra Pip Packages</Label>
+                  <Label htmlFor="deploy-notebook-reqs" className="text-foreground text-xs">Extra Pip Packages</Label>
                   <Input
+                    id="deploy-notebook-reqs"
                     placeholder="e.g. matplotlib, scipy"
                     value={notebookRequirements}
                     onChange={(e) => setNotebookRequirements(e.target.value)}
@@ -935,13 +1064,14 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               </div>
 
               <div className="space-y-1.5">
-                <Label className="text-foreground text-xs">Environment Variables (KEY=VALUE per line)</Label>
-                <textarea
+                <Label htmlFor="deploy-notebook-env" className="text-foreground text-xs">Environment Variables (KEY=VALUE per line)</Label>
+                <Textarea
+                  id="deploy-notebook-env"
                   value={notebookEnvVars}
                   onChange={(e) => setNotebookEnvVars(e.target.value)}
                   placeholder="MODE=train&#10;DEBUG=1"
                   rows={2}
-                  className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                  className="min-h-[60px] rounded-md border-border bg-background p-2 font-mono text-xs text-foreground focus-visible:ring-ring"
                 />
               </div>
             </div>
@@ -962,12 +1092,13 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                       : 'Runs in CPU-only container (does not consume GPU quota).'}
                   </p>
                 </div>
-                <div className="flex items-center rounded-md bg-background border border-border p-0.5">
+                <div className="flex items-center rounded-md bg-background border border-border p-0.5" role="group" aria-label="Hardware accelerator">
                   <button
                     type="button"
+                    aria-pressed={enableGpu}
                     onClick={() => setEnableGpu(true)}
                     className={cn(
-                      'px-2.5 py-1 text-xs font-medium rounded transition-all',
+                      'px-2.5 py-1 text-xs font-medium rounded transition-all focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                       enableGpu
                         ? 'bg-primary text-primary-foreground shadow-sm'
                         : 'text-muted-foreground hover:text-foreground',
@@ -977,9 +1108,10 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                   </button>
                   <button
                     type="button"
+                    aria-pressed={!enableGpu}
                     onClick={() => setEnableGpu(false)}
                     className={cn(
-                      'px-2.5 py-1 text-xs font-medium rounded transition-all',
+                      'px-2.5 py-1 text-xs font-medium rounded transition-all focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
                       !enableGpu
                         ? 'bg-primary text-primary-foreground shadow-sm'
                         : 'text-muted-foreground hover:text-foreground',
@@ -996,41 +1128,44 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
           <div className="p-3 rounded-lg border border-border/70 bg-muted/30 space-y-3">
             <div className="flex items-center justify-between">
               <div className="space-y-0.5">
-                <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                <Label htmlFor="deploy-persistent" className="text-foreground text-xs font-medium flex items-center gap-1.5">
                   <Repeat className="w-3.5 h-3.5 text-blue-400" />
                   Persistent Deployment (Auto-Rotation)
                 </Label>
                 <p className="text-[10px] text-muted-foreground">
-                  Continuously rotates sessions before the 12-hour limit expires across available accounts.
+                  Continuously rotates sessions before the {sessionLimitHours}-hour limit expires across available accounts.
                 </p>
               </div>
-              <input
-                type="checkbox"
+              <Switch
+                id="deploy-persistent"
                 checked={isPersistent}
-                onChange={(e) => setIsPersistent(e.target.checked)}
-                className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
+                onCheckedChange={setIsPersistent}
               />
             </div>
 
             {isPersistent && (
               <div className="pt-2 border-t border-border/40 grid grid-cols-2 gap-2 text-xs">
                 <div className="space-y-1">
-                  <Label className="text-[10px] text-muted-foreground">Rotation Strategy</Label>
-                  <select
+                  <Label htmlFor="deploy-rotation" className="text-[10px] text-muted-foreground">Rotation Strategy</Label>
+                  <Select
                     value={rotationStrategy}
-                    onChange={(e: any) => setRotationStrategy(e.target.value)}
-                    className="w-full bg-background border border-border rounded px-2 py-1 text-xs"
+                    onValueChange={(v) => setRotationStrategy(v as 'drain' | 'stop_then_start')}
                   >
-                    <option value="drain">Drain (Zero-Downtime Overlap)</option>
-                    <option value="stop_then_start">Stop-Then-Start (Cold)</option>
-                  </select>
+                    <SelectTrigger id="deploy-rotation" className="w-full h-8 bg-background border-border text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="drain">Drain (Zero-Downtime Overlap)</SelectItem>
+                      <SelectItem value="stop_then_start">Stop-Then-Start (Cold)</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
             )}
 
             <div className="flex items-center justify-between pt-1 border-t border-border/40">
               <div className="space-y-0.5">
-                <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                <Label htmlFor="deploy-keepalive" className="text-foreground text-xs font-medium flex items-center gap-1.5">
                   <Activity className="w-3.5 h-3.5 text-emerald-400" />
                   Keep Alive Daemons
                 </Label>
@@ -1038,17 +1173,16 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                   Keeps container running after script/notebook execution completes.
                 </p>
               </div>
-              <input
-                type="checkbox"
+              <Switch
+                id="deploy-keepalive"
                 checked={keepAlive}
-                onChange={(e) => setKeepAlive(e.target.checked)}
-                className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
+                onCheckedChange={setKeepAlive}
               />
             </div>
 
             <div className="flex items-center justify-between pt-1 border-t border-border/40">
               <div className="space-y-0.5">
-                <Label className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                <Label htmlFor="deploy-public" className="text-foreground text-xs font-medium flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-sky-400" />
                   Public Deployment
                 </Label>
@@ -1056,11 +1190,10 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                   Make the Kaggle notebook publicly visible (defaults to public).
                 </p>
               </div>
-              <input
-                type="checkbox"
+              <Switch
+                id="deploy-public"
                 checked={isPublic}
-                onChange={(e) => setIsPublic(e.target.checked)}
-                className="h-4 w-4 rounded border-border text-primary focus:ring-ring cursor-pointer"
+                onCheckedChange={setIsPublic}
               />
             </div>
           </div>
@@ -1068,7 +1201,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
           {/* Quota & Hours */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <Label className="text-foreground text-xs">Estimated Usage (Hours)</Label>
+              <Label htmlFor="deploy-hours" className="text-foreground text-xs">Estimated Usage (Hours)</Label>
               <span className="text-[10px] text-muted-foreground font-mono">
                 {enableGpu || activeTab === 'model'
                   ? remainingSeconds > 0
@@ -1078,6 +1211,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               </span>
             </div>
             <Input
+              id="deploy-hours"
               type="number"
               step="0.1"
               min="0.1"
@@ -1086,12 +1220,12 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               className="bg-background font-mono text-xs border-border"
             />
             {isOverQuota && (
-              <p className="text-xs text-destructive flex items-center gap-1.5 mt-1">
+              <p className="text-xs text-destructive-text flex items-center gap-1.5 mt-1" role="alert">
                 <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Exceeds remaining GPU quota
               </p>
             )}
             {!isOverQuota && isWarnQuota && (
-              <p className="text-xs text-amber-500 flex items-center gap-1.5 mt-1">
+              <p className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5 mt-1">
                 <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Uses over 80% of remaining GPU quota
               </p>
             )}
@@ -1099,7 +1233,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
           {/* Form Actions */}
           <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+            <Button type="button" variant="outline" size="sm" onClick={requestClose}>
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={isSubmitDisabled}>
@@ -1110,5 +1244,16 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         </form>
       </DialogContent>
     </Dialog>
+
+    <ConfirmDialog
+      open={confirmDiscard}
+      onOpenChange={setConfirmDiscard}
+      title="Discard this configuration?"
+      description="You have unsaved workload configuration. Closing will discard it."
+      confirmLabel="Discard"
+      cancelLabel="Keep editing"
+      onConfirm={() => { setConfirmDiscard(false); onClose(); }}
+    />
+    </>
   );
 }

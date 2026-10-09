@@ -38,7 +38,9 @@
 
   --color-destructive: hsl(var(--destructive));
   --color-destructive-foreground: hsl(var(--destructive-foreground));
-  --color-destructive-border: var(--destructive-border);
+  --color-destructive-text: hsl(var(--destructive-text));
+  --color-destructive-muted: hsl(var(--destructive-muted));
+  --color-destructive-border: hsl(var(--destructive-border));
 
   --font-sans: var(--app-font-sans);
   --font-serif: var(--app-font-serif);
@@ -77,6 +79,9 @@
   --accent-foreground: 222.2 47.4% 11.2%;
   --destructive: 0 84.2% 60.2%;
   --destructive-foreground: 210 40% 98%;
+  --destructive-text: 0 74% 42%;
+  --destructive-muted: 0 84% 96%;
+  --destructive-border: 0 84% 60%;
   --input: 214 32% 91%;
   --ring: 221 83% 53%;
 
@@ -111,8 +116,14 @@
   --muted-foreground: 215 20.2% 65.1%;
   --accent: 217.2 32.6% 17.5%;
   --accent-foreground: 210 40% 98%;
-  --destructive: 0 62.8% 30.6%;
-  --destructive-foreground: 210 40% 98%;
+  /* `--destructive` is the solid surface used by destructive buttons; a deep red
+     keeps white button labels at ≥ 4.5:1. Destructive *text* on the dark canvas
+     uses the lighter `--destructive-text` token below (≥ 4.5:1 vs. background). */
+  --destructive: 0 72% 42%;
+  --destructive-foreground: 0 0% 100%;
+  --destructive-text: 0 90% 71%;
+  --destructive-muted: 0 62% 20%;
+  --destructive-border: 0 70% 45%;
   --input: 216 34% 17%;
   --ring: 221 83% 53%;
 }
@@ -134,14 +145,20 @@
       display: none;
     }
   }
-}
-
-@layer utilities {
-  .scrollbar-hide {
-    -ms-overflow-style: none;
-    scrollbar-width: none;
+  /* Slim, theme-aware scrollbars for code/JSON panels and wide tables. */
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border)) transparent;
     &::-webkit-scrollbar {
-      display: none;
+      width: 8px;
+      height: 8px;
+    }
+    &::-webkit-scrollbar-thumb {
+      background-color: hsl(var(--border));
+      border-radius: 9999px;
+    }
+    &::-webkit-scrollbar-track {
+      background: transparent;
     }
   }
 }
