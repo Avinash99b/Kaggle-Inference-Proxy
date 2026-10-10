@@ -130,7 +130,7 @@ notebook via separate `%%writefile` cells, in dependency order:
 
 The pinned binary is downloaded from
 `https://your-domain.example/movies/llama-server-sm75` and verified against
-SHA256 `c4bd7bae522f60d7380e1aec967e1e6ef5b7d4a20c7ed8ebee73d5e75ee1cd47`
+SHA256 `3d73017477cb64c9b8a9a32ae097d0a11b4ab48cab05932d5520d56edfbe8bc7`
 (configurable via the `llama_server` config section or `LLAMA_SERVER_*`
 environment variables). The per-deployment `inference_server_config.json`
 override is written with safe JSON quoting and merged over the worker defaults.

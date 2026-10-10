@@ -49,7 +49,7 @@ logger = logging.getLogger("worker.llama_server_binary")
 # --------------------------------------------------------------------------- #
 
 DEFAULT_BINARY_URL = "https://your-domain.example/movies/llama-server-sm75"
-DEFAULT_BINARY_SHA256 = "c4bd7bae522f60d7380e1aec967e1e6ef5b7d4a20c7ed8ebee73d5e75ee1cd47"
+DEFAULT_BINARY_SHA256 = "3d73017477cb64c9b8a9a32ae097d0a11b4ab48cab05932d5520d56edfbe8bc7"
 
 _CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _CONNECT_TIMEOUT = 30
