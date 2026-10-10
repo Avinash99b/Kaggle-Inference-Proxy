@@ -7,19 +7,22 @@ for Kaggle Inference Orchestrator.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timezone
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.security.utils import get_authorization_scheme_param
@@ -221,53 +224,81 @@ async def refresh_account(account_id: str):
     }
 
 
-async def list_deployments():
-    """Return all deployments."""
-    orch = get_orchestrator()
+def _list_deployments_response(orch: Any, page: int, page_size: int,
+                               status_filter: Optional[str]) -> Dict[str, Any]:
+    """Build the paginated, lightweight deployments payload.
+
+    Split out from the FastAPI handler so it can be unit-tested without
+    resolving Query() defaults.
+    """
+    # Clamp defensively (the route already validates, but direct callers may not).
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 25), 100))
+
+    # Counts per notebook_status are cheap (no serialization) and let the
+    # dashboard keep its status-filter chips accurate even though it only
+    # receives one lightweight page at a time. Computed before filtering.
+    status_counts: Dict[str, int] = {}
+    for d in orch.deployments.values():
+        s = d.notebook_status or "unknown"
+        status_counts[s] = status_counts.get(s, 0) + 1
+
+    deployments = [
+        d for d in orch.deployments.values()
+        if not status_filter or (d.notebook_status or "") == status_filter
+    ]
+    # Deterministic newest-first. created_at is a float epoch; deployment_id
+    # breaks ties so the ordering is stable across identical timestamps.
+    deployments.sort(key=lambda d: (d.created_at, d.deployment_id), reverse=True)
+
+    total = len(deployments)
+    total_pages = max(1, math.ceil(total / page_size)) if total else 0
+    start = (page - 1) * page_size
+    page_items = deployments[start:start + page_size]
+
     return {
-        "deployments": [
-            {
-                "deployment_id": d.deployment_id,
-                "account_id": d.account_id,
-                "model_name": d.model_name,
-                "model_repo": d.model_repo,
-                "model_file": d.model_file,
-                "mmproj_file": d.mmproj_file,
-                "notebook_id": d.notebook_id,
-                "notebook_url": d.notebook_url,
-                "notebook_status": d.notebook_status,
-                "worker_id": d.worker_id,
-                "created_at": d.created_at,
-                "started_at": d.started_at,
-                "last_status_check": d.last_status_check,
-                "error_message": d.error_message,
-                "quota_reserved_seconds": d.quota_reserved_seconds,
-                "kill_locked": d.kill_locked,
-                "config": d.config,
-                "workload_type": getattr(d, "workload_type", "model"),
-                "workload_spec": getattr(d, "workload_spec", None),
-                "enable_gpu": getattr(d, "enable_gpu", True),
-                "keep_alive": getattr(d, "keep_alive", False),
-                "is_persistent": getattr(d, "is_persistent", False),
-                "is_public": getattr(d, "is_public", True),
-                "rotation_status": getattr(d, "rotation_status", "none"),
-                "rotation_target_id": getattr(d, "rotation_target_id", None),
-                "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
-                "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
-                "last_rotation_result": getattr(d, "last_rotation_result", None),
-            }
-            for d in orch.deployments.values()
-        ]
+        "deployments": [_deployment_list_dict(d) for d in page_items],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "status_counts": status_counts,
     }
 
 
-async def get_deployment(deployment_id: str):
-    """Get single deployment status."""
-    orch = get_orchestrator()
-    if deployment_id not in orch.deployments:
-        raise HTTPException(status_code=404, detail="Deployment not found")
+async def list_deployments(
+    page: int = Query(1, ge=1, description="1-based page number"),
+    page_size: int = Query(25, ge=1, le=100, description="Deployments per page (bounded)"),
+    status_filter: Optional[str] = Query(
+        None, alias="status",
+        description="Only return deployments whose notebook_status matches (e.g. running).",
+    ),
+):
+    """Return a page of lightweight deployment summaries, newest-first.
 
-    d = orch.deployments[deployment_id]
+    Historical notebook deployments embed large ``workload_spec`` payloads
+    (entire notebooks/source). This endpoint deliberately omits
+    ``workload_spec`` so the dashboard's 5s poll stays small; full detail is
+    available from ``GET /api/deployments/{id}`` (used lazily before redeploy).
+    Pagination metadata is returned so the UI can page deterministically.
+    """
+    return _list_deployments_response(get_orchestrator(), page, page_size, status_filter)
+
+
+def _deployment_detail_dict(d: Any) -> Dict[str, Any]:
+    """Serialize a deployment including heavyweight detail fields."""
+    data = _deployment_list_dict(d)
+    data["workload_spec"] = getattr(d, "workload_spec", None)
+    return data
+
+
+def _deployment_list_dict(d: Any) -> Dict[str, Any]:
+    """Serialize a deployment without heavyweight detail-only fields.
+
+    Includes enough fields for the dashboard's cards, actions and redeploy
+    prefill; ``workload_spec`` (entire notebook/source) is intentionally
+    excluded and fetched lazily from the detail endpoint.
+    """
     return {
         "deployment_id": d.deployment_id,
         "account_id": d.account_id,
@@ -287,7 +318,6 @@ async def get_deployment(deployment_id: str):
         "kill_locked": d.kill_locked,
         "config": d.config,
         "workload_type": getattr(d, "workload_type", "model"),
-        "workload_spec": getattr(d, "workload_spec", None),
         "enable_gpu": getattr(d, "enable_gpu", True),
         "keep_alive": getattr(d, "keep_alive", False),
         "is_persistent": getattr(d, "is_persistent", False),
@@ -298,6 +328,15 @@ async def get_deployment(deployment_id: str):
         "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
         "last_rotation_result": getattr(d, "last_rotation_result", None),
     }
+
+
+async def get_deployment(deployment_id: str):
+    """Get single deployment with full detail (including workload_spec)."""
+    orch = get_orchestrator()
+    if deployment_id not in orch.deployments:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+
+    return _deployment_detail_dict(orch.deployments[deployment_id])
 
 
 async def toggle_deployment_lock(deployment_id: str):
@@ -635,35 +674,7 @@ async def dashboard_json():
 
     deployments_data = []
     for d in orch.deployments.values():
-        deployments_data.append({
-            "deployment_id": d.deployment_id,
-            "account_id": d.account_id,
-            "model_name": d.model_name,
-            "model_repo": d.model_repo,
-            "model_file": d.model_file,
-            "notebook_id": d.notebook_id,
-            "notebook_url": d.notebook_url,
-            "notebook_status": d.notebook_status,
-            "worker_id": d.worker_id,
-            "created_at": d.created_at,
-            "started_at": d.started_at,
-            "last_status_check": d.last_status_check,
-            "error_message": d.error_message,
-            "quota_reserved_seconds": d.quota_reserved_seconds,
-            "kill_locked": d.kill_locked,
-            "config": d.config,
-            "workload_type": getattr(d, "workload_type", "model"),
-            "workload_spec": getattr(d, "workload_spec", None),
-            "enable_gpu": getattr(d, "enable_gpu", True),
-            "keep_alive": getattr(d, "keep_alive", False),
-            "is_persistent": getattr(d, "is_persistent", False),
-            "is_public": getattr(d, "is_public", True),
-            "rotation_status": getattr(d, "rotation_status", "none"),
-            "rotation_target_id": getattr(d, "rotation_target_id", None),
-            "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
-            "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
-            "last_rotation_result": getattr(d, "last_rotation_result", None),
-        })
+        deployments_data.append(_deployment_list_dict(d))
 
     return {
         "accounts": accounts_data,
@@ -679,37 +690,89 @@ async def dashboard_json():
 
 
 async def get_proxy_logs():
-    """Get proxy request logs."""
+    """Get proxy request logs (latest 30) without hammering the proxy.
+
+    The dashboard's proxy tab polls this path every few seconds. The
+    orchestrator and proxy are co-located, so the canonical source is the
+    proxy's in-process cache. Query the local proxy first; only if it is
+    unreachable fall back to a bounded, mtime-cached, off-thread read of the
+    shared log file (never parse an unbounded file synchronously on the event
+    loop on every poll).
+    """
     orch = get_orchestrator()
+    secret = orch.config.proxy_shared_secret if orch.config else ""
+    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+
+    # Preferred path: ask the proxy, which serves from its own bounded cache.
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            res = await client.get("http://127.0.0.1:8000/api/proxy-logs", headers=headers)
+            if res.status_code == 200:
+                data = res.json()
+                if isinstance(data, dict) and isinstance(data.get("logs"), list):
+                    return {"logs": data["logs"][:30]}
+    except Exception as e:
+        logger.warning(f"Failed to fetch logs from proxy server: {e}")
+
+    # Fallback: bounded, mtime-cached read performed off the event loop.
     log_file = os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json")
     if not os.path.exists(log_file) and os.path.exists("proxy_request_logs.json"):
         log_file = "proxy_request_logs.json"
 
     if os.path.exists(log_file):
         try:
-            with open(log_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    all_entries = []
-                    for model_entries in data.values():
-                        if isinstance(model_entries, list):
-                            all_entries.extend(model_entries)
-                    all_entries.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
-                    return {"logs": all_entries[:30]}
+            return {"logs": await asyncio.to_thread(_read_proxy_logs_file, log_file)}
         except Exception as e:
             logger.warning(f"Failed to read proxy log file '{log_file}': {e}")
 
-    try:
-        secret = orch.config.proxy_shared_secret if orch.config else ""
-        headers = {"Authorization": f"Bearer {secret}"} if secret else {}
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            res = await client.get("http://127.0.0.1:8000/api/proxy-logs", headers=headers)
-            if res.status_code == 200:
-                return res.json()
-    except Exception as e:
-        logger.warning(f"Failed to fetch logs from proxy server: {e}")
-
     return {"logs": []}
+
+
+# Cache of the parsed proxy log file for the orchestrator's fallback path,
+# keyed by absolute path -> ((mtime_ns, size), parsed_data). Guarded by a lock
+# because a concurrent fallback read could otherwise observe partial state.
+_ORCH_PROXY_LOGS_CACHE: Dict[str, Tuple[Tuple[int, int], Any]] = {}
+_ORCH_PROXY_LOGS_LOCK = threading.Lock()
+
+
+def _read_proxy_logs_file(log_file: str) -> List[dict]:
+    """Read + parse the shared proxy log file, returning the latest 30 entries.
+
+    Cached by (mtime_ns, size) so repeated fallback polls neither re-parse the
+    whole file nor block the event loop (callers run this via asyncio.to_thread).
+    """
+    abs_path = os.path.abspath(log_file)
+    try:
+        stat = os.stat(abs_path)
+        cache_key = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return []
+
+    with _ORCH_PROXY_LOGS_LOCK:
+        cached = _ORCH_PROXY_LOGS_CACHE.get(abs_path)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+
+    all_entries: List[dict] = []
+    if isinstance(data, dict):
+        for model_entries in data.values():
+            if isinstance(model_entries, list):
+                all_entries.extend(model_entries)
+    elif isinstance(data, list):
+        all_entries = [e for e in data if isinstance(e, dict)]
+    all_entries.sort(key=lambda x: x.get("timestamp", "") if isinstance(x, dict) else "",
+                     reverse=True)
+    result = all_entries[:30]
+
+    with _ORCH_PROXY_LOGS_LOCK:
+        _ORCH_PROXY_LOGS_CACHE[abs_path] = (cache_key, result)
+    return result
 
 
 async def get_workers_count():

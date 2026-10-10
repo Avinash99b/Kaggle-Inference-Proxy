@@ -58,7 +58,14 @@ const queryClient = new QueryClient({
     },
   }),
   defaultOptions: {
-    queries: { retry: (count, error) => !isAuthError(error) && count < 2 },
+    queries: {
+      retry: (count, error) => !isAuthError(error) && count < 2,
+      // Live views poll on a fixed interval (5s) and remain fresh; a
+      // focus-triggered refetch just stacks redundant requests on top of that
+      // polling, so disable it. Hidden tabs already stop polling by default
+      // (refetchIntervalInBackground is false).
+      refetchOnWindowFocus: false,
+    },
   },
 });
 

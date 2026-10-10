@@ -1,5 +1,5 @@
-import { useState, useMemo } from 'react';
-import { useListDeployments, useStopDeployment, useDeleteDeployment, customFetch } from '@workspace/api-client-react';
+import { useState, useMemo, useEffect } from 'react';
+import { useListDeployments, useStopDeployment, useDeleteDeployment, getDeployment, customFetch } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
@@ -9,7 +9,7 @@ import { QueryErrorState } from './QueryErrorState';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2, Copy } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2, Copy, ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -53,17 +53,38 @@ function isDefaultVisible(dep: { notebook_status?: string | null; status?: strin
 }
 
 export function DeploymentsTab() {
-  const { data, isLoading, isFetching, isError, error, refetch } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
+  const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 25;
+  // Server-side filtering/pagination: only lightweight, matching records are
+  // fetched. `status` is omitted for the "all" chip.
+  const listParams = useMemo(
+    () => ({
+      page,
+      page_size: PAGE_SIZE,
+      ...(activeFilter !== 'all' ? { status: activeFilter } : {}),
+    }),
+    [page, activeFilter],
+  );
+  const { data, isLoading, isFetching, isError, error, refetch } = useListDeployments(listParams, {
+    query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey(listParams) },
+  });
   const stopDeployment = useStopDeployment();
   const deleteDeployment = useDeleteDeployment();
   const { invalidateAll, invalidateDeployments } = useQueryInvalidation();
   const { toast } = useToast();
-  const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [showAll, setShowAll] = useState(false);
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
+  const [redeployLoadingId, setRedeployLoadingId] = useState<string | null>(null);
   const [lockingId, setLockingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Deployment | null>(null);
   const [stopTarget, setStopTarget] = useState<Deployment | null>(null);
+
+  // Reset to the first page whenever the status filter changes so we never
+  // request a page that no longer exists.
+  useEffect(() => {
+    setPage(1);
+  }, [activeFilter]);
 
   const handleToggleLock = async (depId: string) => {
     try {
@@ -111,6 +132,24 @@ export function DeploymentsTab() {
     }
   };
 
+  // The list endpoint is lightweight (no workload_spec). A redeploy needs the
+  // full record, so fetch the detail endpoint lazily only when requested.
+  const handleRedeploy = async (dep: Deployment) => {
+    setRedeployLoadingId(dep.deployment_id);
+    try {
+      const full = await getDeployment(dep.deployment_id);
+      setRedeployTarget(full);
+    } catch (err: any) {
+      toast({
+        variant: 'destructive',
+        title: 'Could not load deployment detail',
+        description: err?.message || 'Failed to fetch full deployment before redeploy',
+      });
+    } finally {
+      setRedeployLoadingId(null);
+    }
+  };
+
   const handleDelete = (dep: Deployment) => {
     deleteDeployment.mutate({ deploymentId: dep.deployment_id }, {
       onSuccess: () => {
@@ -134,44 +173,50 @@ export function DeploymentsTab() {
 
   const isDeleting = deleteDeployment.isPending;
 
-  const allDeployments = useMemo(
+  // Server returns only this page's lightweight, already-filtered records,
+  // newest-first. Keep a defensive client sort so ties/clock skew stay stable.
+  const pageDeployments = useMemo(
     () => data?.deployments
       ? [...data.deployments].sort((a, b) => b.created_at - a.created_at)
       : [],
     [data],
   );
 
-  // Count per notebook_status for the filter chips
-  const counts = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const dep of allDeployments) {
-      const s = dep.notebook_status ?? dep.status ?? 'unknown';
-      map[s] = (map[s] ?? 0) + 1;
-    }
-    return map;
-  }, [allDeployments]);
+  const total = data?.total ?? 0;
+  const totalPages = data?.total_pages ?? 0;
+  const currentPage = data?.page ?? page;
+  const pageSize = data?.page_size ?? PAGE_SIZE;
 
-  // Which filter keys actually have deployments (plus 'all' always shown)
+  // Server-computed counts across ALL deployments (not just this page) so the
+  // filter chips stay accurate without fetching every record.
+  const statusCounts = data?.status_counts ?? {};
+  const counts = statusCounts as Record<string, number>;
+  // `total` is the currently-filtered count; the overall count (for the "all"
+  // chip and the empty-state distinction) is the sum across all statuses.
+  const overallTotal = useMemo(
+    () => Object.values(statusCounts).reduce((sum, n) => sum + (n || 0), 0),
+    [statusCounts],
+  );
+
+  // Which filter keys actually have deployments (plus 'all' always shown).
   const visibleFilters: FilterKey[] = useMemo(() => {
-    const present = new Set(allDeployments.map(d => d.notebook_status ?? d.status ?? 'unknown'));
+    const present = new Set(Object.keys(statusCounts).filter((s) => (statusCounts[s] ?? 0) > 0));
     return ['all', ...ALL_STATUSES.filter(s => present.has(s))] as FilterKey[];
-  }, [allDeployments]);
+  }, [statusCounts]);
 
-  // Apply the status filter chip
-  const filtered = useMemo(
-    () => activeFilter === 'all'
-      ? allDeployments
-      : allDeployments.filter(d => (d.notebook_status ?? d.status) === activeFilter),
-    [allDeployments, activeFilter],
-  );
-
-  // Apply the show-all toggle: when off, hide non-running deployments older than 3 min
+  // Apply the show-all toggle: when off, hide non-running deployments older
+  // than 3 min. Server-side filtering already restricts by status.
   const visibleDeployments = useMemo(
-    () => showAll ? filtered : filtered.filter(isDefaultVisible),
-    [filtered, showAll],
+    () => showAll ? pageDeployments : pageDeployments.filter(isDefaultVisible),
+    [pageDeployments, showAll],
   );
 
-  const hiddenCount = filtered.length - visibleDeployments.length;
+  const hiddenCount = pageDeployments.length - visibleDeployments.length;
+
+  const goToPage = (next: number) => {
+    const clamped = Math.min(Math.max(1, next), Math.max(1, totalPages));
+    setPage(clamped);
+  };
 
   return (
     <div className="space-y-4 animate-in fade-in duration-500">
@@ -211,10 +256,10 @@ export function DeploymentsTab() {
       </div>
 
       {/* Filter chips — only render once data has loaded */}
-      {!isLoading && allDeployments.length > 0 && (
+      {!isLoading && overallTotal > 0 && (
         <div className="flex flex-wrap gap-2">
           {visibleFilters.map((key) => {
-            const count = key === 'all' ? allDeployments.length : (counts[key] ?? 0);
+            const count = key === 'all' ? overallTotal : (counts[key] ?? 0);
             const isActive = activeFilter === key;
             return (
               <button
@@ -245,7 +290,7 @@ export function DeploymentsTab() {
         <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono px-1">
           <EyeOff className="w-3 h-3 shrink-0" />
           <span>
-            {hiddenCount} older, non-running deployment{hiddenCount !== 1 ? 's' : ''} hidden —{' '}
+            {hiddenCount} older, non-running deployment{hiddenCount !== 1 ? 's' : ''} on this page hidden —{' '}
             <button onClick={() => setShowAll(true)} className="text-primary hover:underline">
               show all
             </button>
@@ -274,7 +319,7 @@ export function DeploymentsTab() {
       ) : visibleDeployments.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20 text-center border rounded-lg bg-card/50 border-dashed border-border/60">
           <Box className="w-10 h-10 text-muted-foreground/30 mb-4" />
-          {allDeployments.length === 0 ? (
+          {overallTotal === 0 ? (
             <>
               <h3 className="text-lg font-medium text-foreground">No active deployments</h3>
               <p className="text-sm text-muted-foreground mt-1 max-w-sm">
@@ -499,11 +544,13 @@ export function DeploymentsTab() {
                     variant="outline"
                     size="sm"
                     className="flex-shrink-0 border-border/50"
-                    onClick={() => setRedeployTarget(dep)}
-                    disabled={redeployTarget?.deployment_id === dep.deployment_id}
+                    onClick={() => handleRedeploy(dep)}
+                    disabled={redeployLoadingId === dep.deployment_id}
                     data-testid={`button-redeploy-${dep.deployment_id}`}
                   >
-                    <RotateCcw className="w-3 h-3 mr-1.5" />
+                    {redeployLoadingId === dep.deployment_id
+                      ? <Loader2 className="w-3 h-3 mr-1.5 animate-spin" />
+                      : <RotateCcw className="w-3 h-3 mr-1.5" />}
                     Redeploy
                   </Button>
 
@@ -540,6 +587,38 @@ export function DeploymentsTab() {
               </Card>
             );
           })}
+        </div>
+      )}
+
+      {/* Pagination controls — server-side paging keeps each poll lightweight */}
+      {!isLoading && !isError && total > 0 && totalPages > 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2" data-testid="deployments-pagination">
+          <span className="text-xs text-muted-foreground font-mono">
+            Page {currentPage} of {totalPages} · {total} deployment{total !== 1 ? 's' : ''}
+            {activeFilter !== 'all' ? ` (${activeFilter})` : ''} · showing {pageSize}/page
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => goToPage(currentPage - 1)}
+              disabled={currentPage <= 1 || isFetching}
+              data-testid="button-prev-page"
+            >
+              <ChevronLeft className="w-4 h-4 mr-1.5" />
+              Prev
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => goToPage(currentPage + 1)}
+              disabled={currentPage >= totalPages || isFetching}
+              data-testid="button-next-page"
+            >
+              Next
+              <ChevronRight className="w-4 h-4 ml-1.5" />
+            </Button>
+          </div>
         </div>
       )}
 

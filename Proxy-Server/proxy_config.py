@@ -16,6 +16,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -249,23 +250,54 @@ logger = logging.getLogger("proxy_server_multi")
 
 PROXY_LOGS_FILE = Path(os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json"))
 
+# Cache of the parsed log file keyed by (mtime_ns, size); see _load_proxy_logs.
+_PROXY_LOGS_CACHE: Optional[tuple] = None
+# Serialises read-modify-write of the log file. log_proxy_request() dispatches
+# _sync_log_proxy_request on executor threads, so two requests finishing
+# concurrently could otherwise clobber each other's entries (lost updates) or
+# interleave writes and corrupt the file.
+_PROXY_LOGS_LOCK = threading.RLock()
+
 
 def _load_proxy_logs() -> Dict[str, List[dict]]:
-    """Load per-model logs from JSON file."""
-    if not PROXY_LOGS_FILE.exists():
+    """Load per-model logs from JSON file.
+
+    Cached by (mtime_ns, size) so repeated dashboard polls do not re-parse the
+    whole file on every request. The file is small (a bounded number of models
+    x last-3 entries) but re-reading/parsing it synchronously on the event loop
+    for every poll added avoidable latency.
+    """
+    global _PROXY_LOGS_CACHE
+    try:
+        stat = PROXY_LOGS_FILE.stat()
+        cache_key = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
         return {}
+    with _PROXY_LOGS_LOCK:
+        cached = _PROXY_LOGS_CACHE
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
     try:
         with open(PROXY_LOGS_FILE, "r") as f:
-            return json.load(f)
+            logs = json.load(f)
     except Exception:
         return {}
+    with _PROXY_LOGS_LOCK:
+        _PROXY_LOGS_CACHE = (cache_key, logs)
+    return logs
 
 
 def _save_proxy_logs(logs: Dict[str, List[dict]]) -> None:
     """Save per-model logs to JSON file."""
+    global _PROXY_LOGS_CACHE
     try:
         with open(PROXY_LOGS_FILE, "w") as f:
             json.dump(logs, f)
+        # Written logs differ from whatever is cached; drop it so the next read
+        # reflects the file (the mtime/size key would also catch this, but
+        # invalidating explicitly avoids aliasing the caller's mutated dict).
+        with _PROXY_LOGS_LOCK:
+            _PROXY_LOGS_CACHE = None
     except Exception as e:
         logger.warning(f"Failed to save proxy logs: {e}")
 
@@ -299,12 +331,15 @@ def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
         "response": response_body if isinstance(response_body, dict) else {},
     }
 
-    logs = _load_proxy_logs()
-    if model not in logs:
-        logs[model] = []
-    logs[model].insert(0, log_entry)
-    logs[model] = logs[model][:3]  # keep only last 3 per model
-    _save_proxy_logs(logs)
+    # Hold the lock across the whole read-modify-write so concurrent executor
+    # threads cannot lose entries or interleave partial writes.
+    with _PROXY_LOGS_LOCK:
+        logs = _load_proxy_logs()
+        if model not in logs:
+            logs[model] = []
+        logs[model].insert(0, log_entry)
+        logs[model] = logs[model][:3]  # keep only last 3 per model
+        _save_proxy_logs(logs)
 
     logger.info(f"Request logged: {method} {endpoint} | Tokens: {prompt_tokens}+{completion_tokens}={total_tokens} | Worker: {worker_id} | Model: {model}")
 
@@ -501,11 +536,21 @@ def _estimate_tokens_from_chars(text: str) -> int:
     return max(0, len(str(text)) // 4)
 
 
-def _estimate_chat_prompt_tokens(messages: list) -> int:
+def _estimate_chat_prompt_tokens(messages: list, tools: Optional[list] = None,
+                                 tool_choice: Any = None) -> int:
+    """Estimate prompt tokens for chat messages, including tool schemas and
+    tool-call metadata (which llama-server adds to the rendered prompt).
+
+    This is deliberately a conservative-but-not-pessimistic heuristic used only
+    to reject requests that clearly cannot fit; it must not reject a valid
+    ~32k prompt on an n_ctx=128k worker.
+    """
     total_tokens = 0
     for m in messages or []:
         if not isinstance(m, dict):
             continue
+        # Per-message role/formatting overhead in the rendered chat template.
+        total_tokens += 4
         content = m.get("content")
         if isinstance(content, str):
             total_tokens += max(0, len(content) // 4)
@@ -522,26 +567,53 @@ def _estimate_chat_prompt_tokens(messages: list) -> int:
                     total_tokens += max(0, len(part) // 4)
         elif content is not None:
             total_tokens += max(0, len(str(content)) // 4)
+
+        # Assistant -> tool-call requests carry function names/arguments that
+        # are rendered into the prompt; tool results carry the call id.
+        tool_calls = m.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    if isinstance(fn, dict):
+                        total_tokens += max(0, len(str(fn.get("name") or "")) // 4)
+                        total_tokens += max(0, len(str(fn.get("arguments") or "")) // 4)
+                    total_tokens += 8
+        if m.get("tool_call_id"):
+            total_tokens += 4
+        if m.get("name"):
+            total_tokens += max(0, len(str(m["name"])) // 4)
+
+    # Tool schemas are injected into the system prompt by the chat template.
+    if isinstance(tools, list) and tools:
+        total_tokens += max(0, len(json.dumps(tools)) // 4)
+    if tool_choice is not None and not isinstance(tool_choice, (str, type(None))):
+        total_tokens += max(0, len(json.dumps(tool_choice)) // 4)
     return total_tokens
 
 
 def _validate_context_fits_or_400(*, worker: Any, kind: str,
                                   messages: Optional[list] = None,
                                   prompt: Optional[str] = None,
-                                  max_tokens: Optional[int] = None) -> None:
+                                  max_tokens: Optional[int] = None,
+                                  tools: Optional[list] = None,
+                                  tool_choice: Any = None) -> None:
     """Reject requests that can't fit into the worker's loaded n_ctx."""
     n_ctx = getattr(worker, "effective_n_ctx", getattr(worker, "n_ctx", None))
     if not n_ctx:
         return
 
     if kind == "chat":
-        prompt_tokens = _estimate_chat_prompt_tokens(messages or [])
+        prompt_tokens = _estimate_chat_prompt_tokens(
+            messages or [], tools=tools, tool_choice=tool_choice)
     elif kind == "completion":
         prompt_tokens = _estimate_tokens_from_chars(prompt or "")
     else:
         return
 
     if max_tokens is None:
+        # No explicit cap: generation may use whatever remains. A request only
+        # fails here if the prompt itself already exceeds the context.
         gen_budget = max(0, n_ctx - prompt_tokens)
     else:
         gen_budget = max_tokens

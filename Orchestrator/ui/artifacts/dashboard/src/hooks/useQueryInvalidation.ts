@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
+import type { Query } from '@tanstack/react-query';
 import {
   getListAccountsQueryKey,
-  getListDeploymentsQueryKey,
   getListOrchestratorSettingsAccountsQueryKey,
   getGetOrchestratorSettingsQueryKey,
   getGetProxySettingsQueryKey,
@@ -16,7 +16,14 @@ export function useQueryInvalidation() {
   };
 
   const invalidateDeployments = () => {
-    queryClient.invalidateQueries({ queryKey: getListDeploymentsQueryKey() });
+    // Invalidates both the parameterized (paginated) list queries and every
+    // cached single-deployment detail query under `/api/deployments...`.
+    queryClient.invalidateQueries({
+      predicate: (query: Query) => {
+        const first = query.queryKey[0];
+        return typeof first === 'string' && first.startsWith('/api/deployments');
+      },
+    });
   };
 
   const invalidateSettings = () => {

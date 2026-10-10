@@ -902,13 +902,16 @@ class ProxyClient:
         loop = self.loop
         stall_timeout = self.config["transport"].get("stream_token_stall_timeout_seconds", 300)
 
-        def on_chunk(delta: str, finish_reason: Optional[str],
-                     tool_calls: Optional[list], usage: Optional[dict]) -> None:
+        def on_chunk(delta: Optional[str], finish_reason: Optional[str],
+                     tool_calls: Optional[list], usage: Optional[dict],
+                     reasoning: Optional[str] = None) -> None:
             item = {"delta": delta or "", "finish_reason": finish_reason}
             if tool_calls is not None:
                 item["tool_calls"] = tool_calls
             if usage is not None:
                 item["usage"] = usage
+            if reasoning:
+                item["reasoning_content"] = reasoning
             loop.call_soon_threadsafe(queue.put_nowait, item)
 
         def worker_thread() -> None:
@@ -941,10 +944,16 @@ class ProxyClient:
                     final_result = item.get("final_result") or {}
                     done_result: Dict[str, Any] = {"usage": final_result.get(
                         "usage", {"completion_tokens": completion_tokens})}
+                    # Always carry the final text/reasoning trace so the proxy can
+                    # reconstruct the full assistant message even if a client
+                    # missed individual chunks.
+                    done_result["text"] = final_result.get("text", "")
+                    done_result["finish_reason"] = final_result.get(
+                        "finish_reason", "stop")
+                    if final_result.get("reasoning_content"):
+                        done_result["reasoning_content"] = final_result["reasoning_content"]
                     if final_result.get("tool_calls"):
                         done_result["tool_calls"] = final_result["tool_calls"]
-                        done_result["finish_reason"] = final_result.get("finish_reason", "tool_calls")
-                        done_result["text"] = final_result.get("text", "")
                     await self._ws_send(ws, {"type": "stream_done", "job_id": job_id,
                                              "result": done_result})
                     return
@@ -955,14 +964,20 @@ class ProxyClient:
                 has_delta = bool(item.get("delta"))
                 has_tool_calls = "tool_calls" in item
                 has_finish_reason = bool(item.get("finish_reason"))
+                has_reasoning = bool(item.get("reasoning_content"))
+                has_usage = item.get("usage") is not None
                 if has_delta:
                     completion_tokens += 1
-                if has_delta or has_tool_calls or has_finish_reason:
+                if has_delta or has_tool_calls or has_finish_reason or has_reasoning or has_usage:
                     chunk = {"type": "stream_chunk", "job_id": job_id,
                              "delta": item.get("delta", ""),
                              "finish_reason": item.get("finish_reason")}
                     if has_tool_calls:
                         chunk["tool_calls"] = item["tool_calls"]
+                    if has_reasoning:
+                        chunk["reasoning_content"] = item["reasoning_content"]
+                    if has_usage:
+                        chunk["usage"] = item["usage"]
                     await self._ws_send(ws, chunk)
         except Exception as e:
             logger.warning("Lost connection while streaming job %s: %s", job_id, e)

@@ -138,7 +138,15 @@ function renderSessionAuthBadge(sessionStatus?: string) {
 
 export function AccountsTab() {
   const { data, isLoading, isFetching, isError, error, refetch } = useListAccounts({ query: { refetchInterval: 5000, queryKey: getListAccountsQueryKey() } });
-  const { data: deploymentsData } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
+  // Only running deployments are used (to show session progress per account).
+  // Ask the server to filter so this poll stays lightweight.
+  const runningParams = { status: 'running', page: 1, page_size: 100 } as const;
+  const { data: deploymentsData } = useListDeployments(runningParams, {
+    query: {
+      refetchInterval: 5000,
+      queryKey: getListDeploymentsQueryKey(runningParams),
+    },
+  });
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const { invalidateAccounts } = useQueryInvalidation();
   const { sessionLimitHours } = useSettings();

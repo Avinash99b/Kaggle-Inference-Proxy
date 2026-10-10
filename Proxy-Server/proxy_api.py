@@ -89,6 +89,8 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             kind="chat",
             messages=messages,
             max_tokens=params.get("max_tokens"),
+            tools=body.get("tools"),
+            tool_choice=body.get("tool_choice"),
         )
 
         if stream and worker_supports_real_streaming(worker):
@@ -448,6 +450,10 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                             }
                             if "tool_calls" in msg:
                                 chunk["tool_calls"] = msg["tool_calls"]
+                            if msg.get("reasoning_content"):
+                                chunk["reasoning_content"] = msg["reasoning_content"]
+                            if msg.get("usage") is not None:
+                                chunk["usage"] = msg["usage"]
                             await job.stream_queue.put(chunk)
                     elif mtype == "stream_done":
                         worker.touch()

@@ -24,6 +24,7 @@ import type {
   CreateOrchestratorSettingsAccount200,
   DeleteOrchestratorSettingsAccount200,
   DeleteResult,
+  Deployment,
   DeploymentInput,
   DeploymentResult,
   DeploymentsResponse,
@@ -31,6 +32,7 @@ import type {
   GetOrchestratorSettings200,
   GetProxySettings200,
   HealthStatus,
+  ListDeploymentsParams,
   ListModelFilesParams,
   ListOrchestratorSettingsAccounts200,
   ModelFilesResponse,
@@ -369,21 +371,28 @@ export const useRefreshAccount = <TError = ErrorType<ErrorResponse>,
       return useMutation(getRefreshAccountMutationOptions(options));
     }
 
-export const getListDeploymentsUrl = () => {
+export const getListDeploymentsUrl = (params?: ListDeploymentsParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/deployments`
+  return stringifiedParams.length > 0 ? `/api/deployments?${stringifiedParams}` : `/api/deployments`
 }
 
 /**
- * Returns all model deployments with their current status
- * @summary List all active deployments
+ * Returns a page of lightweight deployment summaries, newest-first. Heavyweight per-deployment detail (workload_spec for script/notebook workloads) is intentionally omitted; fetch a single deployment via GET /deployments/{deploymentId} when full detail is needed (e.g. before redeploy).
+ * @summary List deployments (paginated, lightweight)
  */
-export const listDeployments = async ( options?: RequestInit): Promise<DeploymentsResponse> => {
+export const listDeployments = async (params?: ListDeploymentsParams, options?: RequestInit): Promise<DeploymentsResponse> => {
 
-  return customFetch<DeploymentsResponse>(getListDeploymentsUrl(),
+  return customFetch<DeploymentsResponse>(getListDeploymentsUrl(params),
   {
     ...options,
     method: 'GET'
@@ -396,23 +405,23 @@ export const listDeployments = async ( options?: RequestInit): Promise<Deploymen
 
 
 
-export const getListDeploymentsQueryKey = () => {
+export const getListDeploymentsQueryKey = (params?: ListDeploymentsParams,) => {
     return [
-    `/api/deployments`
+    `/api/deployments`, ...(params ? [params] : [])
     ] as const;
     }
 
 
-export const getListDeploymentsQueryOptions = <TData = Awaited<ReturnType<typeof listDeployments>>, TError = ErrorType<ErrorResponse>>( options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listDeployments>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+export const getListDeploymentsQueryOptions = <TData = Awaited<ReturnType<typeof listDeployments>>, TError = ErrorType<ErrorResponse>>(params?: ListDeploymentsParams, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listDeployments>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 ) => {
 
 const {query: queryOptions, request: requestOptions} = options ?? {};
 
-  const queryKey =  queryOptions?.queryKey ?? getListDeploymentsQueryKey();
+  const queryKey =  queryOptions?.queryKey ?? getListDeploymentsQueryKey(params);
 
 
 
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof listDeployments>>> = ({ signal }) => listDeployments({ signal, ...requestOptions });
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listDeployments>>> = ({ signal }) => listDeployments(params, { signal, ...requestOptions });
 
 
 
@@ -426,15 +435,15 @@ export type ListDeploymentsQueryError = ErrorType<ErrorResponse>
 
 
 /**
- * @summary List all active deployments
+ * @summary List deployments (paginated, lightweight)
  */
 
 export function useListDeployments<TData = Awaited<ReturnType<typeof listDeployments>>, TError = ErrorType<ErrorResponse>>(
-  options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listDeployments>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+ params?: ListDeploymentsParams, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof listDeployments>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
 
  ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
 
-  const queryOptions = getListDeploymentsQueryOptions(options)
+  const queryOptions = getListDeploymentsQueryOptions(params,options)
 
   const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
 
@@ -517,6 +526,84 @@ export const useCreateDeployment = <TError = ErrorType<ErrorResponse>,
       > => {
       return useMutation(getCreateDeploymentMutationOptions(options));
     }
+
+export const getGetDeploymentUrl = (deploymentId: string,) => {
+
+
+
+
+  return `/api/deployments/${deploymentId}`
+}
+
+/**
+ * Returns a single deployment including heavyweight detail fields such as workload_spec. Used by the dashboard lazily (e.g. before redeploy) so the list endpoint can stay small.
+ * @summary Get full detail for a single deployment
+ */
+export const getDeployment = async (deploymentId: string, options?: RequestInit): Promise<Deployment> => {
+
+  return customFetch<Deployment>(getGetDeploymentUrl(deploymentId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetDeploymentQueryKey = (deploymentId: string,) => {
+    return [
+    `/api/deployments/${deploymentId}`
+    ] as const;
+    }
+
+
+export const getGetDeploymentQueryOptions = <TData = Awaited<ReturnType<typeof getDeployment>>, TError = ErrorType<ErrorResponse>>(deploymentId: string, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getDeployment>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetDeploymentQueryKey(deploymentId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getDeployment>>> = ({ signal }) => getDeployment(deploymentId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: deploymentId !== null && deploymentId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDeployment>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetDeploymentQueryResult = NonNullable<Awaited<ReturnType<typeof getDeployment>>>
+export type GetDeploymentQueryError = ErrorType<ErrorResponse>
+
+
+/**
+ * @summary Get full detail for a single deployment
+ */
+
+export function useGetDeployment<TData = Awaited<ReturnType<typeof getDeployment>>, TError = ErrorType<ErrorResponse>>(
+ deploymentId: string, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getDeployment>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetDeploymentQueryOptions(deploymentId,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
 
 export const getStopDeploymentUrl = (deploymentId: string,) => {
 

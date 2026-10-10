@@ -317,6 +317,36 @@ class TestProxyClientDispatch(unittest.TestCase):
         done = [m for m in ws.sent if m["type"] == "stream_done"][0]
         self.assertEqual(done["result"]["usage"]["completion_tokens"], 2)
 
+    def test_stream_job_emits_reasoning_and_usage_frames(self):
+        """GPT-OSS-style reasoning deltas and usage-only chunks must be carried
+        on the worker wire frames end-to-end (not silently dropped)."""
+        client = self._client()
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+        usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+
+        def fake_stream(payload, job_id, on_chunk):
+            on_chunk("", None, None, None, "think ")
+            on_chunk("", None, None, None, "hard")
+            on_chunk(None, None, None, usage, None)
+            on_chunk("", "stop", None, usage, None)
+            return {"text": "", "reasoning_content": "think hard",
+                    "finish_reason": "stop", "usage": usage}
+
+        with patch.object(w, "run_job_streaming", side_effect=fake_stream):
+            _run(client.process_stream_job(ws, "job-reason",
+                                           {"kind": "chat", "stream": True}))
+
+        chunks = [m for m in ws.sent if m["type"] == "stream_chunk"]
+        reasoning = "".join(c.get("reasoning_content", "") for c in chunks)
+        self.assertEqual(reasoning, "think hard")
+        usage_frames = [c for c in chunks if c.get("usage")]
+        self.assertTrue(usage_frames, "usage-only chunk should be forwarded")
+        done = [m for m in ws.sent if m["type"] == "stream_done"][0]
+        self.assertEqual(done["result"]["reasoning_content"], "think hard")
+        self.assertEqual(done["result"]["usage"], usage)
+
     def test_stream_job_tool_calls_in_done(self):
         client = self._client()
         ws = _FakeWS()

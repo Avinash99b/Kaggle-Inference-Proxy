@@ -95,6 +95,23 @@ class TestBodyTranslation(unittest.TestCase):
         body = build_chat_body({"messages": messages, "params": {}})
         self.assertEqual(body["messages"], messages)
 
+    def test_chat_body_preserves_stream_options_from_params(self):
+        """A requested stream_options (include_usage) must survive translation so
+        the backend is asked for usage even when worker config is off."""
+        body = build_chat_body({
+            "messages": [],
+            "params": {"stream_options": {"include_usage": True}},
+        })
+        self.assertEqual(body.get("stream_options"), {"include_usage": True})
+
+    def test_chat_body_preserves_top_level_stream_options(self):
+        body = build_chat_body({
+            "messages": [],
+            "params": {},
+            "stream_options": {"include_usage": True},
+        })
+        self.assertEqual(body.get("stream_options"), {"include_usage": True})
+
     def test_completion_body(self):
         body = build_completion_body({"prompt": "hello", "params": {"max_tokens": 5}})
         self.assertEqual(body["prompt"], "hello")
@@ -134,6 +151,20 @@ class TestResponseNormalization(unittest.TestCase):
         result = normalize_completion_response("completion", data)
         self.assertEqual(result["text"], "world")
         self.assertEqual(result["finish_reason"], "length")
+
+    def test_chat_response_preserves_reasoning_content(self):
+        data = {"choices": [{"message": {"role": "assistant", "content": "",
+                                         "reasoning_content": "think"},
+                             "finish_reason": "stop"}]}
+        result = normalize_completion_response("chat", data)
+        self.assertEqual(result["reasoning_content"], "think")
+
+    def test_chat_response_preserves_reasoning_field_alias(self):
+        data = {"choices": [{"message": {"role": "assistant",
+                                         "reasoning": "alt field"},
+                             "finish_reason": "stop"}]}
+        result = normalize_completion_response("chat", data)
+        self.assertEqual(result["reasoning_content"], "alt field")
 
     def test_embeddings_response(self):
         data = {"data": [{"embedding": [0.1, 0.2]}, {"embedding": [0.3]}],
@@ -228,7 +259,7 @@ class TestStreaming(unittest.TestCase):
         chunks = []
         result = client.run_job_streaming(
             {"kind": "chat", "messages": []},
-            lambda d, f, t, u: chunks.append((d, f, t, u)))
+            lambda d, f, t, u, r=None: chunks.append((d, f, t, u)))
         self.assertEqual(result["text"], "Hello")
         self.assertEqual(result["finish_reason"], "stop")
         self.assertTrue(resp.closed)
@@ -242,6 +273,72 @@ class TestStreaming(unittest.TestCase):
         result = client.run_job_streaming({"kind": "chat", "messages": []},
                                           lambda *a: None)
         self.assertEqual(result["usage"]["total_tokens"], 3)
+
+    def test_stream_reasoning_content_passthrough(self):
+        """A reasoning-only (GPT-OSS-style) stream must be preserved: the final
+        result carries reasoning_content and observable reasoning deltas are
+        emitted, not silently dropped."""
+        lines = (
+            _sse({"choices": [{"delta": {"reasoning_content": "let me "},
+                               "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {"reasoning_content": "think"},
+                                 "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        chunks = []
+        result = client.run_job_streaming(
+            {"kind": "chat", "messages": []},
+            lambda d, f, t, u, r=None: chunks.append((d, f, t, u, r)))
+        self.assertEqual(result["text"], "")
+        self.assertEqual(result["reasoning_content"], "let me think")
+        self.assertEqual(result["finish_reason"], "stop")
+        # Reasoning deltas were observable to the callback.
+        reasoning_deltas = [c[4] for c in chunks if c[4]]
+        self.assertEqual(reasoning_deltas, ["let me ", "think"])
+
+    def test_stream_reasoning_field_alias_passthrough(self):
+        lines = (
+            _sse({"choices": [{"delta": {"reasoning": "hm"},
+                               "finish_reason": "stop"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertEqual(result["reasoning_content"], "hm")
+
+    def test_stream_usage_only_chunk_is_emitted(self):
+        """A usage-only final chunk (choices == []) must still reach on_chunk so
+        the proxy can forward usage; the result keeps the usage."""
+        lines = (
+            _sse({"choices": [{"delta": {"content": "hi"}, "finish_reason": None}]})
+            + _sse({"choices": [], "usage": {"prompt_tokens": 5,
+                                             "completion_tokens": 1,
+                                             "total_tokens": 6}})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        seen_usage = []
+        result = client.run_job_streaming(
+            {"kind": "chat", "messages": []},
+            lambda d, f, t, u, r=None: seen_usage.append(u))
+        self.assertEqual(result["usage"]["total_tokens"], 6)
+        self.assertIn({"prompt_tokens": 5, "completion_tokens": 1,
+                       "total_tokens": 6}, seen_usage)
+
+    def test_requested_stream_options_survive_include_usage_off(self):
+        """Even with worker stream_include_usage=False, a per-request
+        stream_options from params must be forwarded verbatim."""
+        lines = [b"data: [DONE]", b""]
+        client, _ = self._client_with_lines(lines, stream_include_usage=False)
+        client.run_job_streaming(
+            {"kind": "chat", "messages": [],
+             "params": {"stream_options": {"include_usage": True}}},
+            lambda *a: None)
+        body = client._post.call_args.args[1]
+        self.assertEqual(body.get("stream_options"), {"include_usage": True})
 
     def test_stream_tool_call_deltas_merge(self):
         lines = (

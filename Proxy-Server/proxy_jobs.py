@@ -106,7 +106,16 @@ class Job:
 
 def format_chat_completion(job_id: str, model: str, result: dict) -> dict:
     tool_calls = result.get("tool_calls")
-    msg = {"role": "assistant", "content": None if tool_calls else result.get("text", "")}
+    reasoning = result.get("reasoning_content")
+    # If the backend produced ONLY reasoning (no content, no tool calls) we must
+    # not silently report an empty assistant message: surface the reasoning
+    # trace as content so the client always sees the generated text.
+    content = result.get("text", "")
+    if not content and not tool_calls and reasoning:
+        content = reasoning
+    msg = {"role": "assistant", "content": None if tool_calls else content}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
     if tool_calls:
         msg["tool_calls"] = tool_calls
     return {
@@ -174,7 +183,13 @@ async def fake_sse_stream(final_chunk_builder):
 
 def to_stream_chat_chunk(job_id: str, model: str, result: dict) -> dict:
     tool_calls = result.get("tool_calls")
-    delta = {"role": "assistant", "content": None if tool_calls else result.get("text", "")}
+    reasoning = result.get("reasoning_content")
+    content = result.get("text", "")
+    if not content and not tool_calls and reasoning:
+        content = reasoning
+    delta = {"role": "assistant", "content": None if tool_calls else content}
+    if reasoning:
+        delta["reasoning_content"] = reasoning
     if tool_calls:
         delta["tool_calls"] = tool_calls
     return {
@@ -216,6 +231,13 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     last_finish_reason = None
     exiting_via_generator_exit = False
     had_fatal_write_error = False
+    saw_content = False
+    saw_tool_calls = False
+    saw_reasoning = False
+    # Terminal/usage chunks are deferred until the stream completes so an empty
+    # backend completion can be reported as an explicit error instead of a
+    # normal empty stop with a finish_reason.
+    pending_chunks: List[dict] = []
     ping_interval = CONFIG.get("stream_ping_interval_seconds", 1.0)
     last_ping_at = time.time()
     _PING_DUE = object()
@@ -287,38 +309,87 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
 
             delta_text = item.get("delta", "") or ""
             finish_reason = item.get("finish_reason")
+            reasoning = item.get("reasoning_content")
+            item_usage = item.get("usage")
             if finish_reason is not None:
                 last_finish_reason = finish_reason
+            if delta_text:
+                saw_content = True
+            if reasoning:
+                saw_reasoning = True
 
             if kind == "chat":
                 if not role_sent:
-                    first = {
+                    role_chunk = {
                         "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
                         "created": int(time.time()), "model": model,
                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                     }
-                else:
-                    first = None
+                    pending_chunks.append(role_chunk)
                 delta_obj = {"content": delta_text} if delta_text else {}
                 if "tool_calls" in item:
                     delta_obj["tool_calls"] = item["tool_calls"]
+                    saw_tool_calls = True
+                if reasoning:
+                    delta_obj["reasoning_content"] = reasoning
+
+                # A terminal event (finish_reason or usage) with no delta payload
+                # is held back until the stream completes; it is only emitted if
+                # the backend actually produced content/tool_calls/reasoning.
+                is_terminal = (finish_reason is not None) or (
+                    item_usage is not None and not delta_obj)
+                if is_terminal and not delta_obj:
+                    if item_usage is not None:
+                        pending_chunks.append({
+                            "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
+                            "created": int(time.time()), "model": model,
+                            "choices": [], "usage": item_usage,
+                        })
+                    if finish_reason is not None:
+                        pending_chunks.append({
+                            "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
+                            "created": int(time.time()), "model": model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        })
+                    continue
+
                 chunk = {
                     "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
                     "created": int(time.time()), "model": model,
                     "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish_reason}],
                 }
+                if item_usage is not None:
+                    chunk["usage"] = item_usage
             else:
-                first = None
+                is_terminal = finish_reason is not None
+                if is_terminal and not delta_text:
+                    if item_usage is not None:
+                        pending_chunks.append({
+                            "id": f"cmpl-{job.id}", "object": "text_completion",
+                            "created": int(time.time()), "model": model,
+                            "choices": [], "usage": item_usage,
+                        })
+                    pending_chunks.append({
+                        "id": f"cmpl-{job.id}", "object": "text_completion",
+                        "created": int(time.time()), "model": model,
+                        "choices": [{"index": 0, "text": "", "logprobs": None,
+                                     "finish_reason": finish_reason}],
+                    })
+                    continue
                 chunk = {
                     "id": f"cmpl-{job.id}", "object": "text_completion",
                     "created": int(time.time()), "model": model,
                     "choices": [{"index": 0, "text": delta_text, "logprobs": None,
                                  "finish_reason": finish_reason}],
                 }
+                if item_usage is not None:
+                    chunk["usage"] = item_usage
 
             try:
-                if first is not None:
-                    yield f"data: {json.dumps(first)}\n\n"
+                if pending_chunks:
+                    for buffered in pending_chunks:
+                        yield f"data: {json.dumps(buffered)}\n\n"
+                    pending_chunks = []
                     role_sent = True
                 yield f"data: {json.dumps(chunk)}\n\n"
                 job.last_client_write_at = time.time()
@@ -337,21 +408,47 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         if job.liveness_task is not None and not job.liveness_task.done():
             job.liveness_task.cancel()
         if not exiting_via_generator_exit and not had_fatal_write_error:
-            if last_finish_reason is None:
-                final_finish = "tool_calls" if getattr(job, "tool_calls", None) else "stop"
-                if kind == "chat":
-                    final_chunk = {
-                        "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
-                        "created": int(time.time()), "model": model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}],
-                    }
-                else:
-                    final_chunk = {
-                        "id": f"cmpl-{job.id}", "object": "text_completion",
-                        "created": int(time.time()), "model": model,
-                        "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": final_finish}],
-                    }
-                yield f"data: {json.dumps(final_chunk)}\n\n"
+            if not saw_content and not saw_tool_calls and not saw_reasoning:
+                # A backend completion that produced nothing is a failure, not a
+                # useful empty success. This is exactly the GPT-OSS/OpenCode
+                # symptom (role chunk + empty stop, content null): surface an
+                # explicit OpenAI-compatible stream error rather than a normal
+                # empty stop. Never fabricate content.
+                logger.warning(
+                    "[proxy] Job %s (%s) finished with no content, tool_calls, or "
+                    "reasoning from worker '%s' (finish_reason=%s); emitting an "
+                    "error instead of an empty success.",
+                    job.id, kind, getattr(worker, "worker_id", "?"),
+                    last_finish_reason or "stop")
+                err = openai_error(
+                    "The model returned no content, tool calls, or reasoning. "
+                    "This usually indicates a backend/parser failure or an "
+                    "unsupported request shape.",
+                    "server_error",
+                    code="empty_backend_output")
+                yield f"data: {json.dumps(err)}\n\n"
+            else:
+                # Real output was produced: flush the deferred terminal/usage
+                # chunks, then synthesise a terminal chunk if the backend never
+                # sent one.
+                for buffered in pending_chunks:
+                    yield f"data: {json.dumps(buffered)}\n\n"
+                pending_chunks = []
+                if last_finish_reason is None:
+                    final_finish = "tool_calls" if getattr(job, "tool_calls", None) else "stop"
+                    if kind == "chat":
+                        final_chunk = {
+                            "id": f"chatcmpl-{job.id}", "object": "chat.completion.chunk",
+                            "created": int(time.time()), "model": model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}],
+                        }
+                    else:
+                        final_chunk = {
+                            "id": f"cmpl-{job.id}", "object": "text_completion",
+                            "created": int(time.time()), "model": model,
+                            "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": final_finish}],
+                        }
+                    yield f"data: {json.dumps(final_chunk)}\n\n"
             yield "data: [DONE]\n\n"
 
 
@@ -412,6 +509,11 @@ def normalize_generation_params(body: dict) -> dict:
         "reasoning_effort": reasoning_effort,
         "enable_thinking": enable_thinking,
     }
+    # Preserve stream_options (include_usage) end-to-end so the worker can ask
+    # llama-server for a usage chunk and honor it per request.
+    stream_options = body.get("stream_options")
+    if isinstance(stream_options, dict):
+        res["stream_options"] = stream_options
     if "tools" in body:
         res["tools"] = body["tools"]
     if "tool_choice" in body:

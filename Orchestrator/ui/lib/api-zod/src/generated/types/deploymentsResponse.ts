@@ -6,7 +6,18 @@
  * OpenAPI spec version: 0.1.0
  */
 import type { Deployment } from './deployment';
+import type { DeploymentsResponseStatusCounts } from './deploymentsResponseStatusCounts';
 
 export interface DeploymentsResponse {
   deployments: Deployment[];
+  /** Total number of deployments matching the query (across all pages). */
+  total?: number;
+  /** Current 1-based page number. */
+  page?: number;
+  /** Number of deployments requested per page. */
+  page_size?: number;
+  /** Total number of pages available (0 when there are no deployments). */
+  total_pages?: number;
+  /** Count of deployments per notebook_status across all deployments. */
+  status_counts?: DeploymentsResponseStatusCounts;
 }

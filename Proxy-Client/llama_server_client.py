@@ -17,7 +17,9 @@ Responsibilities:
   * Streaming responses are parsed as real SSE framing incrementally (a
     response may split a ``data:`` line across chunk boundaries) and emitted
     as the existing ``stream_chunk`` / ``stream_done``-compatible callbacks.
-  * Tool-call deltas and backend ``usage`` are carried through.
+  * Tool-call deltas, backend ``usage`` (including usage-only chunks) and
+    reasoning deltas (``reasoning_content``/``reasoning`` for thinking models
+    such as GPT-OSS/DeepSeek) are carried through end-to-end.
   * A single active request at a time; ``cancel()`` closes the underlying
     HTTP response which aborts the in-flight generation.
 """
@@ -87,7 +89,29 @@ def build_chat_body(payload: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("tools", "tool_choice", "parallel_tool_calls"):
         if payload.get(key) is not None:
             body[key] = payload[key]
+    # Preserve stream_options (e.g. {"include_usage": true}) end-to-end: the
+    # normalized params carry it, but also accept a top-level copy so a caller
+    # that bypasses normalize_generation_params still has it forwarded.
+    if "stream_options" not in body and payload.get("stream_options") is not None:
+        body["stream_options"] = payload["stream_options"]
     return body
+
+
+# Delta keys under which reasoning/thinking models expose hidden reasoning in
+# an OpenAI-compatible stream. llama.cpp's GPT-OSS/DeepSeek parsers emit
+# ``reasoning_content``; some backends use ``reasoning``.
+_REASONING_DELTA_KEYS = ("reasoning_content", "reasoning")
+
+
+def extract_reasoning_delta(delta: Dict[str, Any]) -> Optional[str]:
+    """Return a reasoning delta from a message/delta object, if present."""
+    if not isinstance(delta, dict):
+        return None
+    for key in _REASONING_DELTA_KEYS:
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def build_completion_body(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -148,6 +172,7 @@ def normalize_completion_response(kind: str, data: Dict[str, Any]) -> Dict[str, 
         return result
 
     text = ""
+    reasoning = ""
     tool_calls: Optional[List[dict]] = None
     finish_reason = "stop"
     if choices:
@@ -156,11 +181,14 @@ def normalize_completion_response(kind: str, data: Dict[str, Any]) -> Dict[str, 
         if kind == "chat":
             message = choice.get("message") or {}
             text = message.get("content") or ""
+            reasoning = extract_reasoning_delta(message) or ""
             tool_calls = _extract_tool_calls(message)
         else:
             text = choice.get("text") or ""
 
     result = {"text": text, "finish_reason": finish_reason, "usage": usage}
+    if reasoning:
+        result["reasoning_content"] = reasoning
     if tool_calls:
         result["tool_calls"] = tool_calls
     return result
@@ -314,18 +342,17 @@ class LlamaServerClient:
     def run_job_streaming(
         self,
         payload: Dict[str, Any],
-        on_chunk: Callable[[Optional[str], Optional[str], Optional[List[dict]], Optional[dict]], None],
+        on_chunk: Callable[[Optional[str], Optional[str], Optional[List[dict]], Optional[dict], Optional[str]], None],
     ) -> Dict[str, Any]:
         """Stream a chat/completion job.
 
-        ``on_chunk(delta_text, finish_reason, tool_calls, usage)`` is invoked
-        for each parsed SSE event that carries meaningful content. Returns the
-        final result dict in the worker shape (``text``, ``tool_calls``,
-        ``finish_reason``, ``usage``).
-
-        The callback signature intentionally matches the existing worker
-        ``on_token`` shape (delta, finish_reason, tool_calls) with an extra
-        usage argument; the worker adapter forwards it to the wire frame.
+        ``on_chunk(delta_text, finish_reason, tool_calls, usage, reasoning)`` is
+        invoked for each parsed SSE event that carries meaningful content. A
+        usage-only event (``choices`` empty, ``usage`` present) is also emitted
+        so the proxy can forward usage in a final chunk. Returns the final
+        result dict in the worker shape (``text``, ``tool_calls``,
+        ``finish_reason``, ``usage``, and ``reasoning_content`` when the backend
+        emitted reasoning).
         """
         kind = payload.get("kind", "chat")
         if kind == "embeddings":
@@ -333,7 +360,9 @@ class LlamaServerClient:
         path = backend_path_for_kind(kind)
         body = build_chat_body(payload) if kind == "chat" else build_completion_body(payload)
         body["stream"] = True
-        # Optionally ask llama-server for usage in the final streamed chunk.
+        # Ask llama-server for usage in the final streamed chunk when the
+        # worker config requests it; never clobber a per-request
+        # stream_options (honor include_usage end-to-end).
         if self.stream_include_usage and "stream_options" not in body:
             body["stream_options"] = {"include_usage": True}
 
@@ -342,10 +371,49 @@ class LlamaServerClient:
 
         parser = SSEParser()
         accumulated_text: List[str] = []
+        accumulated_reasoning: List[str] = []
         accumulated_tool_calls: List[dict] = []
         finish_reason: Optional[str] = None
         usage: Optional[dict] = None
         got_done = False
+
+        def _handle_event(event: dict) -> None:
+            nonlocal usage, finish_reason
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+
+            choices = event.get("choices") or []
+            if not choices:
+                # Usage-only chunk (stream_options.include_usage final frame):
+                # forward it so the proxy can emit usage even with no choices.
+                if isinstance(event.get("usage"), dict):
+                    on_chunk(None, None, None, event.get("usage"), None)
+                return
+            choice = choices[0]
+            event_finish = choice.get("finish_reason")
+            if event_finish is not None:
+                finish_reason = event_finish
+
+            delta_text = None
+            reasoning_delta = None
+            tool_calls = None
+            delta = choice.get("delta")
+            if delta is None and kind == "completion":
+                delta_text = choice.get("text")
+            elif isinstance(delta, dict):
+                delta_text = delta.get("content")
+                reasoning_delta = extract_reasoning_delta(delta)
+                tool_calls = delta.get("tool_calls")
+
+            if delta_text:
+                accumulated_text.append(delta_text)
+            if reasoning_delta:
+                accumulated_reasoning.append(reasoning_delta)
+            if tool_calls:
+                _merge_tool_call_deltas(accumulated_tool_calls, tool_calls)
+            if delta_text or reasoning_delta or tool_calls or event_finish is not None:
+                on_chunk(delta_text, event_finish, tool_calls,
+                         event.get("usage"), reasoning_delta)
 
         try:
             for raw_line in resp.iter_lines(decode_unicode=False):
@@ -364,33 +432,7 @@ class LlamaServerClient:
                     except json.JSONDecodeError:
                         logger.debug("Skipping non-JSON SSE data: %r", data[:200])
                         continue
-
-                    if isinstance(event.get("usage"), dict):
-                        usage = event["usage"]
-
-                    choices = event.get("choices") or []
-                    if not choices:
-                        continue
-                    choice = choices[0]
-                    if choice.get("finish_reason") is not None:
-                        finish_reason = choice["finish_reason"]
-
-                    delta_text = None
-                    tool_calls = None
-                    delta = choice.get("delta")
-                    if delta is None and kind == "completion":
-                        delta_text = choice.get("text")
-                    elif isinstance(delta, dict):
-                        delta_text = delta.get("content")
-                        tool_calls = delta.get("tool_calls")
-
-                    if delta_text:
-                        accumulated_text.append(delta_text)
-                    if tool_calls:
-                        _merge_tool_call_deltas(accumulated_tool_calls, tool_calls)
-                    if delta_text or tool_calls or choice.get("finish_reason") is not None:
-                        on_chunk(delta_text, choice.get("finish_reason"),
-                                 tool_calls, event.get("usage"))
+                    _handle_event(event)
                 if got_done:
                     break
             # Flush any trailing partial event.
@@ -401,8 +443,7 @@ class LlamaServerClient:
                     event = json.loads(data)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(event.get("usage"), dict):
-                    usage = event["usage"]
+                _handle_event(event)
         finally:
             self._active_response = None
             try:
@@ -414,6 +455,8 @@ class LlamaServerClient:
             "text": "".join(accumulated_text),
             "finish_reason": finish_reason or ("tool_calls" if accumulated_tool_calls else "stop"),
         }
+        if accumulated_reasoning:
+            result["reasoning_content"] = "".join(accumulated_reasoning)
         if accumulated_tool_calls:
             result["tool_calls"] = accumulated_tool_calls
         if usage:

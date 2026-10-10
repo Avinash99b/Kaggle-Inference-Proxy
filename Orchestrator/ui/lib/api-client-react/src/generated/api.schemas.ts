@@ -284,8 +284,23 @@ export interface DeploymentConfig {
   [key: string]: unknown;
  }
 
+/**
+ * Count of deployments per notebook_status across all deployments.
+ */
+export type DeploymentsResponseStatusCounts = {[key: string]: number};
+
 export interface DeploymentsResponse {
   deployments: Deployment[];
+  /** Total number of deployments matching the query (across all pages). */
+  total?: number;
+  /** Current 1-based page number. */
+  page?: number;
+  /** Number of deployments requested per page. */
+  page_size?: number;
+  /** Total number of pages available (0 when there are no deployments). */
+  total_pages?: number;
+  /** Count of deployments per notebook_status across all deployments. */
+  status_counts?: DeploymentsResponseStatusCounts;
 }
 
 export type DeploymentInputWorkloadType = typeof DeploymentInputWorkloadType[keyof typeof DeploymentInputWorkloadType];
@@ -360,6 +375,24 @@ export interface ModelFilesResponse {
   repo: string;
   files: string[];
 }
+
+export type ListDeploymentsParams = {
+/**
+ * 1-based page number.
+ * @minimum 1
+ */
+page?: number;
+/**
+ * Deployments per page (bounded 1-100).
+ * @minimum 1
+ * @maximum 100
+ */
+page_size?: number;
+/**
+ * Only return deployments whose notebook_status matches this value (e.g. "running").
+ */
+status?: string;
+};
 
 export type ListModelFilesParams = {
 /**

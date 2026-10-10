@@ -186,7 +186,15 @@ TriggerButton.displayName = 'TriggerButton';
 // ---------------------------------------------------------------------------
 
 export function RunningDeploymentsPanel() {
-  const { data } = useListDeployments({ query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey() } });
+  // Only running deployments are needed here; ask the server to filter so the
+  // 5s poll fetches a small lightweight page instead of all history.
+  const runningParams = { status: 'running', page: 1, page_size: 100 } as const;
+  const { data } = useListDeployments(runningParams, {
+    query: {
+      refetchInterval: 5000,
+      queryKey: getListDeploymentsQueryKey(runningParams),
+    },
+  });
   const now = useLiveClock(10_000); // coarse clock for urgency classification
   const { sessionLimitSeconds, sessionLimitHours } = useSettings();
 

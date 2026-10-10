@@ -71,9 +71,22 @@ export const RefreshAccountResponse = zod.object({
 
 
 /**
- * Returns all model deployments with their current status
- * @summary List all active deployments
+ * Returns a page of lightweight deployment summaries, newest-first. Heavyweight per-deployment detail (workload_spec for script/notebook workloads) is intentionally omitted; fetch a single deployment via GET /deployments/{deploymentId} when full detail is needed (e.g. before redeploy).
+ * @summary List deployments (paginated, lightweight)
  */
+export const listDeploymentsQueryPageDefault = 1;
+
+export const listDeploymentsQueryPageSizeDefault = 25;
+export const listDeploymentsQueryPageSizeMax = 100;
+
+
+
+export const ListDeploymentsQueryParams = zod.object({
+  "page": zod.coerce.number().min(1).default(listDeploymentsQueryPageDefault).describe('1-based page number.'),
+  "page_size": zod.coerce.number().min(1).max(listDeploymentsQueryPageSizeMax).default(listDeploymentsQueryPageSizeDefault).describe('Deployments per page (bounded 1-100).'),
+  "status": zod.coerce.string().optional().describe('Only return deployments whose notebook_status matches this value (e.g. \"running\").')
+})
+
 export const ListDeploymentsResponse = zod.object({
   "deployments": zod.array(zod.object({
   "deployment_id": zod.string(),
@@ -102,7 +115,12 @@ export const ListDeploymentsResponse = zod.object({
   "rotation_strategy": zod.string().nullish(),
   "rotation_threshold_minutes": zod.number().nullish(),
   "last_rotation_result": zod.string().nullish()
-}))
+})),
+  "total": zod.number().optional().describe('Total number of deployments matching the query (across all pages).'),
+  "page": zod.number().optional().describe('Current 1-based page number.'),
+  "page_size": zod.number().optional().describe('Number of deployments requested per page.'),
+  "total_pages": zod.number().optional().describe('Total number of pages available (0 when there are no deployments).'),
+  "status_counts": zod.record(zod.string(), zod.number()).optional().describe('Count of deployments per notebook_status across all deployments.')
 })
 
 
@@ -169,6 +187,44 @@ export const CreateDeploymentResponse = zod.object({
   "enable_gpu": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
   "is_public": zod.boolean().optional()
+})
+
+
+/**
+ * Returns a single deployment including heavyweight detail fields such as workload_spec. Used by the dashboard lazily (e.g. before redeploy) so the list endpoint can stay small.
+ * @summary Get full detail for a single deployment
+ */
+export const GetDeploymentParams = zod.object({
+  "deploymentId": zod.coerce.string()
+})
+
+export const GetDeploymentResponse = zod.object({
+  "deployment_id": zod.string(),
+  "account_id": zod.string(),
+  "model_repo": zod.string().nullish(),
+  "model_file": zod.string().nullish(),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF file for vision models.'),
+  "model_name": zod.string().nullish(),
+  "notebook_url": zod.string().nullish(),
+  "status": zod.enum(['created', 'running', 'stopped', 'error']),
+  "created_at": zod.number(),
+  "started_at": zod.number().nullish(),
+  "error_message": zod.string().nullish(),
+  "notebook_status": zod.enum(['created', 'running', 'stopped', 'error', 'queued', 'completed']).optional(),
+  "quota_reserved_seconds": zod.number().optional(),
+  "kill_locked": zod.boolean().optional(),
+  "config": zod.record(zod.string(), zod.unknown()).optional(),
+  "workload_type": zod.enum(['model', 'script', 'notebook']).optional(),
+  "workload_spec": zod.record(zod.string(), zod.unknown()).optional(),
+  "enable_gpu": zod.boolean().optional(),
+  "keep_alive": zod.boolean().optional(),
+  "is_persistent": zod.boolean().optional(),
+  "is_public": zod.boolean().optional().describe('Whether the Kaggle notebook is public'),
+  "rotation_status": zod.string().optional(),
+  "rotation_target_id": zod.string().nullish(),
+  "rotation_strategy": zod.string().nullish(),
+  "rotation_threshold_minutes": zod.number().nullish(),
+  "last_rotation_result": zod.string().nullish()
 })
 
 
