@@ -1,5 +1,9 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
-import { useCreateDeployment, useListAccounts } from '@workspace/api-client-react';
+import {
+  useCreateDeployment,
+  useListAccounts,
+  useGetOrchestratorSettings,
+} from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useHuggingFaceGgufFiles, isMmprojFile, isMainModelFile } from '@/hooks/useHuggingFaceGgufFiles';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
@@ -69,6 +73,196 @@ function extractQuant(filename: string | undefined): string | null {
 }
 
 const RECOMMENDED_QUANTS = new Set(['Q4_K_M', 'Q5_K_M', 'Q6_K']);
+
+// ---------------------------------------------------------------------------
+// Notebook managed-cell normalization
+//
+// The orchestrator injects three "managed" cells into a notebook at deploy
+// time (env vars, pip requirements, keep-alive loop). When a previously
+// rendered/deployed notebook is re-uploaded or re-submitted on redeploy, those
+// cells must be stripped so they are not duplicated. Managed cells are
+// identified by exact stable id, or by an exact reserved source marker for
+// legacy notebooks rendered before stable ids existed. Generic user cells
+// (e.g. a plain `!pip install ...`) are deliberately never treated as managed.
+// ---------------------------------------------------------------------------
+
+const NB_INJECTED_ENV_MARKER = '[orchestrator] Injected notebook environment with';
+const NB_INJECTED_REQS_MARKER = '[orchestrator] Injected notebook dependencies:';
+const NB_INJECTED_KEEPALIVE_MARKER =
+  '[orchestrator] Notebook execution finished. Entering keep-alive loop...';
+
+type ManagedCellKind = 'env' | 'reqs' | 'keepalive';
+
+// Single source of truth for identifying the three orchestrator-managed cells:
+// exact stable id (preferred) or exact reserved source marker (legacy cells
+// rendered before ids were stable). Both stripping and value extraction derive
+// from this, so generic user cells (e.g. a plain `!pip install ...`) are never
+// treated as managed.
+const NB_MANAGED_CELL_KINDS: ReadonlyArray<{
+  kind: ManagedCellKind;
+  id: string;
+  marker: string;
+}> = [
+  { kind: 'env', id: 'nb-injected-env-cell', marker: NB_INJECTED_ENV_MARKER },
+  { kind: 'reqs', id: 'nb-injected-reqs-cell', marker: NB_INJECTED_REQS_MARKER },
+  { kind: 'keepalive', id: 'nb-injected-keepalive-cell', marker: NB_INJECTED_KEEPALIVE_MARKER },
+];
+
+/** Reserved env keys managed by the orchestrator; never user-editable. */
+const RESERVED_ENV_KEYS = new Set(['WORKER_ID', 'DEPLOYMENT_ID', 'ORCHESTRATOR_URL']);
+
+/** Join a notebook cell's `source` (string or list-of-lines) into one string. */
+function sourceToString(source: unknown): string {
+  if (typeof source === 'string') return source;
+  if (Array.isArray(source)) return source.map((line) => String(line)).join('');
+  return '';
+}
+
+/** Which managed cell is this (by exact id or reserved marker), or null. */
+function managedNotebookCellKind(cell: unknown): ManagedCellKind | null {
+  if (!cell || typeof cell !== 'object') return null;
+  const c = cell as Record<string, unknown>;
+  const text = sourceToString(c.source);
+  for (const { kind, id, marker } of NB_MANAGED_CELL_KINDS) {
+    if (c.id === id || text.includes(marker)) return kind;
+  }
+  return null;
+}
+
+/** True when a cell is an orchestrator-managed injection cell. */
+function isManagedNotebookCell(cell: unknown): boolean {
+  return managedNotebookCellKind(cell) !== null;
+}
+
+/**
+ * Remove orchestrator-managed cells from a notebook without mutating the
+ * original or disturbing user cells/order. Returns a shallow-cloned notebook
+ * with a filtered cells array; non-notebook input is returned unchanged.
+ */
+function stripOrchestratorManagedCells(notebook: any): any {
+  if (!notebook || typeof notebook !== 'object' || !Array.isArray(notebook.cells)) {
+    return notebook;
+  }
+  return {
+    ...notebook,
+    cells: notebook.cells.filter((cell: unknown) => !isManagedNotebookCell(cell)),
+  };
+}
+
+/**
+ * Recover user env vars from a rendered notebook's injected env cell. Parses
+ * only the JSON literal between `env_config =` and `os.environ.update` (never
+ * evaluates code) and drops orchestrator-reserved keys. Returns {} when no
+ * managed env cell is present or parsing fails.
+ */
+function extractInjectedEnvVars(notebook: any): Record<string, string> {
+  if (!notebook || typeof notebook !== 'object' || !Array.isArray(notebook.cells)) {
+    return {};
+  }
+  for (const cell of notebook.cells) {
+    if (managedNotebookCellKind(cell) !== 'env') continue;
+    const c = cell as Record<string, unknown>;
+    const text = sourceToString(c.source);
+
+    const start = text.indexOf('env_config');
+    if (start === -1) continue;
+    const eq = text.indexOf('=', start);
+    if (eq === -1) continue;
+    const updateIdx = text.indexOf('os.environ.update');
+    if (updateIdx === -1 || updateIdx <= eq) continue;
+    const jsonText = text.slice(eq + 1, updateIdx).trim();
+    if (!jsonText) continue;
+
+    try {
+      const parsed = JSON.parse(jsonText);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!k || RESERVED_ENV_KEYS.has(k)) continue;
+        if (v === null || v === undefined) continue;
+        out[k] = typeof v === 'string' ? v : String(v);
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+/** Render an env-var record as KEY=VALUE lines for the textarea. */
+function envVarsToLines(env: Record<string, unknown> | undefined | null): string {
+  if (!env) return '';
+  return Object.entries(env)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+/**
+ * The exact command shape the orchestrator emits for managed requirements:
+ * `!pip install -q --no-warn-conflicts "pkg" "pkg==1.2.3"`. Only lines carrying
+ * this exact generated command are parsed, so an arbitrary user pip cell (even
+ * one using the same flags) is never mistaken for a managed requirements cell.
+ */
+const NB_INJECTED_REQS_COMMAND_PREFIX = '!pip install -q --no-warn-conflicts ';
+
+/**
+ * Extract the double-quoted requirement tokens from a single emitted command
+ * line using a small quoted-token scanner (never executes the line). Handles
+ * tokens containing spaces and version specifiers because the emitter wraps
+ * each token in double quotes. Backslash escapes inside quotes are honoured so
+ * a literal `\"` does not terminate a token early.
+ */
+function parseQuotedRequirementTokens(line: string): string[] {
+  const tokens: string[] = [];
+  let current: string | null = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '\\' && current !== null && i + 1 < line.length) {
+      current += line[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      if (current === null) {
+        current = '';
+      } else {
+        const token = current.trim();
+        if (token) tokens.push(token);
+        current = null;
+      }
+      continue;
+    }
+    if (current !== null) current += ch;
+  }
+  return tokens;
+}
+
+/**
+ * Recover managed requirements from a rendered notebook's injected reqs cell.
+ * Parses only the exact generated `!pip install -q --no-warn-conflicts ...`
+ * command (never evaluates code) and returns [] when no managed reqs cell is
+ * present or parsing yields nothing.
+ */
+function extractInjectedRequirements(notebook: any): string[] {
+  if (!notebook || typeof notebook !== 'object' || !Array.isArray(notebook.cells)) {
+    return [];
+  }
+  for (const cell of notebook.cells) {
+    if (managedNotebookCellKind(cell) !== 'reqs') continue;
+    const text = sourceToString((cell as Record<string, unknown>).source);
+
+    for (const rawLine of text.split('\n')) {
+      const line = rawLine.trim();
+      if (!line.startsWith(NB_INJECTED_REQS_COMMAND_PREFIX)) continue;
+      const tokens = parseQuotedRequirementTokens(
+        line.slice(NB_INJECTED_REQS_COMMAND_PREFIX.length),
+      );
+      if (tokens.length > 0) return tokens;
+    }
+  }
+  return [];
+}
 
 // ---------------------------------------------------------------------------
 // Model file combobox
@@ -393,10 +587,28 @@ type WorkloadTab = 'model' | 'script' | 'notebook';
 export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: DeployModalProps) {
   const { sessionLimitHours } = useSettings();
   const { data: accountsData } = useListAccounts();
+  const {
+    data: orchestratorSettings,
+    isSuccess: orchestratorSettingsLoaded,
+    isLoading: orchestratorSettingsLoading,
+  } = useGetOrchestratorSettings();
   const accounts = useMemo(() => {
     const list = accountsData?.accounts ?? [];
     return [...list].sort((a, b) => b.gpu_quota_remaining_seconds - a.gpu_quota_remaining_seconds);
   }, [accountsData]);
+
+  // Deployment default visibility comes from runtime settings. We deliberately
+  // do NOT fall back to `true` before the settings query resolves: submitting a
+  // premature `is_public: true` would force a public notebook even when the
+  // runtime default is private. `null` means "not resolved yet", in which case
+  // the payload omits `is_public` entirely and the backend applies its own
+  // runtime default. Read reactively so a late settings load still seeds the
+  // switch without clobbering an explicit user toggle.
+  const resolvedDefaultIsPublic: boolean | null = useMemo(() => {
+    if (!orchestratorSettingsLoaded) return null;
+    const v = (orchestratorSettings as any)?.deployment?.default_deployment_is_public;
+    return typeof v === 'boolean' ? v : true;
+  }, [orchestratorSettings, orchestratorSettingsLoaded]);
 
   const [selectedAccountId, setSelectedAccountId] = useState<string>(accountId || '');
   const [activeTab, setActiveTab] = useState<WorkloadTab>('model');
@@ -407,7 +619,6 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   const [modelFile, setModelFile] = useState('');
   const [mmprojFile, setMmprojFile] = useState('');
   const [modelName, setModelName] = useState('');
-  const [hours, setHours] = useState('1');
   const [llamaConfig, setLlamaConfig] = useState(DEFAULT_LLAMA_CONFIG);
 
   // Script Tab States
@@ -426,7 +637,9 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   // Execution & Hardware Settings
   const [enableGpu, setEnableGpu] = useState(true);
   const [isPersistent, setIsPersistent] = useState(false);
-  const [isPublic, setIsPublic] = useState(true);
+  // `null` = runtime default not resolved yet (new deployments). Explicit user
+  // toggles and redeploys always produce a boolean.
+  const [isPublic, setIsPublic] = useState<boolean | null>(resolvedDefaultIsPublic);
   const [keepAlive, setKeepAlive] = useState(false);
   const [rotationStrategy, setRotationStrategy] = useState<'drain' | 'stop_then_start'>('drain');
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -437,12 +650,16 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
   const isInitializedRef = useRef(false);
   const lastDeploymentIdRef = useRef<string | null>(null);
+  // Tracks whether the user explicitly toggled Public this modal session, so
+  // late-arriving settings never clobber an explicit choice.
+  const publicVisibilityTouchedRef = useRef(false);
 
   // Populate or reset state when modal opens
   useEffect(() => {
     if (!isOpen) {
       isInitializedRef.current = false;
       lastDeploymentIdRef.current = null;
+      publicVisibilityTouchedRef.current = false;
       return;
     }
 
@@ -486,8 +703,14 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         setNotebookFileName(spec.filename || 'notebook.ipynb');
         setNotebookName(initialDeployment.model_name || 'my-notebook-task');
         setNotebookRequirements((spec.requirements || []).join(', '));
-        const envStr = Object.entries(spec.env_vars || {}).map(([k, v]) => `${k}=${v}`).join('\n');
-        setNotebookEnvVars(envStr);
+        // Prefer the authoritative stored env_vars; fall back to recovering them
+        // from a previously rendered notebook's injected env cell.
+        const storedEnv = spec.env_vars;
+        const resolvedEnv =
+          storedEnv && typeof storedEnv === 'object' && !Array.isArray(storedEnv) && Object.keys(storedEnv).length > 0
+            ? storedEnv
+            : extractInjectedEnvVars(spec.notebook_json || spec.notebook);
+        setNotebookEnvVars(envVarsToLines(resolvedEnv));
       }
 
       setEnableGpu(initialDeployment.enable_gpu !== false);
@@ -495,11 +718,6 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       setIsPublic(initialDeployment.is_public !== false);
       setKeepAlive(!!initialDeployment.keep_alive);
       setRotationStrategy((initialDeployment.rotation_strategy as any) || 'drain');
-
-      const h = initialDeployment.quota_reserved_seconds
-        ? Math.max(0.1, initialDeployment.quota_reserved_seconds / 3600)
-        : 1;
-      setHours(String(h));
     } else {
       const preferred = accounts.find((a) => a.username === accountId);
       if (preferred && !isAccountAtCapacity(preferred)) {
@@ -525,12 +743,21 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       setNotebookEnvVars('');
       setEnableGpu(true);
       setIsPersistent(false);
-      setIsPublic(true);
+      setIsPublic(resolvedDefaultIsPublic);
       setKeepAlive(false);
       setRotationStrategy('drain');
-      setHours('1');
     }
-  }, [isOpen, initialDeployment, accountId]);
+  }, [isOpen, initialDeployment, accountId, resolvedDefaultIsPublic]);
+
+  // Seed Public from runtime settings when they arrive after the modal has
+  // already opened. Only applies to new deployments, and never clobbers an
+  // explicit user toggle.
+  useEffect(() => {
+    if (!isOpen || initialDeployment) return;
+    if (publicVisibilityTouchedRef.current) return;
+    if (resolvedDefaultIsPublic === null) return;
+    setIsPublic(resolvedDefaultIsPublic);
+  }, [isOpen, initialDeployment, resolvedDefaultIsPublic]);
 
   // Handle accounts loading asynchronously after modal opens, without resetting form state
   useEffect(() => {
@@ -550,7 +777,6 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
   const selectedAccount = accounts.find((a) => a.username === selectedAccountId) || accounts[0];
   const isSelectedAccountFull = Boolean(selectedAccount && isAccountAtCapacity(selectedAccount));
-  const remainingSeconds = selectedAccount?.gpu_quota_remaining_seconds || 0;
 
   useEffect(() => {
     if (activeTab !== 'model') return;
@@ -580,10 +806,6 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   const mmprojCandidates = useMemo(() => {
     return ggufFiles.filter((f) => isMmprojFile(f.path));
   }, [ggufFiles]);
-
-  const requestedSeconds = parseFloat(hours) * 3600;
-  const isOverQuota = enableGpu && remainingSeconds > 0 ? requestedSeconds > remainingSeconds : false;
-  const isWarnQuota = enableGpu && remainingSeconds > 0 ? requestedSeconds > remainingSeconds * 0.8 : false;
 
   const parseKeyValPairs = (text: string): Record<string, string> => {
     const res: Record<string, string> = {};
@@ -624,9 +846,23 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         try {
           const parsed = JSON.parse(content);
           if (!parsed.cells) throw new Error('Missing cells in notebook JSON');
-          setNotebookJson(parsed);
+
+          // Recover values previously injected by the orchestrator before the
+          // managed cells are stripped, so re-uploading a rendered/deployed
+          // notebook repopulates the editable env/requirements controls instead
+          // of silently dropping them. Both extractors only parse the exact
+          // generated cells and never execute notebook code.
+          const recoveredEnv = extractInjectedEnvVars(parsed);
+          const recoveredReqs = extractInjectedRequirements(parsed);
+
+          // Store a stripped base notebook (managed env/req/keepalive cells
+          // removed) so regeneration produces exactly one managed cell of each
+          // kind. User cells and their order are preserved.
+          setNotebookJson(stripOrchestratorManagedCells(parsed));
           setNotebookFileName(file.name);
           setNotebookName(file.name.replace('.ipynb', ''));
+          setNotebookEnvVars(Object.keys(recoveredEnv).length > 0 ? envVarsToLines(recoveredEnv) : '');
+          setNotebookRequirements(recoveredReqs.length > 0 ? recoveredReqs.join(', ') : '');
         } catch (err: any) {
           toast({
             variant: 'destructive',
@@ -650,16 +886,29 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
     const gpuSetting = activeTab === 'model' ? true : enableGpu;
 
+    // New deployments: while runtime settings are still loading (`isPublic`
+    // null) omit `is_public` so the backend applies its configured default
+    // instead of being forced public. Redeploys always preserve the existing
+    // deployment's visibility, independent of runtime settings. Any resolved or
+    // explicitly toggled value is sent as-is.
+    const isPublicPayload =
+      isPublic !== null
+        ? isPublic
+        : initialDeployment
+        ? initialDeployment.is_public !== false
+        : undefined;
+
     let payload: any = {
       account_id: targetAccId,
       workload_type: activeTab,
-      estimated_quota_hours: parseFloat(hours),
       enable_gpu: gpuSetting,
       is_persistent: isPersistent,
-      is_public: isPublic,
       keep_alive: keepAlive,
       rotation_strategy: rotationStrategy,
     };
+    if (isPublicPayload !== undefined) {
+      payload.is_public = isPublicPayload;
+    }
 
     if (activeTab === 'model') {
       if (!modelFile || !repo) return;
@@ -694,7 +943,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
         ...payload,
         model_name: notebookName || 'jupyter-notebook',
         workload_spec: {
-          notebook_json: notebookJson,
+          notebook_json: stripOrchestratorManagedCells(notebookJson),
           filename: notebookFileName || 'notebook.ipynb',
           requirements: reqs,
           env_vars: envVars,
@@ -1185,50 +1434,26 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                 <Label htmlFor="deploy-public" className="text-foreground text-xs font-medium flex items-center gap-1.5">
                   <Globe className="w-3.5 h-3.5 text-sky-400" />
                   Public Deployment
+                  {isPublic === null && orchestratorSettingsLoading && (
+                    <Loader2 className="w-3 h-3 animate-spin text-muted-foreground" />
+                  )}
                 </Label>
                 <p className="text-[10px] text-muted-foreground">
-                  Make the Kaggle notebook publicly visible (defaults to public).
+                  {isPublic === null && orchestratorSettingsLoading
+                    ? 'Loading default visibility...'
+                    : 'Make the Kaggle notebook publicly visible.'}
                 </p>
               </div>
               <Switch
                 id="deploy-public"
-                checked={isPublic}
-                onCheckedChange={setIsPublic}
+                checked={isPublic ?? false}
+                disabled={isPublic === null && orchestratorSettingsLoading}
+                onCheckedChange={(v) => {
+                  publicVisibilityTouchedRef.current = true;
+                  setIsPublic(v);
+                }}
               />
             </div>
-          </div>
-
-          {/* Quota & Hours */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <Label htmlFor="deploy-hours" className="text-foreground text-xs">Estimated Usage (Hours)</Label>
-              <span className="text-[10px] text-muted-foreground font-mono">
-                {enableGpu || activeTab === 'model'
-                  ? remainingSeconds > 0
-                    ? `${(remainingSeconds / 3600).toFixed(1)}h GPU quota remaining`
-                    : 'No GPU quota'
-                  : 'CPU Mode (Unlimited quota)'}
-              </span>
-            </div>
-            <Input
-              id="deploy-hours"
-              type="number"
-              step="0.1"
-              min="0.1"
-              value={hours}
-              onChange={(e) => setHours(e.target.value)}
-              className="bg-background font-mono text-xs border-border"
-            />
-            {isOverQuota && (
-              <p className="text-xs text-destructive-text flex items-center gap-1.5 mt-1" role="alert">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Exceeds remaining GPU quota
-              </p>
-            )}
-            {!isOverQuota && isWarnQuota && (
-              <p className="text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5 mt-1">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> Uses over 80% of remaining GPU quota
-              </p>
-            )}
           </div>
 
           {/* Form Actions */}

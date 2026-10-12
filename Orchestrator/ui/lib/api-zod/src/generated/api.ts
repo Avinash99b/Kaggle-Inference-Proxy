@@ -127,8 +127,6 @@ export const ListDeploymentsResponse = zod.object({
 /**
  * @summary Deploy a model to a Kaggle account
  */
-export const createDeploymentBodyIsPublicDefault = true;
-
 export const CreateDeploymentBody = zod.object({
   "account_id": zod.string(),
   "workload_type": zod.enum(['model', 'script', 'notebook']).optional(),
@@ -137,7 +135,6 @@ export const CreateDeploymentBody = zod.object({
   "model_file": zod.string().nullish(),
   "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
   "model_name": zod.string().nullish(),
-  "estimated_quota_hours": zod.number(),
   "config": zod.object({
   "enable_embeddings": zod.boolean().optional().describe('Launch llama-server with --embeddings to serve \/v1\/embeddings.'),
   "enable_mtp": zod.boolean().nullish().describe('Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null\/absent = disabled (no capability detection).\n'),
@@ -172,7 +169,7 @@ export const CreateDeploymentBody = zod.object({
   "enable_gpu": zod.boolean().optional(),
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
-  "is_public": zod.boolean().default(createDeploymentBodyIsPublicDefault).describe('Whether the Kaggle notebook is public'),
+  "is_public": zod.boolean().optional().describe('Whether the Kaggle notebook is public. Optional; when omitted the backend applies its runtime `default_deployment_is_public` setting (which may be false), so no schema default is declared here.\n'),
   "rotation_strategy": zod.enum(['drain', 'stop_then_start']).optional(),
   "rotation_threshold_minutes": zod.number().optional()
 })
@@ -252,6 +249,146 @@ export const DeleteDeploymentResponse = zod.object({
   "status": zod.string(),
   "deployment_id": zod.string().optional()
 })
+
+
+/**
+ * Returns the generated .ipynb notebook JSON for a deployment so it can be downloaded or re-uploaded. Relative to the /api base server.
+ * @summary Download the generated Kaggle notebook for a deployment
+ */
+export const DownloadDeploymentNotebookParams = zod.object({
+  "deploymentId": zod.coerce.string()
+})
+
+export const DownloadDeploymentNotebookResponse = zod.record(zod.string(), zod.unknown()).describe('The generated Kaggle notebook (.ipynb) as a JSON object. The media type contains \"+json\", so the runtime response parser (customFetch) resolves the body to a parsed notebook object rather than a raw string; the schema models that object shape (nbformat JSON) with arbitrary additional properties. Consumers that need the raw bytes (e.g. to download the file as a blob) must bypass this generated operation and request `responseType: \'blob\'` directly.\n')
+
+
+/**
+ * Requests a fixed number of deployments of the same workload, spreading them across available accounts until `count` deployments are created or capacity is exhausted. Returns immediately with a job that can be polled.
+ * @summary Deploy a workload across multiple Kaggle accounts
+ */
+export const bulkDeployBodyCountMax = 100;
+
+export const bulkDeployBodyWorkloadTypeDefault = `model`;
+
+export const BulkDeployBody = zod.object({
+  "count": zod.number().min(1).max(bulkDeployBodyCountMax).describe('Number of deployments to create (bounded 1-100).'),
+  "workload_type": zod.enum(['model', 'script', 'notebook']).default(bulkDeployBodyWorkloadTypeDefault),
+  "model_repo": zod.string().nullish(),
+  "model_file": zod.string().nullish(),
+  "model_name": zod.string().nullish(),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
+  "config": zod.object({
+  "enable_embeddings": zod.boolean().optional().describe('Launch llama-server with --embeddings to serve \/v1\/embeddings.'),
+  "enable_mtp": zod.boolean().nullish().describe('Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null\/absent = disabled (no capability detection).\n'),
+  "spec_draft_n_max": zod.number().nullish().describe('Maximum draft tokens for MTP speculative decoding (--spec-draft-n-max). Only valid when enable_mtp is true. Controls how many speculative tokens the draft model generates per generation step.\n'),
+  "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (maps to llama-server --mmproj).'),
+  "gpu": zod.object({
+  "split_mode": zod.enum(['none', 'layer', 'row']).optional().describe('llama-server --split-mode. none = single GPU; layer = split layers across GPUs; row = split rows (best decode TPS on dual-T4).\n'),
+  "tensor_split": zod.array(zod.number()).nullish().describe('Per-GPU split ratios (e.g. [0.5, 0.5]); null = auto (equal split).'),
+  "flash_attn": zod.boolean().optional().describe('Enable llama-server flash attention (--flash-attn on).'),
+  "n_ctx": zod.union([zod.number().describe('Context window size (--ctx-size), or \"max\" to start from vram_management.max_auto_n_ctx.'),zod.string().describe('Context window size (--ctx-size), or \"max\" to start from vram_management.max_auto_n_ctx.')]).optional().describe('Context window size (--ctx-size), or \"max\" to start from vram_management.max_auto_n_ctx.'),
+  "n_batch": zod.number().optional().describe('Logical batch size (--batch-size; 1024 measured best on dual-T4).'),
+  "n_ubatch": zod.number().optional().describe('Physical micro-batch size (--ubatch-size).'),
+  "n_threads": zod.number().optional().describe('CPU thread count (--threads; 0 = auto).'),
+  "n_gpu_layers": zod.number().optional().describe('Layers to offload to GPU (--n-gpu-layers; -1 = all).'),
+  "parallel": zod.number().optional().describe('Concurrent request slots (--parallel). The worker uses 1 for cancellation guarantees.'),
+  "cache_type_k": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('KV cache quantization for K tensors (--cache-type-k). null = disabled (FP16 default). \"q4_0\" recommended on Turing (T4) GPUs: only ~4% TPS drop versus FP16 while saving ~75% KV VRAM. Avoid \"q8_0\" on T4 (26% TPS penalty due to dequantization overhead on Turing CUDA cores).\n'),
+  "cache_type_v": zod.union([zod.literal('q8_0'),zod.literal('q4_0'),zod.literal(null)]).nullish().describe('KV cache quantization for V tensors (--cache-type-v). Should normally match cache_type_k. null = disabled (FP16 default).\n')
+}).optional().describe('llama-server GPU \/ context load settings (maps to CLI flags).'),
+  "vram_management": zod.object({
+  "headroom_fraction": zod.number().optional().describe('Fraction of VRAM kept as headroom (0.05 = 5%).'),
+  "min_n_ctx": zod.number().optional().describe('Floor for automatic context shrinking on OOM.'),
+  "oom_shrink_factor": zod.number().optional().describe('Factor to shrink n_ctx by on each OOM retry.'),
+  "max_oom_retries": zod.number().optional().describe('Max context-shrink retries before giving up.'),
+  "max_auto_n_ctx": zod.number().optional().describe('Cap for auto-selected context size.')
+}).optional().describe('VRAM \/ context-shrink safety knobs.'),
+  "default_generation": zod.object({
+  "temperature": zod.number().optional(),
+  "top_p": zod.number().optional(),
+  "max_tokens": zod.number().nullish()
+}).optional().describe('Default generation sampling settings.')
+}).optional().describe('Optional per-deployment worker settings for the native llama-server backend. Each section is merged key-by-key over the worker\'s DEFAULT_CONFIG at notebook run time (see the worker\'s load_or_create_config()), so only the keys you set here override the defaults. Sections mirror the worker\'s inference_server_config.json shape.\n'),
+  "workload_spec": zod.record(zod.string(), zod.unknown()).optional(),
+  "enable_gpu": zod.boolean().optional(),
+  "keep_alive": zod.boolean().optional(),
+  "is_persistent": zod.boolean().optional(),
+  "is_public": zod.boolean().optional().describe('Whether the Kaggle notebook is public. Optional; when omitted the backend applies its runtime `default_deployment_is_public` setting (which may be false), so no schema default is declared here.\n'),
+  "rotation_strategy": zod.enum(['drain', 'stop_then_start']).optional(),
+  "rotation_threshold_minutes": zod.number().optional()
+}).describe('Request to deploy the same workload across multiple Kaggle accounts. `count` is the exact number of deployments to attempt; capacity shortfalls are reported in the resulting job\'s `shortfall`.\n')
+
+export const BulkDeployResponse = zod.object({
+  "job_id": zod.string(),
+  "status": zod.enum(['queued', 'running', 'completed', 'partially_completed', 'failed']),
+  "requested": zod.number().describe('Number of deployments originally requested.'),
+  "created": zod.number().describe('Number of deployments successfully created.'),
+  "failed": zod.number().describe('Number of deployment attempts that failed.'),
+  "created_deployment_ids": zod.array(zod.string()),
+  "failures": zod.array(zod.object({
+  "account_id": zod.string(),
+  "error": zod.string()
+})),
+  "shortfall": zod.number().describe('requested - created; >0 when capacity ran out early.'),
+  "workload_type": zod.enum(['model', 'script', 'notebook']),
+  "created_at": zod.number(),
+  "shortfall_reason": zod.string().nullish(),
+  "error": zod.string().nullish(),
+  "started_at": zod.number().nullish(),
+  "finished_at": zod.number().nullish()
+})
+
+
+/**
+ * @summary Get the status of a bulk deployment job
+ */
+export const GetBulkDeployJobParams = zod.object({
+  "jobId": zod.coerce.string()
+})
+
+export const GetBulkDeployJobResponse = zod.object({
+  "job_id": zod.string(),
+  "status": zod.enum(['queued', 'running', 'completed', 'partially_completed', 'failed']),
+  "requested": zod.number().describe('Number of deployments originally requested.'),
+  "created": zod.number().describe('Number of deployments successfully created.'),
+  "failed": zod.number().describe('Number of deployment attempts that failed.'),
+  "created_deployment_ids": zod.array(zod.string()),
+  "failures": zod.array(zod.object({
+  "account_id": zod.string(),
+  "error": zod.string()
+})),
+  "shortfall": zod.number().describe('requested - created; >0 when capacity ran out early.'),
+  "workload_type": zod.enum(['model', 'script', 'notebook']),
+  "created_at": zod.number(),
+  "shortfall_reason": zod.string().nullish(),
+  "error": zod.string().nullish(),
+  "started_at": zod.number().nullish(),
+  "finished_at": zod.number().nullish()
+})
+
+
+/**
+ * Deletes each requested deployment from application memory and Kaggle, reporting the outcome for every entry individually. Valid `deployment_ids` entries are normalized (stripped) and deduplicated preserving first-occurrence order; a duplicate produces no second result. Invalid (non-string/empty) entries are reported with status `invalid` (and count toward `failed`) rather than aborting the request, so the response `results` cover every distinct or invalid operation.
+ * @summary Delete multiple deployments at once
+ */
+export const bulkDeleteBodyDeploymentIdsMax = 500;
+
+
+
+export const BulkDeleteBody = zod.object({
+  "deployment_ids": zod.array(zod.unknown()).min(1).max(bulkDeleteBodyDeploymentIdsMax).describe('Deployment ids to process. String ids are trimmed and deduplicated; non-string JSON values are accepted defensively and reported with per-entry status `invalid` instead of failing the whole request.\n')
+})
+
+export const BulkDeleteResponse = zod.object({
+  "requested": zod.number().describe('Number of reported operations after valid-id normalization and deduplication; equals `results.length` and `deleted + failed + not_found`. Duplicates never inflate it.\n'),
+  "deleted": zod.number().describe('Number of deployments successfully deleted.'),
+  "failed": zod.number().describe('Number of operations that failed, including `invalid` (non-string\/empty) entries.\n'),
+  "not_found": zod.number().describe('Number of requested ids that did not match a deployment.'),
+  "results": zod.array(zod.object({
+  "deployment_id": zod.string(),
+  "status": zod.enum(['deleted', 'not_found', 'failed', 'invalid']).describe('Outcome for this entry. `invalid` is emitted for invalid (non-string\/empty) entries and also counts toward `failed`.\n'),
+  "error": zod.string().nullish()
+})).describe('One result per distinct or invalid operation.')
+}).describe('Aggregate outcome of a bulk delete. `requested` is the number of reported operations after normalization\/dedup (i.e. the number of entries in `results`), so it can be smaller than the length of the input `deployment_ids` array when duplicates are supplied. It reconciles exactly: `requested == results.length == deleted + failed + not_found`.\n')
 
 
 /**

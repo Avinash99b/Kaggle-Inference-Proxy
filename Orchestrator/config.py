@@ -66,6 +66,12 @@ DEFAULT_ROTATION_THRESHOLD_MINUTES = 45.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 300.0
 ROTATION_LOCK_TTL_SECONDS = 1800
 
+# Upper bound for a caller-supplied rotation threshold. Rotation triggers when a
+# session's remaining lifetime drops to/below the threshold, so a threshold
+# larger than any real session lifetime is meaningless; the API rejects such
+# values up-front (400) instead of silently persisting them.
+MAX_ROTATION_THRESHOLD_MINUTES = 24 * 60.0  # 1440 minutes (24h)
+
 WORKLOAD_TYPE_MODEL = "model"
 WORKLOAD_TYPE_SCRIPT = "script"
 WORKLOAD_TYPE_NOTEBOOK = "notebook"
@@ -83,6 +89,28 @@ TERMINAL_DEPLOYMENT_STATUSES = frozenset({"stopped", "completed", "complete", "e
 # Default number of concurrent active deployments allowed per Kaggle account.
 # 1 preserves the historical single-deployment-per-account behavior.
 DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT = 1
+
+# Bounds for the bulk deployment / bulk delete APIs. All enforced server-side.
+MAX_BULK_DEPLOY_COUNT = 100
+MAX_BULK_DELETE_COUNT = 500
+
+# In-memory bulk-deployment job lifecycle. Jobs only need to survive a browser
+# refresh (not a process restart), so they live on the Orchestrator instance.
+JOB_STATUS_QUEUED = "queued"
+JOB_STATUS_RUNNING = "running"
+JOB_STATUS_COMPLETED = "completed"
+JOB_STATUS_PARTIALLY_COMPLETED = "partially_completed"
+JOB_STATUS_FAILED = "failed"
+# Statuses that mean a bulk job has stopped making progress.
+TERMINAL_BULK_JOB_STATUSES = frozenset({
+    JOB_STATUS_COMPLETED,
+    JOB_STATUS_PARTIALLY_COMPLETED,
+    JOB_STATUS_FAILED,
+})
+
+# Reason reported when a bulk job cannot create everything it was asked for.
+# Quota is deliberately NOT a reason: quota never filters or blocks deployments.
+BULK_SHORTFALL_REASON = "insufficient eligible account capacity"
 
 
 def is_active_deployment_status(status: Any) -> bool:

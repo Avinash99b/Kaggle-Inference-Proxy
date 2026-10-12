@@ -21,6 +21,10 @@ import type {
 
 import type {
   AccountsResponse,
+  BulkDeleteInput,
+  BulkDeleteResult,
+  BulkDeployInput,
+  BulkDeployJob,
   CreateOrchestratorSettingsAccount200,
   DeleteOrchestratorSettingsAccount200,
   DeleteResult,
@@ -28,6 +32,7 @@ import type {
   DeploymentInput,
   DeploymentResult,
   DeploymentsResponse,
+  DownloadDeploymentNotebook200,
   ErrorResponse,
   GetOrchestratorSettings200,
   GetProxySettings200,
@@ -746,6 +751,305 @@ export const useDeleteDeployment = <TError = ErrorType<ErrorResponse>,
         TContext
       > => {
       return useMutation(getDeleteDeploymentMutationOptions(options));
+    }
+
+export const getDownloadDeploymentNotebookUrl = (deploymentId: string,) => {
+
+
+
+
+  return `/api/deployments/${deploymentId}/notebook`
+}
+
+/**
+ * Returns the generated .ipynb notebook JSON for a deployment so it can be downloaded or re-uploaded. Relative to the /api base server.
+ * @summary Download the generated Kaggle notebook for a deployment
+ */
+export const downloadDeploymentNotebook = async (deploymentId: string, options?: RequestInit): Promise<DownloadDeploymentNotebook200> => {
+
+  return customFetch<DownloadDeploymentNotebook200>(getDownloadDeploymentNotebookUrl(deploymentId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getDownloadDeploymentNotebookQueryKey = (deploymentId: string,) => {
+    return [
+    `/api/deployments/${deploymentId}/notebook`
+    ] as const;
+    }
+
+
+export const getDownloadDeploymentNotebookQueryOptions = <TData = Awaited<ReturnType<typeof downloadDeploymentNotebook>>, TError = ErrorType<ErrorResponse>>(deploymentId: string, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadDeploymentNotebook>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getDownloadDeploymentNotebookQueryKey(deploymentId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof downloadDeploymentNotebook>>> = ({ signal }) => downloadDeploymentNotebook(deploymentId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: deploymentId !== null && deploymentId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof downloadDeploymentNotebook>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type DownloadDeploymentNotebookQueryResult = NonNullable<Awaited<ReturnType<typeof downloadDeploymentNotebook>>>
+export type DownloadDeploymentNotebookQueryError = ErrorType<ErrorResponse>
+
+
+/**
+ * @summary Download the generated Kaggle notebook for a deployment
+ */
+
+export function useDownloadDeploymentNotebook<TData = Awaited<ReturnType<typeof downloadDeploymentNotebook>>, TError = ErrorType<ErrorResponse>>(
+ deploymentId: string, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof downloadDeploymentNotebook>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getDownloadDeploymentNotebookQueryOptions(deploymentId,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getBulkDeployUrl = () => {
+
+
+
+
+  return `/api/bulk-deployments`
+}
+
+/**
+ * Requests a fixed number of deployments of the same workload, spreading them across available accounts until `count` deployments are created or capacity is exhausted. Returns immediately with a job that can be polled.
+ * @summary Deploy a workload across multiple Kaggle accounts
+ */
+export const bulkDeploy = async (bulkDeployInput: BulkDeployInput, options?: RequestInit): Promise<BulkDeployJob> => {
+
+  return customFetch<BulkDeployJob>(getBulkDeployUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(bulkDeployInput)
+  }
+);}
+
+
+
+
+
+export const getBulkDeployMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof bulkDeploy>>, TError,{data: BodyType<BulkDeployInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof bulkDeploy>>, TError,{data: BodyType<BulkDeployInput>}, TContext> => {
+
+const mutationKey = ['bulkDeploy'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof bulkDeploy>>, {data: BodyType<BulkDeployInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  bulkDeploy(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type BulkDeployMutationResult = NonNullable<Awaited<ReturnType<typeof bulkDeploy>>>
+    export type BulkDeployMutationBody = BodyType<BulkDeployInput>
+    export type BulkDeployMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Deploy a workload across multiple Kaggle accounts
+ */
+export const useBulkDeploy = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof bulkDeploy>>, TError,{data: BodyType<BulkDeployInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof bulkDeploy>>,
+        TError,
+        {data: BodyType<BulkDeployInput>},
+        TContext
+      > => {
+      return useMutation(getBulkDeployMutationOptions(options));
+    }
+
+export const getGetBulkDeployJobUrl = (jobId: string,) => {
+
+
+
+
+  return `/api/bulk-deployments/${jobId}`
+}
+
+/**
+ * @summary Get the status of a bulk deployment job
+ */
+export const getBulkDeployJob = async (jobId: string, options?: RequestInit): Promise<BulkDeployJob> => {
+
+  return customFetch<BulkDeployJob>(getGetBulkDeployJobUrl(jobId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getGetBulkDeployJobQueryKey = (jobId: string,) => {
+    return [
+    `/api/bulk-deployments/${jobId}`
+    ] as const;
+    }
+
+
+export const getGetBulkDeployJobQueryOptions = <TData = Awaited<ReturnType<typeof getBulkDeployJob>>, TError = ErrorType<ErrorResponse>>(jobId: string, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getBulkDeployJob>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetBulkDeployJobQueryKey(jobId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getBulkDeployJob>>> = ({ signal }) => getBulkDeployJob(jobId, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: jobId !== null && jobId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getBulkDeployJob>>, TError, TData> & { queryKey: QueryKey }
+}
+
+export type GetBulkDeployJobQueryResult = NonNullable<Awaited<ReturnType<typeof getBulkDeployJob>>>
+export type GetBulkDeployJobQueryError = ErrorType<ErrorResponse>
+
+
+/**
+ * @summary Get the status of a bulk deployment job
+ */
+
+export function useGetBulkDeployJob<TData = Awaited<ReturnType<typeof getBulkDeployJob>>, TError = ErrorType<ErrorResponse>>(
+ jobId: string, options?: { query?:UseQueryOptions<Awaited<ReturnType<typeof getBulkDeployJob>>, TError, TData>, request?: SecondParameter<typeof customFetch>}
+
+ ):  UseQueryResult<TData, TError> & { queryKey: QueryKey } {
+
+  const queryOptions = getGetBulkDeployJobQueryOptions(jobId,options)
+
+  const query = useQuery(queryOptions) as  UseQueryResult<TData, TError> & { queryKey: QueryKey };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export const getBulkDeleteUrl = () => {
+
+
+
+
+  return `/api/bulk-delete`
+}
+
+/**
+ * Deletes each requested deployment from application memory and Kaggle, reporting the outcome for every entry individually. Valid `deployment_ids` entries are normalized (stripped) and deduplicated preserving first-occurrence order; a duplicate produces no second result. Invalid (non-string/empty) entries are reported with status `invalid` (and count toward `failed`) rather than aborting the request, so the response `results` cover every distinct or invalid operation.
+ * @summary Delete multiple deployments at once
+ */
+export const bulkDelete = async (bulkDeleteInput: BulkDeleteInput, options?: RequestInit): Promise<BulkDeleteResult> => {
+
+  return customFetch<BulkDeleteResult>(getBulkDeleteUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(bulkDeleteInput)
+  }
+);}
+
+
+
+
+
+export const getBulkDeleteMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof bulkDelete>>, TError,{data: BodyType<BulkDeleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof bulkDelete>>, TError,{data: BodyType<BulkDeleteInput>}, TContext> => {
+
+const mutationKey = ['bulkDelete'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof bulkDelete>>, {data: BodyType<BulkDeleteInput>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  bulkDelete(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type BulkDeleteMutationResult = NonNullable<Awaited<ReturnType<typeof bulkDelete>>>
+    export type BulkDeleteMutationBody = BodyType<BulkDeleteInput>
+    export type BulkDeleteMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Delete multiple deployments at once
+ */
+export const useBulkDelete = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof bulkDelete>>, TError,{data: BodyType<BulkDeleteInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof bulkDelete>>,
+        TError,
+        {data: BodyType<BulkDeleteInput>},
+        TContext
+      > => {
+      return useMutation(getBulkDeleteMutationOptions(options));
     }
 
 export const getListModelFilesUrl = (params: ListModelFilesParams,) => {

@@ -72,6 +72,83 @@ def _read_optional_source(path: Path) -> Optional[str]:
         return None
 
 
+# --------------------------------------------------------------------------- #
+# Idempotent managed-cell detection for notebook redeploys
+# --------------------------------------------------------------------------- #
+#
+# NotebookWorkloadLauncher prepends an environment cell and (optionally) a
+# requirements cell, and appends a keep-alive cell. Because clients may upload
+# a previously *rendered/deployed* notebook (whose cells already contain these
+# managed cells), regeneration must strip any pre-existing managed cells before
+# merging fresh ones. Otherwise every redeploy duplicates them.
+#
+# Managed cells are identified by their exact stable cell id (preferred) or by
+# a reserved orchestrator source marker (legacy cells deployed before ids were
+# stable). These markers are exact and specific; a generic user cell such as a
+# plain ``!pip install ...`` is deliberately NOT treated as managed.
+
+NB_INJECTED_ENV_CELL_ID = "nb-injected-env-cell"
+NB_INJECTED_REQS_CELL_ID = "nb-injected-reqs-cell"
+NB_INJECTED_KEEPALIVE_CELL_ID = "nb-injected-keepalive-cell"
+
+NB_MANAGED_CELL_IDS = frozenset({
+    NB_INJECTED_ENV_CELL_ID,
+    NB_INJECTED_REQS_CELL_ID,
+    NB_INJECTED_KEEPALIVE_CELL_ID,
+})
+
+NB_INJECTED_ENV_MARKER = "[orchestrator] Injected notebook environment with"
+NB_INJECTED_REQS_MARKER = "[orchestrator] Injected notebook dependencies:"
+NB_INJECTED_KEEPALIVE_MARKER = (
+    "[orchestrator] Notebook execution finished. Entering keep-alive loop..."
+)
+
+NB_MANAGED_CELL_MARKERS = (
+    NB_INJECTED_ENV_MARKER,
+    NB_INJECTED_REQS_MARKER,
+    NB_INJECTED_KEEPALIVE_MARKER,
+)
+
+
+def _cell_source_text(cell: Any) -> str:
+    """Join a cell's ``source`` (str or list-of-lines) into a single string."""
+    if not isinstance(cell, dict):
+        return ""
+    source = cell.get("source")
+    if isinstance(source, str):
+        return source
+    if isinstance(source, (list, tuple)):
+        return "".join(str(line) for line in source)
+    return ""
+
+
+def is_managed_notebook_cell(cell: Any) -> bool:
+    """Return True when ``cell`` is an orchestrator-managed injection cell.
+
+    A cell is managed iff its ``id`` is one of the exact stable managed ids, or
+    its joined source contains one of the exact reserved orchestrator markers.
+    Non-dict entries are never managed.
+    """
+    if not isinstance(cell, dict):
+        return False
+    if cell.get("id") in NB_MANAGED_CELL_IDS:
+        return True
+    source_text = _cell_source_text(cell)
+    return any(marker in source_text for marker in NB_MANAGED_CELL_MARKERS)
+
+
+def strip_managed_notebook_cells(cells: Any) -> List[Any]:
+    """Remove pre-existing orchestrator-managed injection cells.
+
+    Preserves every user cell unchanged and in order, including non-dict and
+    otherwise malformed entries (never silently drops user data). Returns a new
+    list; the input list is not mutated.
+    """
+    if not isinstance(cells, (list, tuple)):
+        return []
+    return [cell for cell in cells if not is_managed_notebook_cell(cell)]
+
+
 def validate_script_source(script_source: str) -> str:
     """Validates python script source code syntax and formatting."""
     if not script_source or not isinstance(script_source, str) or not script_source.strip():
@@ -535,8 +612,12 @@ class NotebookWorkloadLauncher(BaseWorkloadLauncher):
                     "source": _lines_with_newlines(pip_code),
                 })
 
-        # Merge cells: prefix + original notebook cells
-        original_cells = list(notebook_data.get("cells", []))
+        # Merge cells: prefix + original notebook cells. Strip any
+        # previously-injected managed cells first so redeploys of an
+        # already-rendered notebook stay idempotent (exactly one managed cell
+        # of each kind). User cells are preserved unchanged and in order, and
+        # the caller's notebook_data is never mutated.
+        original_cells = strip_managed_notebook_cells(notebook_data.get("cells", []))
         merged_cells = injected_prefix_cells + original_cells
 
         # Append keep-alive cell if requested

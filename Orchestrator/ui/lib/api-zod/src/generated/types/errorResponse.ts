@@ -6,6 +6,11 @@
  * OpenAPI spec version: 0.1.0
  */
 
+/**
+ * Error payload. Mirrors FastAPI's default `HTTPException` body, which is `{"detail": ...}` (the orchestrator never emits a top-level `error` field), so `detail` is the canonical field. Additional properties are allowed so proxy/OpenAI-compatible error bodies can also be represented.
+ */
 export interface ErrorResponse {
-  error: string;
-}
+  /** Human-readable error message (string for standard FastAPI HTTPExceptions). Typed as string; the orchestrator raises string details throughout. */
+  detail: string;
+  [key: string]: unknown;
+ }

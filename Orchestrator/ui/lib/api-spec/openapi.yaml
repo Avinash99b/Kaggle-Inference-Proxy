@@ -173,6 +173,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: >
+            Internal error during deployment (e.g. a notebook upload failure on
+            the target Kaggle account).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '502':
           description: Orchestrator unreachable
           content:
@@ -280,6 +288,165 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /deployments/{deploymentId}/notebook:
+    get:
+      operationId: downloadDeploymentNotebook
+      tags:
+      - deployments
+      summary: Download the generated Kaggle notebook for a deployment
+      description: >
+        Returns the generated .ipynb notebook JSON for a deployment so it can be
+        downloaded or re-uploaded. Relative to the /api base server.
+      parameters:
+      - name: deploymentId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deployment notebook (.ipynb) file
+          content:
+            application/x-ipynb+json:
+              schema:
+                type: object
+                additionalProperties: true
+                description: >
+                  The generated Kaggle notebook (.ipynb) as a JSON object. The
+                  media type contains "+json", so the runtime response parser
+                  (customFetch) resolves the body to a parsed notebook object
+                  rather than a raw string; the schema models that object shape
+                  (nbformat JSON) with arbitrary additional properties. Consumers
+                  that need the raw bytes (e.g. to download the file as a blob)
+                  must bypass this generated operation and request
+                  `responseType: 'blob'` directly.
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Deployment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /bulk-deployments:
+    post:
+      operationId: bulkDeploy
+      tags:
+      - deployments
+      summary: Deploy a workload across multiple Kaggle accounts
+      description: >
+        Requests a fixed number of deployments of the same workload, spreading
+        them across available accounts until `count` deployments are created or
+        capacity is exhausted. Returns immediately with a job that can be polled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkDeployInput'
+      responses:
+        '202':
+          description: Bulk deployment job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkDeployJob'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: >
+            Internal error preparing the bulk deployment job. Note that
+            per-account/target failures after the job has been accepted are not
+            reported here: they surface via the polled job's `status`, `error`,
+            `failures` and `shortfall` fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /bulk-deployments/{jobId}:
+    get:
+      operationId: getBulkDeployJob
+      tags:
+      - deployments
+      summary: Get the status of a bulk deployment job
+      parameters:
+      - name: jobId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Bulk deployment job status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkDeployJob'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Bulk deployment job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /bulk-delete:
+    post:
+      operationId: bulkDelete
+      tags:
+      - deployments
+      summary: Delete multiple deployments at once
+      description: >
+        Deletes each requested deployment from application memory and Kaggle,
+        reporting the outcome for every entry individually. Valid
+        `deployment_ids` entries are normalized (stripped) and deduplicated
+        preserving first-occurrence order; a duplicate produces no second
+        result. Invalid (non-string/empty) entries are reported with status
+        `invalid` (and count toward `failed`) rather than aborting the request,
+        so the response `results` cover every distinct or invalid operation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkDeleteInput'
+      responses:
+        '200':
+          description: Per-deployment deletion results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkDeleteResult'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /models/list-files:
     get:
       operationId: listModelFiles
@@ -326,8 +493,8 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
-        '502':
-          description: Orchestrator unreachable
+        '401':
+          description: Unauthorized
           content:
             application/json:
               schema:
@@ -351,8 +518,14 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
-        '502':
-          description: Orchestrator unreachable
+        '400':
+          description: Invalid settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
           content:
             application/json:
               schema:
@@ -378,8 +551,8 @@ paths:
                       additionalProperties: true
                 required:
                 - accounts
-        '502':
-          description: Orchestrator unreachable
+        '401':
+          description: Unauthorized
           content:
             application/json:
               schema:
@@ -405,6 +578,12 @@ paths:
                 additionalProperties: true
         '400':
           description: Invalid account data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
           content:
             application/json:
               schema:
@@ -441,6 +620,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     delete:
       operationId: deleteOrchestratorSettingsAccount
       tags:
@@ -466,6 +651,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /settings/proxy:
     get:
       operationId: getProxySettings
@@ -480,6 +671,12 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '502':
           description: Proxy unreachable
           content:
@@ -505,6 +702,18 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
+        '400':
+          description: Invalid settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '502':
           description: Proxy unreachable
           content:
@@ -522,11 +731,21 @@ components:
       - status
     ErrorResponse:
       type: object
+      description: >
+        Error payload. Mirrors FastAPI's default `HTTPException` body, which is
+        `{"detail": ...}` (the orchestrator never emits a top-level `error`
+        field), so `detail` is the canonical field. Additional properties are
+        allowed so proxy/OpenAI-compatible error bodies can also be represented.
       properties:
-        error:
+        detail:
+          description: >
+            Human-readable error message (string for standard FastAPI
+            HTTPExceptions). Typed as string; the orchestrator raises string
+            details throughout.
           type: string
       required:
-      - error
+      - detail
+      additionalProperties: true
     OrchestratorSettingsInput:
       type: object
       properties:
@@ -937,8 +1156,6 @@ components:
           type:
           - string
           - 'null'
-        estimated_quota_hours:
-          type: number
         config:
           $ref: '#/components/schemas/DeploymentConfig'
         enable_gpu:
@@ -949,8 +1166,10 @@ components:
           type: boolean
         is_public:
           type: boolean
-          default: true
-          description: Whether the Kaggle notebook is public
+          description: >
+            Whether the Kaggle notebook is public. Optional; when omitted the
+            backend applies its runtime `default_deployment_is_public` setting
+            (which may be false), so no schema default is declared here.
         rotation_strategy:
           type: string
           enum:
@@ -960,7 +1179,6 @@ components:
           type: number
       required:
       - account_id
-      - estimated_quota_hours
     DeploymentResult:
       type: object
       properties:
@@ -1019,3 +1237,216 @@ components:
       required:
       - repo
       - files
+    BulkDeployInput:
+      type: object
+      description: >
+        Request to deploy the same workload across multiple Kaggle accounts.
+        `count` is the exact number of deployments to attempt; capacity
+        shortfalls are reported in the resulting job's `shortfall`.
+      properties:
+        count:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Number of deployments to create (bounded 1-100).
+        workload_type:
+          type: string
+          enum:
+          - model
+          - script
+          - notebook
+          default: model
+        model_repo:
+          type:
+          - string
+          - 'null'
+        model_file:
+          type:
+          - string
+          - 'null'
+        model_name:
+          type:
+          - string
+          - 'null'
+        mmproj_file:
+          type:
+          - string
+          - 'null'
+          description: Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+        config:
+          $ref: '#/components/schemas/DeploymentConfig'
+        workload_spec:
+          type: object
+          additionalProperties: true
+        enable_gpu:
+          type: boolean
+        keep_alive:
+          type: boolean
+        is_persistent:
+          type: boolean
+        is_public:
+          type: boolean
+          description: >
+            Whether the Kaggle notebook is public. Optional; when omitted the
+            backend applies its runtime `default_deployment_is_public` setting
+            (which may be false), so no schema default is declared here.
+        rotation_strategy:
+          type: string
+          enum:
+          - drain
+          - stop_then_start
+        rotation_threshold_minutes:
+          type: number
+      required:
+      - count
+    BulkDeployFailure:
+      type: object
+      properties:
+        account_id:
+          type: string
+        error:
+          type: string
+      required:
+      - account_id
+      - error
+    BulkDeployJob:
+      type: object
+      properties:
+        job_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - queued
+          - running
+          - completed
+          - partially_completed
+          - failed
+        requested:
+          type: integer
+          description: Number of deployments originally requested.
+        created:
+          type: integer
+          description: Number of deployments successfully created.
+        failed:
+          type: integer
+          description: Number of deployment attempts that failed.
+        created_deployment_ids:
+          type: array
+          items:
+            type: string
+        failures:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkDeployFailure'
+        shortfall:
+          type: integer
+          description: requested - created; >0 when capacity ran out early.
+        workload_type:
+          type: string
+          enum:
+          - model
+          - script
+          - notebook
+        created_at:
+          type: number
+        shortfall_reason:
+          type:
+          - string
+          - 'null'
+        error:
+          type:
+          - string
+          - 'null'
+        started_at:
+          type:
+          - number
+          - 'null'
+        finished_at:
+          type:
+          - number
+          - 'null'
+      required:
+      - job_id
+      - status
+      - requested
+      - created
+      - failed
+      - created_deployment_ids
+      - failures
+      - shortfall
+      - workload_type
+      - created_at
+    BulkDeleteInput:
+      type: object
+      properties:
+        deployment_ids:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: >
+            Deployment ids to process. String ids are trimmed and deduplicated;
+            non-string JSON values are accepted defensively and reported with
+            per-entry status `invalid` instead of failing the whole request.
+          items: {}
+      required:
+      - deployment_ids
+    BulkDeleteItemResult:
+      type: object
+      properties:
+        deployment_id:
+          type: string
+        status:
+          type: string
+          enum:
+          - deleted
+          - not_found
+          - failed
+          - invalid
+          description: >
+            Outcome for this entry. `invalid` is emitted for invalid
+            (non-string/empty) entries and also counts toward `failed`.
+        error:
+          type:
+          - string
+          - 'null'
+      required:
+      - deployment_id
+      - status
+    BulkDeleteResult:
+      type: object
+      description: >
+        Aggregate outcome of a bulk delete. `requested` is the number of
+        reported operations after normalization/dedup (i.e. the number of
+        entries in `results`), so it can be smaller than the length of the input
+        `deployment_ids` array when duplicates are supplied. It reconciles
+        exactly: `requested == results.length == deleted + failed + not_found`.
+      properties:
+        requested:
+          type: integer
+          description: >
+            Number of reported operations after valid-id normalization and
+            deduplication; equals `results.length` and
+            `deleted + failed + not_found`. Duplicates never inflate it.
+        deleted:
+          type: integer
+          description: Number of deployments successfully deleted.
+        failed:
+          type: integer
+          description: >
+            Number of operations that failed, including `invalid`
+            (non-string/empty) entries.
+        not_found:
+          type: integer
+          description: Number of requested ids that did not match a deployment.
+        results:
+          type: array
+          description: One result per distinct or invalid operation.
+          items:
+            $ref: '#/components/schemas/BulkDeleteItemResult'
+      required:
+      - requested
+      - deleted
+      - failed
+      - not_found
+      - results

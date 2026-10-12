@@ -9,9 +9,14 @@ export interface HealthStatus {
   status: string;
 }
 
+/**
+ * Error payload. Mirrors FastAPI's default `HTTPException` body, which is `{"detail": ...}` (the orchestrator never emits a top-level `error` field), so `detail` is the canonical field. Additional properties are allowed so proxy/OpenAI-compatible error bodies can also be represented.
+ */
 export interface ErrorResponse {
-  error: string;
-}
+  /** Human-readable error message (string for standard FastAPI HTTPExceptions). Typed as string; the orchestrator raises string details throughout. */
+  detail: string;
+  [key: string]: unknown;
+ }
 
 export interface OrchestratorSettingsInput {
   /**
@@ -337,12 +342,11 @@ export interface DeploymentInput {
   mmproj_file?: string | null;
   /** @nullable */
   model_name?: string | null;
-  estimated_quota_hours: number;
   config?: DeploymentConfig;
   enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
-  /** Whether the Kaggle notebook is public */
+  /** Whether the Kaggle notebook is public. Optional; when omitted the backend applies its runtime `default_deployment_is_public` setting (which may be false), so no schema default is declared here. */
   is_public?: boolean;
   rotation_strategy?: DeploymentInputRotationStrategy;
   rotation_threshold_minutes?: number;
@@ -376,6 +380,154 @@ export interface ModelFilesResponse {
   files: string[];
 }
 
+export type BulkDeployInputWorkloadType = typeof BulkDeployInputWorkloadType[keyof typeof BulkDeployInputWorkloadType];
+
+
+export const BulkDeployInputWorkloadType = {
+  model: 'model',
+  script: 'script',
+  notebook: 'notebook',
+} as const;
+
+export type BulkDeployInputWorkloadSpec = { [key: string]: unknown };
+
+export type BulkDeployInputRotationStrategy = typeof BulkDeployInputRotationStrategy[keyof typeof BulkDeployInputRotationStrategy];
+
+
+export const BulkDeployInputRotationStrategy = {
+  drain: 'drain',
+  stop_then_start: 'stop_then_start',
+} as const;
+
+/**
+ * Request to deploy the same workload across multiple Kaggle accounts. `count` is the exact number of deployments to attempt; capacity shortfalls are reported in the resulting job's `shortfall`.
+ */
+export interface BulkDeployInput {
+  /**
+     * Number of deployments to create (bounded 1-100).
+     * @minimum 1
+     * @maximum 100
+     */
+  count: number;
+  workload_type?: BulkDeployInputWorkloadType;
+  /** @nullable */
+  model_repo?: string | null;
+  /** @nullable */
+  model_file?: string | null;
+  /** @nullable */
+  model_name?: string | null;
+  /**
+     * Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).
+     * @nullable
+     */
+  mmproj_file?: string | null;
+  config?: DeploymentConfig;
+  workload_spec?: BulkDeployInputWorkloadSpec;
+  enable_gpu?: boolean;
+  keep_alive?: boolean;
+  is_persistent?: boolean;
+  /** Whether the Kaggle notebook is public. Optional; when omitted the backend applies its runtime `default_deployment_is_public` setting (which may be false), so no schema default is declared here. */
+  is_public?: boolean;
+  rotation_strategy?: BulkDeployInputRotationStrategy;
+  rotation_threshold_minutes?: number;
+}
+
+export interface BulkDeployFailure {
+  account_id: string;
+  error: string;
+}
+
+export type BulkDeployJobStatus = typeof BulkDeployJobStatus[keyof typeof BulkDeployJobStatus];
+
+
+export const BulkDeployJobStatus = {
+  queued: 'queued',
+  running: 'running',
+  completed: 'completed',
+  partially_completed: 'partially_completed',
+  failed: 'failed',
+} as const;
+
+export type BulkDeployJobWorkloadType = typeof BulkDeployJobWorkloadType[keyof typeof BulkDeployJobWorkloadType];
+
+
+export const BulkDeployJobWorkloadType = {
+  model: 'model',
+  script: 'script',
+  notebook: 'notebook',
+} as const;
+
+export interface BulkDeployJob {
+  job_id: string;
+  status: BulkDeployJobStatus;
+  /** Number of deployments originally requested. */
+  requested: number;
+  /** Number of deployments successfully created. */
+  created: number;
+  /** Number of deployment attempts that failed. */
+  failed: number;
+  created_deployment_ids: string[];
+  failures: BulkDeployFailure[];
+  /** requested - created; >0 when capacity ran out early. */
+  shortfall: number;
+  workload_type: BulkDeployJobWorkloadType;
+  created_at: number;
+  /** @nullable */
+  shortfall_reason?: string | null;
+  /** @nullable */
+  error?: string | null;
+  /** @nullable */
+  started_at?: number | null;
+  /** @nullable */
+  finished_at?: number | null;
+}
+
+export interface BulkDeleteInput {
+  /**
+     * Deployment ids to process. String ids are trimmed and deduplicated; non-string JSON values are accepted defensively and reported with per-entry status `invalid` instead of failing the whole request.
+     * @minItems 1
+     * @maxItems 500
+     */
+  deployment_ids: unknown[];
+}
+
+/**
+ * Outcome for this entry. `invalid` is emitted for invalid (non-string/empty) entries and also counts toward `failed`.
+ */
+export type BulkDeleteItemResultStatus = typeof BulkDeleteItemResultStatus[keyof typeof BulkDeleteItemResultStatus];
+
+
+export const BulkDeleteItemResultStatus = {
+  deleted: 'deleted',
+  not_found: 'not_found',
+  failed: 'failed',
+  invalid: 'invalid',
+} as const;
+
+export interface BulkDeleteItemResult {
+  deployment_id: string;
+  /** Outcome for this entry. `invalid` is emitted for invalid (non-string/empty) entries and also counts toward `failed`. */
+  status: BulkDeleteItemResultStatus;
+  /** @nullable */
+  error?: string | null;
+}
+
+/**
+ * Aggregate outcome of a bulk delete. `requested` is the number of reported operations after normalization/dedup (i.e. the number of entries in `results`), so it can be smaller than the length of the input `deployment_ids` array when duplicates are supplied. It reconciles exactly: `requested == results.length == deleted + failed + not_found`.
+ */
+export interface BulkDeleteResult {
+  /** Number of reported operations after valid-id normalization and deduplication; equals `results.length` and `deleted + failed + not_found`. Duplicates never inflate it. */
+  requested: number;
+  /** Number of deployments successfully deleted. */
+  deleted: number;
+  /** Number of operations that failed, including `invalid` (non-string/empty) entries. */
+  failed: number;
+  /** Number of requested ids that did not match a deployment. */
+  not_found: number;
+  /** One result per distinct or invalid operation. */
+  results: BulkDeleteItemResult[];
+}
+
 export type ListDeploymentsParams = {
 /**
  * 1-based page number.
@@ -393,6 +545,11 @@ page_size?: number;
  */
 status?: string;
 };
+
+/**
+ * The generated Kaggle notebook (.ipynb) as a JSON object. The media type contains "+json", so the runtime response parser (customFetch) resolves the body to a parsed notebook object rather than a raw string; the schema models that object shape (nbformat JSON) with arbitrary additional properties. Consumers that need the raw bytes (e.g. to download the file as a blob) must bypass this generated operation and request `responseType: 'blob'` directly.
+ */
+export type DownloadDeploymentNotebook200 = { [key: string]: unknown };
 
 export type ListModelFilesParams = {
 /**

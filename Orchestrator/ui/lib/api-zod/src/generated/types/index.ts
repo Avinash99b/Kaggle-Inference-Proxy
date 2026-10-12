@@ -8,6 +8,18 @@
 
 export * from './account';
 export * from './accountsResponse';
+export * from './bulkDeleteInput';
+export * from './bulkDeleteItemResult';
+export * from './bulkDeleteItemResultStatus';
+export * from './bulkDeleteResult';
+export * from './bulkDeployFailure';
+export * from './bulkDeployInput';
+export * from './bulkDeployInputRotationStrategy';
+export * from './bulkDeployInputWorkloadSpec';
+export * from './bulkDeployInputWorkloadType';
+export * from './bulkDeployJob';
+export * from './bulkDeployJobStatus';
+export * from './bulkDeployJobWorkloadType';
 export * from './createOrchestratorSettingsAccount200';
 export * from './deleteOrchestratorSettingsAccount200';
 export * from './deleteResult';
@@ -31,6 +43,7 @@ export * from './deploymentsResponseStatusCounts';
 export * from './deploymentStatus';
 export * from './deploymentWorkloadSpec';
 export * from './deploymentWorkloadType';
+export * from './downloadDeploymentNotebook200';
 export * from './errorResponse';
 export * from './getOrchestratorSettings200';
 export * from './getProxySettings200';

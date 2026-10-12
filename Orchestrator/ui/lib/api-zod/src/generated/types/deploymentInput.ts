@@ -25,12 +25,11 @@ export interface DeploymentInput {
   mmproj_file?: string | null;
   /** @nullable */
   model_name?: string | null;
-  estimated_quota_hours: number;
   config?: DeploymentConfig;
   enable_gpu?: boolean;
   keep_alive?: boolean;
   is_persistent?: boolean;
-  /** Whether the Kaggle notebook is public */
+  /** Whether the Kaggle notebook is public. Optional; when omitted the backend applies its runtime `default_deployment_is_public` setting (which may be false), so no schema default is declared here. */
   is_public?: boolean;
   rotation_strategy?: DeploymentInputRotationStrategy;
   rotation_threshold_minutes?: number;

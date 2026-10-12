@@ -1,15 +1,21 @@
-import { useState, useMemo, useEffect } from 'react';
-import { useListDeployments, useStopDeployment, useDeleteDeployment, getDeployment, customFetch } from '@workspace/api-client-react';
+import { useState, useMemo, useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useListDeployments, useStopDeployment, useDeleteDeployment, useBulkDelete, getDeployment, customFetch } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
+import { useBulkDeployJob } from '@/hooks/useBulkDeployJob';
+import { downloadDeploymentNotebook } from '@/lib/notebookDownload';
 import { StatusBadge, ALL_STATUSES } from './StatusBadge';
 import { DeployModal } from './DeployModal';
 import { ConfirmDialog } from './ConfirmDialog';
 import { QueryErrorState } from './QueryErrorState';
+import { DeploymentDetailDialog } from './DeploymentDetailDialog';
+import { BulkDeployDialog } from './BulkDeployDialog';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2, Copy, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2, Copy, ChevronLeft, ChevronRight, Download, Info, Rocket, X, AlertCircle } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -19,7 +25,7 @@ import {
   CardDescription,
 } from '@/components/ui/card';
 import { cn } from '@/lib/utils';
-import { getListDeploymentsQueryKey } from '@workspace/api-client-react';
+import { getListDeploymentsQueryKey, getGetBulkDeployJobQueryKey } from '@workspace/api-client-react';
 
 const FILTER_COLORS: Record<string, string> = {
   all:       'border-border text-foreground bg-muted/40 hover:bg-muted',
@@ -44,6 +50,17 @@ const ACTIVE_FILTER_COLORS: Record<string, string> = {
 type FilterKey = 'all' | (typeof ALL_STATUSES)[number];
 
 const THREE_MINUTES_MS = 3 * 60 * 1000;
+
+const TERMINAL_BULK_STATUSES = new Set(['completed', 'partially_completed', 'failed']);
+
+/** Human label + classes for each server-side bulk deploy job status. */
+const BULK_JOB_STATUS_META: Record<string, { label: string; className: string }> = {
+  queued: { label: 'Queued', className: 'bg-blue-500/10 text-blue-400 border-blue-500/30' },
+  running: { label: 'Running', className: 'bg-amber-500/10 text-amber-400 border-amber-500/30' },
+  completed: { label: 'Completed', className: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' },
+  partially_completed: { label: 'Partially completed', className: 'bg-amber-500/10 text-amber-400 border-amber-500/30' },
+  failed: { label: 'Failed', className: 'bg-destructive/10 text-destructive-text border-destructive/30' },
+};
 
 /** A deployment is visible by default if it's running OR was created within the last 3 minutes. */
 function isDefaultVisible(dep: { notebook_status?: string | null; status?: string | null; created_at: number }): boolean {
@@ -71,14 +88,42 @@ export function DeploymentsTab() {
   });
   const stopDeployment = useStopDeployment();
   const deleteDeployment = useDeleteDeployment();
-  const { invalidateAll, invalidateDeployments } = useQueryInvalidation();
+  const bulkDelete = useBulkDelete();
+  const { invalidateAll, invalidateDeployments, invalidateAccounts } = useQueryInvalidation();
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [showAll, setShowAll] = useState(false);
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
   const [redeployLoadingId, setRedeployLoadingId] = useState<string | null>(null);
   const [lockingId, setLockingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Deployment | null>(null);
   const [stopTarget, setStopTarget] = useState<Deployment | null>(null);
+
+  // Per-card download / detail affordances.
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
+
+  // Bulk deploy dialog + server-owned job polling (restored across refreshes by
+  // `useBulkDeployJob`, which persists only the job id in localStorage).
+  const [bulkDeployOpen, setBulkDeployOpen] = useState(false);
+  const {
+    jobId: bulkJobId,
+    job: bulkJob,
+    isLoading: bulkJobLoading,
+    isFetching: bulkJobFetching,
+    error: bulkJobError,
+    isActive: bulkJobIsActive,
+    startJob: startBulkJob,
+    clearJob: clearBulkJob,
+  } = useBulkDeployJob();
+
+  // Bulk selection is keyed by deployment id -> display name so the human name
+  // survives page/filter changes, and ids are inherently deduped by the Map.
+  const [selected, setSelected] = useState<Map<string, string>>(() => new Map());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+
+  // Guard so the terminal result is toasted/invalidated exactly once per job.
+  const notifiedJobRef = useRef<string | null>(null);
 
   // Reset to the first page whenever the status filter changes so we never
   // request a page that no longer exists.
@@ -173,6 +218,153 @@ export function DeploymentsTab() {
 
   const isDeleting = deleteDeployment.isPending;
 
+  // ------------------------------------------------------------------ #
+  // Per-row notebook download
+  // ------------------------------------------------------------------ #
+  const handleDownload = async (dep: Deployment) => {
+    setDownloadingId(dep.deployment_id);
+    try {
+      await downloadDeploymentNotebook(dep);
+      toast({ title: 'Notebook downloaded', description: 'The generated .ipynb was saved.' });
+    } catch (err) {
+      // 401/403/404/empty-file all surface as a toast; the page keeps working.
+      const status = (err as { status?: number })?.status;
+      toast({
+        variant: 'destructive',
+        title: status === 404 ? 'Notebook not available' : 'Download failed',
+        description:
+          status === 401 || status === 403
+            ? 'Your session is no longer authorized. Please log in again.'
+            : status === 404
+            ? 'This deployment has no generated notebook (it may have been deleted).'
+            : (err as Error)?.message || 'Could not download the notebook.',
+      });
+    } finally {
+      setDownloadingId((current) => (current === dep.deployment_id ? null : current));
+    }
+  };
+
+  // ------------------------------------------------------------------ #
+  // Bulk deploy job
+  // ------------------------------------------------------------------ #
+  // Invalidate + toast exactly once when the job first reaches a terminal
+  // state. The ref prevents repeated toasts on every 5s re-render.
+  useEffect(() => {
+    if (!bulkJobId || !bulkJob) return;
+    const status = bulkJob.status;
+    if (!TERMINAL_BULK_STATUSES.has(status)) return;
+    const signature = `${bulkJobId}:${status}`;
+    if (notifiedJobRef.current === signature) return;
+    notifiedJobRef.current = signature;
+
+    invalidateDeployments();
+    invalidateAccounts();
+
+    const created = bulkJob.created ?? 0;
+    const requested = bulkJob.requested ?? 0;
+    const shortfall = bulkJob.shortfall ?? 0;
+    if (status === 'completed') {
+      toast({
+        title: 'Bulk deploy completed',
+        description: `${created}/${requested} deployment(s) created.`,
+      });
+    } else if (status === 'partially_completed') {
+      toast({
+        variant: 'destructive',
+        title: 'Bulk deploy partially completed',
+        description:
+          `${created}/${requested} created` +
+          (shortfall > 0 ? `, ${shortfall} short` : '') +
+          (bulkJob.shortfall_reason ? ` — ${bulkJob.shortfall_reason}` : ''),
+      });
+    } else {
+      toast({
+        variant: 'destructive',
+        title: 'Bulk deploy failed',
+        description: bulkJob.error || 'The bulk deployment job did not create any deployments.',
+      });
+    }
+  }, [bulkJobId, bulkJob?.status]);
+
+  const handleBulkJobRetry = () => {
+    if (!bulkJobId) return;
+    queryClient.invalidateQueries({ queryKey: getGetBulkDeployJobQueryKey(bulkJobId) });
+  };
+
+  const handleBulkJobDismiss = () => {
+    notifiedJobRef.current = null;
+    clearBulkJob();
+  };
+
+  // ------------------------------------------------------------------ #
+  // Bulk selection + delete
+  // ------------------------------------------------------------------ #
+  const toggleSelected = (id: string, name: string) => {
+    setSelected((prev) => {
+      const next = new Map(prev);
+      if (next.has(id)) next.delete(id);
+      else next.set(id, name);
+      return next;
+    });
+  };
+
+  const handleBulkDeleteConfirm = () => {
+    const ids = Array.from(selected.keys());
+    if (ids.length === 0) return;
+    bulkDelete.mutate(
+      { data: { deployment_ids: ids } },
+      {
+        onSuccess: (result) => {
+          const deleted = result.deleted ?? 0;
+          const failedResults = (result.results ?? []).filter((r) => r.status !== 'deleted');
+          // Requirement: clear the selection once at least one delete succeeded.
+          if (deleted > 0) {
+            setSelected(new Map());
+            setBulkDeleteOpen(false);
+            invalidateDeployments();
+            invalidateAccounts();
+          }
+
+          if (deleted > 0 && failedResults.length === 0) {
+            toast({
+              title: `Deleted ${deleted} deployment${deleted !== 1 ? 's' : ''}`,
+            });
+          } else if (deleted > 0) {
+            const summary = failedResults
+              .slice(0, 8)
+              .map((r) => `${r.deployment_id}: ${r.status}`)
+              .join(', ');
+            toast({
+              variant: 'destructive',
+              title: `Deleted ${deleted} of ${result.requested}`,
+              description:
+                `${failedResults.length} could not be deleted — ${summary}` +
+                (failedResults.length > 8 ? '…' : ''),
+            });
+          } else {
+            // Zero deleted: keep the selection so the user can retry.
+            toast({
+              variant: 'destructive',
+              title: 'No deployments were deleted',
+              description:
+                (result.not_found ?? 0) > 0
+                  ? `${result.not_found} deployment(s) were not found. Selection preserved so you can retry.`
+                  : 'The request did not delete any deployments. Selection preserved so you can retry.',
+            });
+          }
+        },
+        onError: (error) => {
+          // Preserve the selection so the user can retry after a transport error.
+          toast({
+            variant: 'destructive',
+            title: 'Bulk delete failed',
+            description: (error as Error)?.message || 'The bulk delete request failed. Selection was preserved.',
+          });
+        },
+      },
+    );
+  };
+
   // Server returns only this page's lightweight, already-filtered records,
   // newest-first. Keep a defensive client sort so ties/clock skew stay stable.
   const pageDeployments = useMemo(
@@ -213,6 +405,30 @@ export function DeploymentsTab() {
 
   const hiddenCount = pageDeployments.length - visibleDeployments.length;
 
+  // NOTE: "all" intentionally means all *currently visible* cards on the
+  // current server-side page after the active status filter and showAll hiding,
+  // NOT all pages/global rows. It uses `visibleDeployments` exactly.
+  const allVisibleSelected =
+    visibleDeployments.length > 0 &&
+    visibleDeployments.every((dep) => selected.has(dep.deployment_id));
+  const someVisibleSelected =
+    !allVisibleSelected && visibleDeployments.some((dep) => selected.has(dep.deployment_id));
+
+  const toggleSelectAllVisible = (checked: boolean) => {
+    setSelected((prev) => {
+      const next = new Map(prev);
+      if (checked) {
+        for (const dep of visibleDeployments) {
+          next.set(dep.deployment_id, dep.model_name || dep.deployment_id);
+        }
+      } else {
+        // Remove only ids visible right now; prior-page selections are kept.
+        for (const dep of visibleDeployments) next.delete(dep.deployment_id);
+      }
+      return next;
+    });
+  };
+
   const goToPage = (next: number) => {
     const clamped = Math.min(Math.max(1, next), Math.max(1, totalPages));
     setPage(clamped);
@@ -221,12 +437,54 @@ export function DeploymentsTab() {
   return (
     <div className="space-y-4 animate-in fade-in duration-500">
       {/* Header */}
-      <div className="flex justify-between items-center">
+      <div className="flex flex-wrap justify-between items-start gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-foreground">Active Deployments</h2>
           <p className="text-sm text-muted-foreground">Monitor and manage your running model instances.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <label
+            htmlFor="select-all-deployments"
+            className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none h-8 px-2 rounded-md hover:text-foreground"
+          >
+            <Checkbox
+              id="select-all-deployments"
+              checked={allVisibleSelected ? true : someVisibleSelected ? 'indeterminate' : false}
+              onCheckedChange={(checked) => toggleSelectAllVisible(checked === true)}
+              disabled={visibleDeployments.length === 0}
+              aria-label="Select all deployments visible on this page"
+              data-testid="checkbox-select-all-deployments"
+            />
+            Select all
+          </label>
+          <span
+            className="text-xs font-mono text-muted-foreground px-1"
+            data-testid="text-selected-count"
+            aria-live="polite"
+          >
+            {selected.size} selected
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setBulkDeleteOpen(true)}
+            disabled={selected.size === 0}
+            className="gap-1.5 border-destructive/40 text-destructive-text hover:bg-destructive/10 hover:text-destructive-text"
+            data-testid="button-bulk-delete"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Delete selected
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setBulkDeployOpen(true)}
+            className="gap-1.5 h-8 px-2.5 text-xs border border-border/60"
+            data-testid="button-bulk-deploy"
+          >
+            <Rocket className="w-3.5 h-3.5" />
+            Bulk deploy
+          </Button>
           <Button
             variant={showAll ? 'secondary' : 'ghost'}
             size="sm"
@@ -254,6 +512,119 @@ export function DeploymentsTab() {
           </Button>
         </div>
       </div>
+
+      {/* Bulk deploy job progress / result panel. Kept visible until dismissed
+          so the outcome survives the 5s list refetches. */}
+      {bulkJobId && (
+        <div
+          className="rounded-lg border border-border/60 bg-card/60 p-3 space-y-2"
+          data-testid="panel-bulk-deploy-job"
+        >
+          {bulkJobError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
+              <span className="text-xs text-destructive-text flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                Could not load bulk deploy job {bulkJobId.slice(0, 8)}: {(bulkJobError as Error)?.message || 'unknown error'}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button variant="outline" size="sm" className="h-7 text-xs" onClick={handleBulkJobRetry} disabled={bulkJobFetching}>
+                  <RefreshCw className={cn('w-3.5 h-3.5 mr-1.5', bulkJobFetching && 'animate-spin')} />
+                  Retry
+                </Button>
+                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={handleBulkJobDismiss} data-testid="button-dismiss-bulk-job">
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {bulkJobIsActive && <Loader2 className="w-4 h-4 animate-spin text-primary shrink-0" />}
+                  <span className="text-xs font-medium text-foreground truncate">
+                    Bulk deploy
+                  </span>
+                  {bulkJob && (
+                    <span
+                      className={cn(
+                        'inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border',
+                        (BULK_JOB_STATUS_META[bulkJob.status] ?? BULK_JOB_STATUS_META.running).className,
+                      )}
+                      data-testid="text-bulk-job-status"
+                    >
+                      {(BULK_JOB_STATUS_META[bulkJob.status] ?? BULK_JOB_STATUS_META.running).label}
+                    </span>
+                  )}
+                  <span className="text-[10px] font-mono text-muted-foreground truncate">
+                    job {bulkJobId.slice(0, 8)}
+                  </span>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs gap-1"
+                  onClick={handleBulkJobDismiss}
+                  aria-label="Dismiss bulk deploy job panel"
+                  data-testid="button-dismiss-bulk-job"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  {bulkJobIsActive ? 'Dismiss' : 'Close'}
+                </Button>
+              </div>
+
+              {bulkJobLoading && !bulkJob ? (
+                <p className="text-xs text-muted-foreground">Loading job status…</p>
+              ) : bulkJob ? (
+                <div className="space-y-1.5">
+                  <p className="text-xs text-muted-foreground" aria-live="polite">
+                    {bulkJob.created}/{bulkJob.requested} created
+                    {bulkJob.failed > 0 ? ` · ${bulkJob.failed} account attempt(s) failed` : ''}
+                    {bulkJob.shortfall > 0 ? ` · ${bulkJob.shortfall} short` : ''}
+                  </p>
+                  <div
+                    className="h-1.5 w-full rounded-full bg-muted overflow-hidden"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={bulkJob.requested > 0 ? bulkJob.requested : 100}
+                    aria-valuenow={bulkJob.created}
+                    aria-label={`Bulk deploy progress: ${bulkJob.created} of ${bulkJob.requested} deployment(s) created`}
+                  >
+                    <div
+                      className={cn(
+                        'h-full rounded-full transition-all duration-300',
+                        bulkJob.status === 'failed'
+                          ? 'bg-destructive'
+                          : bulkJob.status === 'partially_completed'
+                          ? 'bg-amber-500'
+                          : 'bg-primary',
+                      )}
+                      style={{
+                        width: `${
+                          bulkJob.requested > 0
+                            ? Math.min(100, Math.round((bulkJob.created / bulkJob.requested) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  {bulkJob.shortfall > 0 && bulkJob.shortfall_reason && (
+                    <p className="text-[11px] text-amber-400">{bulkJob.shortfall_reason}</p>
+                  )}
+                  {bulkJob.error && (
+                    <p className="text-[11px] text-destructive-text">{bulkJob.error}</p>
+                  )}
+                  {bulkJob.failures && bulkJob.failures.length > 0 && (
+                    <p className="text-[11px] text-destructive-text font-mono truncate">
+                      {bulkJob.failures.slice(0, 3).map((f) => `${f.account_id}: ${f.error}`).join(' · ')}
+                      {bulkJob.failures.length > 3 ? ` · +${bulkJob.failures.length - 3} more` : ''}
+                    </p>
+                  )}
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Filter chips — only render once data has loaded */}
       {!isLoading && overallTotal > 0 && (
@@ -356,6 +727,8 @@ export function DeploymentsTab() {
             const notebookStatus: string = dep.notebook_status ?? dep.status ?? 'unknown';
             const isRunning = notebookStatus === 'running';
             const isPending = stopDeployment.isPending && stopDeployment.variables?.deploymentId === dep.deployment_id;
+            const isSelected = selected.has(dep.deployment_id);
+            const isDownloading = downloadingId === dep.deployment_id;
 
             return (
               <Card
@@ -371,6 +744,20 @@ export function DeploymentsTab() {
                 <CardHeader className="pb-3">
                   <div className="flex justify-between items-start mb-1">
                     <div className="flex items-center gap-2">
+                      <span
+                        className="flex items-center"
+                        onClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
+                        <Checkbox
+                          checked={isSelected}
+                          onCheckedChange={() =>
+                            toggleSelected(dep.deployment_id, dep.model_name || dep.deployment_id)
+                          }
+                          aria-label={`Select deployment ${dep.model_name || dep.deployment_id}`}
+                          data-testid={`checkbox-deployment-${dep.deployment_id}`}
+                        />
+                      </span>
                       <StatusBadge status={notebookStatus} />
                       <Button
                         variant="ghost"
@@ -476,14 +863,6 @@ export function DeploymentsTab() {
                         </span>
                       </div>
                     )}
-                    {dep.quota_reserved_seconds != null && (
-                      <div className="flex justify-between items-center text-xs">
-                        <span className="text-muted-foreground">Reserved</span>
-                        <span className="font-mono text-foreground font-medium">
-                          {(dep.quota_reserved_seconds / 3600).toFixed(1)}h
-                        </span>
-                      </div>
-                    )}
                     {(dep.config as any)?.gpu && (
                       <div className="flex justify-between items-center text-xs">
                         <span className="text-muted-foreground">Split</span>
@@ -539,6 +918,33 @@ export function DeploymentsTab() {
                   ) : (
                     <div className="flex-1" />
                   )}
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-shrink-0 border-border/50"
+                    onClick={() => setDetailId(dep.deployment_id)}
+                    aria-label={`View details for ${dep.model_name || dep.deployment_id}`}
+                    data-testid={`button-details-${dep.deployment_id}`}
+                  >
+                    <Info className="w-3 h-3 mr-1.5" />
+                    Details
+                  </Button>
+
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-shrink-0 border-border/50"
+                    onClick={() => handleDownload(dep)}
+                    disabled={isDownloading}
+                    aria-label={`Download notebook for ${dep.model_name || dep.deployment_id}`}
+                    data-testid={`button-download-${dep.deployment_id}`}
+                  >
+                    {isDownloading
+                      ? <Loader2 className="w-3 h-3 mr-1.5 animate-spin" />
+                      : <Download className="w-3 h-3 mr-1.5" />}
+                    Download
+                  </Button>
 
                   <Button
                     variant="outline"
@@ -628,6 +1034,18 @@ export function DeploymentsTab() {
         initialDeployment={redeployTarget}
       />
 
+      <BulkDeployDialog
+        open={bulkDeployOpen}
+        onOpenChange={setBulkDeployOpen}
+        onJobStarted={startBulkJob}
+      />
+
+      <DeploymentDetailDialog
+        deploymentId={detailId}
+        open={!!detailId}
+        onOpenChange={(open) => { if (!open) setDetailId(null); }}
+      />
+
       <ConfirmDialog
         open={!!stopTarget}
         onOpenChange={(open) => { if (!open) setStopTarget(null); }}
@@ -662,6 +1080,35 @@ export function DeploymentsTab() {
         confirmTestId="button-confirm-delete"
         loading={isDeleting}
         onConfirm={() => { if (deleteTarget) handleDelete(deleteTarget); }}
+      />
+    <ConfirmDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => setBulkDeleteOpen(open)}
+        title={`Delete ${selected.size} deployment${selected.size !== 1 ? 's' : ''}?`}
+        description={
+          <>
+            <span className="block">
+              This removes {selected.size} deployment{selected.size !== 1 ? 's' : ''} from the
+              deployment list and deletes their Kaggle notebooks. This action cannot be undone.
+              If a Kaggle notebook still exists after the delete, reconciliation will rediscover
+              and re-add it.
+            </span>
+            <span className="mt-2 block max-h-48 overflow-y-auto rounded-sm border border-border/50 bg-background/50 divide-y divide-border/40">
+              {Array.from(selected.entries())
+                .sort((a, b) => a[1].localeCompare(b[1]))
+                .map(([id, name]) => (
+                  <span key={id} className="flex items-center justify-between gap-3 px-2 py-1">
+                    <span className="text-xs text-foreground truncate">{name}</span>
+                    <span className="text-[10px] font-mono text-muted-foreground shrink-0">{id}</span>
+                  </span>
+                ))}
+            </span>
+          </>
+        }
+        confirmLabel={`Delete ${selected.size}`}
+        confirmTestId="button-confirm-bulk-delete"
+        loading={bulkDelete.isPending}
+        onConfirm={handleBulkDeleteConfirm}
       />
     </div>
   );

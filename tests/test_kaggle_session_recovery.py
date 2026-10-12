@@ -259,7 +259,11 @@ class TestKaggleSessionRecovery(unittest.TestCase):
         self.assertIn("user2", result["succeeded"])
 
     def test_9_create_deployment_succeeds_even_with_zero_quota(self):
-        """Test 9: create_deployment succeeds even when account quota is 0 (quota never blocks)."""
+        """Test 9: create_deployment succeeds even when account quota is 0.
+
+        Quota is never reserved or used as a gate: new records always carry
+        quota_reserved_seconds == 0, and a zero-quota account is NOT blocked.
+        """
         orch.accounts["user1"] = self.account_zero_quota
         self.account_zero_quota.gpu_quota_remaining_seconds = 0
         self.account_zero_quota.deployment = None
@@ -281,7 +285,10 @@ class TestKaggleSessionRecovery(unittest.TestCase):
 
             self.assertIsNotNone(dep)
             self.assertEqual(dep.account_id, "user1")
-            self.assertEqual(dep.quota_reserved_seconds, 3 * 3600)
+            # Estimated usage was removed: no quota is reserved, ever.
+            self.assertEqual(dep.quota_reserved_seconds, 0)
+            # Low/zero remaining quota must never block a deployment.
+            self.assertEqual(self.account_zero_quota.gpu_quota_remaining_seconds, 0)
             mock_upload.assert_called_once()
 
     def test_10_failover_candidate_accounts_not_blocked_by_quota(self):

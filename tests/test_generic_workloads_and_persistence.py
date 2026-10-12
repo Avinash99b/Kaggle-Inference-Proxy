@@ -259,6 +259,237 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
         self.assertNotIn("Entering keep-alive loop...", full_text)
 
 
+    def test_notebook_redeploy_is_idempotent(self):
+        """Regenerating from an already-rendered notebook keeps one managed cell each."""
+        user_cell = {
+            "cell_type": "code",
+            "source": ["print('Hello from user cell')\n"],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        user_nb = {
+            "cells": [user_cell],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        dep = DeploymentState(
+            deployment_id="dep-nb-idem",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={
+                "notebook_json": user_nb,
+                "requirements": ["scipy"],
+                "env_vars": {"EXPERIMENT": "exp1"},
+            },
+            keep_alive=False,
+        )
+
+        rendered = self.generator.generate(dep, self.config)
+        # Redeploy the rendered notebook with a fresh/updated env var.
+        dep2 = DeploymentState(
+            deployment_id="dep-nb-idem",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={
+                "notebook_json": rendered,
+                "requirements": ["scipy"],
+                "env_vars": {"EXPERIMENT": "exp2"},
+            },
+            keep_alive=False,
+        )
+        regenerated = self.generator.generate(dep2, self.config)
+
+        ids = [c.get("id") for c in regenerated["cells"] if isinstance(c, dict)]
+        self.assertEqual(ids.count("nb-injected-env-cell"), 1)
+        self.assertEqual(ids.count("nb-injected-reqs-cell"), 1)
+        self.assertEqual(ids.count("nb-injected-keepalive-cell"), 0)
+
+        full_text = "\n".join("".join(c["source"]) for c in regenerated["cells"])
+        # User cell preserved exactly once.
+        self.assertEqual(full_text.count("Hello from user cell"), 1)
+        # Fresh env var present, stale managed env cell gone.
+        self.assertIn('"EXPERIMENT": "exp2"', full_text)
+        self.assertNotIn('"EXPERIMENT": "exp1"', full_text)
+        # Requirements cell appears once.
+        self.assertEqual(
+            full_text.count('!pip install -q --no-warn-conflicts "scipy"'), 1
+        )
+
+    def test_notebook_redeploy_keepalive_exactly_once(self):
+        user_nb = {
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "source": ["print('keepalive user cell')\n"],
+                    "metadata": {},
+                    "outputs": [],
+                    "execution_count": None,
+                }
+            ],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        dep = DeploymentState(
+            deployment_id="dep-nb-ka",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={"notebook_json": user_nb},
+            keep_alive=True,
+        )
+        rendered = self.generator.generate(dep, self.config)
+        dep2 = DeploymentState(
+            deployment_id="dep-nb-ka",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={"notebook_json": rendered},
+            keep_alive=True,
+        )
+        regenerated = self.generator.generate(dep2, self.config)
+        ids = [c.get("id") for c in regenerated["cells"] if isinstance(c, dict)]
+        self.assertEqual(ids.count("nb-injected-keepalive-cell"), 1)
+        full_text = "\n".join("".join(c["source"]) for c in regenerated["cells"])
+        self.assertEqual(full_text.count("Entering keep-alive loop..."), 1)
+        self.assertEqual(full_text.count("keepalive user cell"), 1)
+
+    def test_legacy_marker_cells_are_stripped(self):
+        """Cells without managed ids but carrying exact markers are stripped."""
+        legacy_env = {
+            "cell_type": "code",
+            "source": [
+                "import os\n",
+                "print('[orchestrator] Injected notebook environment with 3 variables.')\n",
+            ],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        legacy_reqs = {
+            "cell_type": "code",
+            "source": [
+                '!pip install -q --no-warn-conflicts "scipy"\n',
+                "print('[orchestrator] Injected notebook dependencies: []')\n",
+            ],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        legacy_keepalive = {
+            "cell_type": "code",
+            # String source form (not a list) must also be detected.
+            "source": (
+                "import time\n"
+                "print('[orchestrator] Notebook execution finished. Entering keep-alive loop...')\n"
+            ),
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        user_cell = {
+            "cell_type": "code",
+            "source": ["print('legacy user cell')\n"],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        nb = {
+            "cells": [legacy_env, legacy_reqs, user_cell, legacy_keepalive],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        dep = DeploymentState(
+            deployment_id="dep-nb-legacy",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={"notebook_json": nb, "requirements": ["scipy"]},
+            keep_alive=True,
+        )
+        out = self.generator.generate(dep, self.config)
+        ids = [c.get("id") for c in out["cells"] if isinstance(c, dict)]
+        self.assertEqual(ids.count("nb-injected-env-cell"), 1)
+        self.assertEqual(ids.count("nb-injected-reqs-cell"), 1)
+        self.assertEqual(ids.count("nb-injected-keepalive-cell"), 1)
+        full_text = "\n".join("".join(c["source"]) for c in out["cells"])
+        self.assertEqual(full_text.count("legacy user cell"), 1)
+        # No orphan legacy managed cells remain (each marker appears once, from
+        # the freshly injected cell only).
+        self.assertEqual(
+            full_text.count("[orchestrator] Injected notebook environment with"), 1
+        )
+        self.assertEqual(
+            full_text.count("[orchestrator] Injected notebook dependencies:"), 1
+        )
+        self.assertEqual(
+            full_text.count(
+                "[orchestrator] Notebook execution finished. Entering keep-alive loop..."
+            ),
+            1,
+        )
+
+    def test_generic_user_pip_cell_survives(self):
+        """A plain user pip-install cell is NOT treated as managed."""
+        pip_cell = {
+            "cell_type": "code",
+            "source": ["!pip install requests\n"],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        nb = {
+            "cells": [pip_cell],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        dep = DeploymentState(
+            deployment_id="dep-nb-pip",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={"notebook_json": nb},
+            keep_alive=False,
+        )
+        out = self.generator.generate(dep, self.config)
+        full_text = "\n".join("".join(c["source"]) for c in out["cells"])
+        self.assertEqual(full_text.count("!pip install requests"), 1)
+
+    def test_strip_managed_cells_handles_str_and_list_sources_immutably(self):
+        from Orchestrator.deployment import strip_managed_notebook_cells
+
+        managed = {
+            "cell_type": "code",
+            "id": "nb-injected-env-cell",
+            "source": "print('x')\n",
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        user = {
+            "cell_type": "code",
+            "source": ["print('user')\n"],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        marker_only = {
+            "cell_type": "code",
+            "source": ["print('[orchestrator] Injected notebook dependencies: []')\n"],
+            "metadata": {},
+            "outputs": [],
+            "execution_count": None,
+        }
+        # Include a malformed non-dict entry; it must be preserved.
+        cells = [managed, user, marker_only, "not-a-dict"]
+        original = list(cells)
+
+        result = strip_managed_notebook_cells(cells)
+        self.assertEqual(result, [user, "not-a-dict"])
+        self.assertEqual(cells, original)  # input list untouched
+        # Non-list input yields an empty list rather than raising.
+        self.assertEqual(strip_managed_notebook_cells(None), [])
+
     def test_live_quota_view_and_redis_save(self):
         """Verify api.quota_view parsing and Redis saving with time.time()."""
         from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager

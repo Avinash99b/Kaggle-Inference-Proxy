@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import logging
-import math
 import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -177,20 +176,22 @@ class SessionRotationCoordinator:
         exclude_deployment_ids: Optional[Set[str]] = None,
     ) -> Optional[AccountState]:
         """
-        Selects the optimal target account for replacement session.
-        Prefers accounts with the highest remaining quota, valid API token,
-        and sufficient capacity under max_deployments_per_account.
+        Selects the optimal target account for a replacement session.
+
+        Candidate eligibility is based ONLY on a valid API token, the account
+        being enabled, and having capacity under max_deployments_per_account.
+        GPU quota NEVER excludes an account (quota must not block deployments);
+        it is used purely as the descending sort key. ``estimated_hours`` is
+        accepted for backwards Python-call compatibility and ignored.
         """
         excluded = set(excluded_account_ids or [])
-        quota_needed = estimated_hours * 3600
 
-        # Candidate pool: accounts with API tokens, sufficient quota (if GPU enabled), not excluded, and with capacity
+        # Candidate pool: accounts with API tokens, enabled, not excluded, and with capacity.
         candidates = [
             acc for acc in orchestrator.accounts.values()
             if acc.username not in excluded
             and acc.kaggle_api_token
             and getattr(acc, "enabled", True)
-            and (not enable_gpu or acc.gpu_quota_remaining_seconds >= quota_needed)
             and orchestrator.account_has_capacity(acc.username, exclude_deployment_ids=exclude_deployment_ids)
         ]
 
@@ -204,13 +205,12 @@ class SessionRotationCoordinator:
                 if (
                     curr_acc.kaggle_api_token
                     and getattr(curr_acc, "enabled", True)
-                    and (not enable_gpu or curr_acc.gpu_quota_remaining_seconds >= quota_needed)
                     and orchestrator.account_has_capacity(current_account_id, exclude_deployment_ids=exclude_deployment_ids)
                 ):
                     return curr_acc
             return None
 
-        # Sort by remaining GPU quota descending
+        # Sort by remaining GPU quota descending (quota orders, never filters).
         candidates.sort(key=lambda a: a.gpu_quota_remaining_seconds, reverse=True)
         return candidates[0]
 
@@ -291,7 +291,6 @@ class SessionRotationCoordinator:
             orchestrator=orchestrator,
             current_account_id=deployment.username,
             excluded_account_ids=failed_accounts,
-            estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
             enable_gpu=is_gpu,
             exclude_deployment_ids=exclude_dep_ids,
         )
@@ -302,7 +301,6 @@ class SessionRotationCoordinator:
                 orchestrator=orchestrator,
                 current_account_id=deployment.username,
                 excluded_account_ids=set(deployment.failed_account_ids or []),
-                estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
                 enable_gpu=is_gpu,
                 exclude_deployment_ids=exclude_dep_ids,
             )
@@ -319,7 +317,7 @@ class SessionRotationCoordinator:
                 await orchestrator.websocket.broadcast({
                     "event": "persistent_rotation_failed",
                     "deployment_id": deployment_id,
-                    "error": "No available accounts with sufficient GPU quota",
+                    "error": "No enabled account with credentials and available deployment capacity",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
             else:
@@ -352,7 +350,6 @@ class SessionRotationCoordinator:
                 model_file=deployment.model_file,
                 model_name=deployment.model_name,
                 mmproj_file=deployment.mmproj_file,
-                estimated_hours=max(1, math.ceil((deployment.quota_reserved_seconds or 3600) / 3600)),
                 config=deployment.config,
                 enable_gpu=getattr(deployment, "enable_gpu", True),
                 keep_alive=getattr(deployment, "keep_alive", False),

@@ -24,7 +24,7 @@ import urllib.parse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security.utils import get_authorization_scheme_param
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -40,6 +40,7 @@ try:
         WS_CLOSE_POLICY_VIOLATION,
         is_active_deployment_status,
         is_deployment_kill_protected,
+        MAX_BULK_DELETE_COUNT,
     )
     from Orchestrator.worker_pool import Orchestrator
     from Orchestrator.accounts import account_to_safe_dict, mask_secret
@@ -48,6 +49,7 @@ except (ImportError, ValueError):
         WS_CLOSE_POLICY_VIOLATION,
         is_active_deployment_status,
         is_deployment_kill_protected,
+        MAX_BULK_DELETE_COUNT,
     )
     from worker_pool import Orchestrator  # type: ignore
     from accounts import account_to_safe_dict, mask_secret  # type: ignore
@@ -531,7 +533,6 @@ async def deploy(body: dict):
         model_file = body.get("model_file")
         mmproj_file = body.get("mmproj_file") or (body.get("config", {}) or {}).get("mmproj_file")
         model_name = body.get("model_name")
-        estimated_hours = body.get("estimated_quota_hours", 1)
         deploy_config = body.get("config")
         enable_gpu = bool(body.get("enable_gpu", True)) if body.get("enable_gpu") is not None else True
         keep_alive = bool(body.get("keep_alive", False))
@@ -571,7 +572,6 @@ async def deploy(body: dict):
             model_repo=model_repo,
             model_file=model_file,
             model_name=model_name,
-            estimated_hours=estimated_hours,
             config=deploy_config,
             mmproj_file=mmproj_file,
             enable_gpu=enable_gpu,
@@ -626,6 +626,113 @@ async def refresh_status(deployment_id: str):
     orch = get_orchestrator()
     await orch.refresh_deployment(deployment_id)
     return {"status": "refreshed"}
+
+
+async def download_deployment_notebook(deployment_id: str):
+    """Download the generated .ipynb notebook for a deployment.
+
+    Resolution order (current state first): the notebook written to disk during
+    the Kaggle upload, then a fresh regeneration (the current deployed form),
+    then the raw workload_spec notebook as a last-resort recovery.
+    """
+    orch = get_orchestrator()
+    if deployment_id not in orch.deployments:
+        raise HTTPException(status_code=404, detail="Deployment not found")
+
+    deployment = orch.deployments[deployment_id]
+    filename, payload = orch.get_notebook_download(deployment)
+    # filename is already sanitized to safe filename characters; quote() adds
+    # defense-in-depth for the header value.
+    disposition = f'attachment; filename="{urllib.parse.quote(filename)}"'
+    return Response(
+        content=payload,
+        media_type="application/x-ipynb+json",
+        headers={"Content-Disposition": disposition},
+    )
+
+
+async def bulk_deploy(body: dict):
+    """Accept a bulk-deployment request and launch it asynchronously.
+
+    Returns 202 immediately with the public job object; the caller polls
+    GET /api/bulk-deployments/{job_id} for progress.
+    """
+    orch = get_orchestrator()
+    try:
+        job = orch.create_bulk_deployment_job(body)
+    except HTTPException:
+        # Validation / expected client errors pass through unchanged.
+        raise
+    except Exception as e:
+        # An unexpected (non-HTTPException) error here is a programming fault,
+        # not a bad request: surface it as a 500 rather than masking it as 400.
+        logger.exception(f"Unexpected bulk deploy scheduling error: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="Internal error preparing bulk deployment job.",
+        )
+
+    task = asyncio.create_task(orch.run_bulk_deployment_job(job["job_id"]))
+    orch.background_tasks.append(task)
+    # Drop the task from the registry once it completes so the list does not
+    # grow unbounded across many bulk jobs. The callback itself must never
+    # raise (and must not swallow a task exception unnoticed).
+    task.add_done_callback(
+        lambda t: _retire_background_task(orch, t)
+    )
+    return JSONResponse(status_code=202, content=job)
+
+
+def _retire_background_task(orch: Orchestrator, task: asyncio.Task) -> None:
+    """Remove a completed task from ``orch.background_tasks``.
+
+    Runs as an asyncio done-callback: never raises, and consumes the task's
+    exception (logging it) so it is not reported as "never retrieved".
+    """
+    try:
+        if task in orch.background_tasks:
+            orch.background_tasks.remove(task)
+    except Exception as e:  # pragma: no cover - defensive
+        logger.warning(f"Failed to retire completed background task: {e}")
+
+    try:
+        # Cancellation is expected during shutdown; anything else is surfaced.
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error(f"Background task {task.get_name()} raised: {exc}")
+    except Exception as e:  # pragma: no cover - defensive
+        logger.warning(f"Failed to inspect completed background task: {e}")
+
+
+async def get_bulk_deployment_job(job_id: str):
+    """Return the current state of a bulk deployment job."""
+    orch = get_orchestrator()
+    job = orch.get_deployment_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+async def bulk_delete(body: dict):
+    """Delete multiple deployments, reporting per-id outcomes."""
+    orch = get_orchestrator()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+    deployment_ids = body.get("deployment_ids")
+    if not isinstance(deployment_ids, list) or not deployment_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="'deployment_ids' must be a non-empty list.",
+        )
+    if len(deployment_ids) > MAX_BULK_DELETE_COUNT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'deployment_ids' must contain at most {MAX_BULK_DELETE_COUNT} ids.",
+        )
+
+    return await orch.bulk_delete_deployments(list(deployment_ids))
 
 
 async def list_model_files(repo: str):
@@ -813,7 +920,6 @@ async def set_workers_count(body: dict):
     model_repo = body.get("model_repo")
     model_file = body.get("model_file")
     model_name = body.get("model_name", "default-model")
-    estimated_hours = body.get("estimated_quota_hours", 1)
     deploy_config = body.get("config")
     mmproj_file = body.get("mmproj_file")
 
@@ -846,7 +952,6 @@ async def set_workers_count(body: dict):
                         model_repo=model_repo,
                         model_file=model_file,
                         model_name=model_name,
-                        estimated_hours=estimated_hours,
                         config=deploy_config,
                         mmproj_file=mmproj_file,
                     )
@@ -953,6 +1058,12 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     # Explicit delete (removes record + Kaggle notebook); distinct from Stop.
     app.add_api_route("/api/deployments/{deployment_id}/delete", delete_deployment, methods=["DELETE", "POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments/{deployment_id}/refresh-status", refresh_status, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments/{deployment_id}/notebook", download_deployment_notebook, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+
+    # Bulk operations (both relative to /api, matching the OpenAPI spec).
+    app.add_api_route("/api/bulk-deployments", bulk_deploy, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/bulk-deployments/{job_id}", get_bulk_deployment_job, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/bulk-delete", bulk_delete, methods=["POST"], dependencies=[Depends(require_shared_secret)])
 
     # Settings - Orchestrator Runtime Settings
     app.add_api_route("/api/settings/orchestrator", get_orchestrator_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])

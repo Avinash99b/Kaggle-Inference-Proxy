@@ -11,14 +11,16 @@ from __future__ import annotations
 import asyncio
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 
 from fastapi import HTTPException, WebSocket
@@ -46,9 +48,20 @@ try:
         WORKLOAD_TYPE_NOTEBOOK,
         VALID_WORKLOAD_TYPES,
         ROTATION_STRATEGY_DRAIN,
+        VALID_ROTATION_STRATEGIES,
         DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        MAX_ROTATION_THRESHOLD_MINUTES,
         DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT,
         TERMINAL_DEPLOYMENT_STATUSES,
+        KERNELS_WORKDIR,
+        MAX_BULK_DEPLOY_COUNT,
+        JOB_STATUS_QUEUED,
+        JOB_STATUS_RUNNING,
+        JOB_STATUS_COMPLETED,
+        JOB_STATUS_PARTIALLY_COMPLETED,
+        JOB_STATUS_FAILED,
+        BULK_SHORTFALL_REASON,
+        TERMINAL_BULK_JOB_STATUSES,
         coerce_max_deployments_per_account,
         is_active_deployment_status,
         is_deployment_kill_protected,
@@ -60,7 +73,12 @@ try:
         mask_secret,
     )
     from Orchestrator.deployment import HuggingFaceService, NotebookGenerator, validate_script_source, validate_notebook_json
-    from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
+    from Orchestrator.kaggle_auth import (
+        KaggleAccountOperationError,
+        KaggleClientSetupError,
+        KaggleService,
+        KaggleSessionManager,
+    )
     from Orchestrator.state import RedisStore, StateManager
     from Orchestrator.rotation import SessionLifetimeCalculator, SessionRotationCoordinator
 except (ImportError, ValueError):
@@ -80,9 +98,20 @@ except (ImportError, ValueError):
         WORKLOAD_TYPE_NOTEBOOK,
         VALID_WORKLOAD_TYPES,
         ROTATION_STRATEGY_DRAIN,
+        VALID_ROTATION_STRATEGIES,
         DEFAULT_ROTATION_THRESHOLD_MINUTES,
+        MAX_ROTATION_THRESHOLD_MINUTES,
         DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT,
         TERMINAL_DEPLOYMENT_STATUSES,
+        KERNELS_WORKDIR,
+        MAX_BULK_DEPLOY_COUNT,
+        JOB_STATUS_QUEUED,
+        JOB_STATUS_RUNNING,
+        JOB_STATUS_COMPLETED,
+        JOB_STATUS_PARTIALLY_COMPLETED,
+        JOB_STATUS_FAILED,
+        BULK_SHORTFALL_REASON,
+        TERMINAL_BULK_JOB_STATUSES,
         coerce_max_deployments_per_account,
         is_active_deployment_status,
         is_deployment_kill_protected,
@@ -94,11 +123,66 @@ except (ImportError, ValueError):
         mask_secret,
     )
     from deployment import HuggingFaceService, NotebookGenerator, validate_script_source, validate_notebook_json  # type: ignore
-    from kaggle_auth import KaggleService, KaggleSessionManager  # type: ignore
+    from kaggle_auth import (  # type: ignore
+        KaggleAccountOperationError,
+        KaggleClientSetupError,
+        KaggleService,
+        KaggleSessionManager,
+    )
     from state import RedisStore, StateManager  # type: ignore
     from rotation import SessionLifetimeCalculator, SessionRotationCoordinator  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+
+class AccountDeploymentError(HTTPException):
+    """A deployment failure scoped to a single Kaggle account.
+
+    Raised when an account-specific Kaggle operation (e.g. ``kernels_push``)
+    fails. It deliberately subclasses :class:`HTTPException` with status 500 so
+    the single-deployment route keeps returning a 500 to its caller, while the
+    bulk runner can distinguish it from a genuinely orchestrator-wide fault and
+    keep deploying on the remaining accounts.
+    """
+
+    def __init__(self, detail: str, *, account_id: Optional[str] = None):
+        super().__init__(status_code=500, detail=detail)
+        self.account_id = account_id
+
+
+class CapacityUnavailableError(HTTPException):
+    """A per-account capacity rejection during a concurrent create race.
+
+    Subclasses :class:`HTTPException` with status 400 so existing single-create
+    callers keep their current semantics, but carries an explicit marker so the
+    bulk runner can treat it as a lost race (recompute candidates) rather than
+    an account deployment failure.
+    """
+
+    def __init__(self, detail: str, *, account_id: Optional[str] = None):
+        super().__init__(status_code=400, detail=detail)
+        self.account_id = account_id
+        self.is_capacity_contention = True
+
+
+class _SystemicBulkError(Exception):
+    """Raised internally when a bulk deployment job hits a systemic failure."""
+
+
+# Bounded retention for terminal bulk jobs. Only terminal jobs are ever pruned;
+# queued/running jobs are always kept so a job cannot be evicted mid-flight.
+MAX_RETAINED_BULK_JOBS = 100
+
+# How many times a bulk job reconsiders accounts that lost a concurrent capacity
+# race before giving up. A lost race means the slot was taken between the
+# candidate check and the reservation; the slot may be released again shortly,
+# so the account is retried in later passes — but only a bounded number of times
+# so a permanently-full account can never spin forever.
+MAX_CAPACITY_RECONSIDERATION_ROUNDS = 3
+
+# Reason reported for a bulk job's remaining shortfall when the run aborted on a
+# genuinely orchestrator-wide fault (never the capacity reason).
+BULK_SYSTEMIC_SHORTFALL_REASON = "aborted by a systemic orchestrator failure"
 
 
 class WebSocketManager:
@@ -146,6 +230,13 @@ class Orchestrator:
         self.generator: Optional[NotebookGenerator] = None
         self.rotation_coordinator: SessionRotationCoordinator = SessionRotationCoordinator()
         self.background_tasks: List[asyncio.Task] = []
+        # In-memory bulk-deployment jobs (keyed by job id). Jobs only need to
+        # survive a browser refresh, not a process restart, so no persistence.
+        self.deployment_jobs: Dict[str, dict] = {}
+        # Directory where deployed notebooks are written during Kaggle upload.
+        # Instance attribute (defaulting to the global constant) keeps notebook
+        # downloads testable without touching the real /tmp workdir.
+        self.kernels_workdir: str = KERNELS_WORKDIR
         self.scheduled_auto_kill_enabled: bool = False
         self.scheduled_auto_kill_time: str = "03:00"
         self.last_scheduled_kill_date: Optional[str] = None
@@ -690,11 +781,14 @@ class Orchestrator:
 
     async def shutdown(self):
         """Cleanup on process shutdown (closes background tasks, sessions, Redis)."""
-        for task in self.background_tasks:
+        # Iterate over a snapshot: bulk-job done callbacks mutate
+        # self.background_tasks as tasks complete, and a task must never be
+        # removed while this loop is walking the live list.
+        for task in list(self.background_tasks):
             if not task.done():
                 task.cancel()
         if self.background_tasks:
-            await asyncio.gather(*self.background_tasks, return_exceptions=True)
+            await asyncio.gather(*list(self.background_tasks), return_exceptions=True)
         try:
             self.sessions.close()
         except Exception as e:
@@ -1328,8 +1422,6 @@ class Orchestrator:
             return
 
         old_dep_id = deployment.deployment_id
-        quota_needed = deployment.quota_reserved_seconds or 3600
-        estimated_hours = max(1, math.ceil(quota_needed / 3600)) if isinstance(quota_needed, (int, float)) else 1
 
         previous_failed_accounts = set(deployment.failed_account_ids or [])
         previous_failed_accounts.add(deployment.account_id)
@@ -1361,7 +1453,6 @@ class Orchestrator:
                     model_repo=deployment.model_repo,
                     model_file=deployment.model_file,
                     model_name=deployment.model_name,
-                    estimated_hours=estimated_hours,
                     config=deployment.config,
                     mmproj_file=deployment.mmproj_file,
                     failed_account_ids=list(previous_failed_accounts),
@@ -1510,7 +1601,10 @@ class Orchestrator:
                 detail=f"Account {account_id} has no kaggle_api_token configured in config."
             )
 
-        quota_needed = estimated_hours * 3600
+        # NOTE: estimated_hours is accepted for backwards Python-call
+        # compatibility but deliberately ignored. Quota never blocks or filters
+        # a deployment; new records always reserve 0 seconds.
+        _ = estimated_hours
 
         # Check capacity & reconcile if needed before reserving slot
         limit = self.max_deployments_per_account()
@@ -1533,10 +1627,7 @@ class Orchestrator:
                     detail = f"Account already has active deployment: {active_id}"
                 else:
                     detail = f"Account '{account_id}' has reached maximum deployment capacity ({len(active_ids)}/{limit} active deployments)."
-                raise HTTPException(
-                    status_code=400,
-                    detail=detail
-                )
+                raise CapacityUnavailableError(detail, account_id=account_id)
             self._pending_reservations.setdefault(account_id, set()).add(deployment_id)
 
         try:
@@ -1552,7 +1643,7 @@ class Orchestrator:
                 notebook_status="creating",
                 worker_id=account_id,
                 created_at=time.time(),
-                quota_reserved_seconds=quota_needed,
+                quota_reserved_seconds=0,
                 config=config,
                 failed_account_ids=failed_account_ids or [],
                 workload_type=workload_type,
@@ -1570,16 +1661,45 @@ class Orchestrator:
             logger.info(f"Generating notebook for {deployment_id} (type={workload_type})...")
             notebook_json = self.generator.generate(deployment, self.config)
 
-            logger.info(f"Uploading notebook for {deployment_id}...")
-            notebook_id, notebook_url = await self.kaggle.upload_notebook(
-                account, notebook_json, deployment, self.config
-            )
+            # The Kaggle upload / remote account-specific operations are isolated
+            # so a failure scoped to this one account can be represented as an
+            # AccountDeploymentError (still an HTTP 500 for the single route)
+            # rather than a systemic orchestrator fault. Only typed, account-
+            # scoped errors are translated: local disk/serialization faults and
+            # shared client setup failures deliberately propagate as systemic.
+            try:
+                logger.info(f"Uploading notebook for {deployment_id}...")
+                notebook_id, notebook_url = await self.kaggle.upload_notebook(
+                    account, notebook_json, deployment, self.config
+                )
+            except KaggleAccountOperationError as e:
+                raise AccountDeploymentError(
+                    f"Notebook upload failed on account '{account_id}': {getattr(e, 'detail', e)}",
+                    account_id=account_id,
+                ) from e
+            except asyncio.CancelledError:
+                raise
+            except KaggleClientSetupError:
+                # Shared client setup is orchestrator-wide, not account-scoped.
+                raise
+            except Exception as e:
+                logger.error(f"Deployment upload failed systemically: {e}")
+                raise
 
             deployment.notebook_id = notebook_id
             deployment.notebook_url = notebook_url
             deployment.notebook_status = "created"
 
-            kaggle_last_run = await self.kaggle.get_notebook_last_run_time(notebook_id, account)
+            # Best-effort: an account-scoped Kaggle failure here must not fail an
+            # upload that already succeeded (preserves current behavior).
+            try:
+                kaggle_last_run = await self.kaggle.get_notebook_last_run_time(notebook_id, account)
+            except HTTPException as e:
+                logger.warning(
+                    f"get_notebook_last_run_time failed for {deployment_id} on "
+                    f"account '{account_id}' (upload already succeeded): {e}"
+                )
+                kaggle_last_run = None
             deployment.started_at = kaggle_last_run if kaggle_last_run is not None else time.time()
 
             self.deployments[deployment_id] = deployment
@@ -1751,3 +1871,731 @@ class Orchestrator:
         except Exception as e:
             logger.error(f"Failed to refresh deployment status: {e}")
             raise HTTPException(status_code=500, detail=f"Refresh failed: {e}")
+
+    # ------------------------------------------------------------------ #
+    # Bulk deployment jobs (in-memory, survive browser refresh only)
+    # ------------------------------------------------------------------ #
+
+    def create_bulk_deployment_job(self, body: dict) -> dict:
+        """Validate a bulk-deploy request and register a queued job.
+
+        Returns the public job object (including ``job_id``). Raises HTTPException
+        with a 400 for any invalid request. Validation is fully synchronous and
+        strict: every field's *type* is checked before it is used, so a malformed
+        nested option produces a clean 400 rather than a 500 (or a silently
+        coerced ``bool("false") == True``). Workload validation reuses the exact
+        same rules as the single-deploy path.
+        """
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+        raw_count = body.get("count")
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="'count' must be a positive integer.",
+            )
+        if raw_count > MAX_BULK_DEPLOY_COUNT:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'count' must be at most {MAX_BULK_DEPLOY_COUNT}.",
+            )
+
+        raw_workload_type = body.get("workload_type")
+        workload_type = WORKLOAD_TYPE_MODEL if raw_workload_type is None else raw_workload_type
+        if not isinstance(workload_type, str) or workload_type not in VALID_WORKLOAD_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid workload_type '{workload_type}'. Must be one of: {sorted(VALID_WORKLOAD_TYPES)}",
+            )
+
+        # Validate the raw option types BEFORE any .get() on them. A non-dict
+        # `config` must 400 (never AttributeError -> 500), so do this first.
+        deploy_config = body.get("config")
+        if deploy_config is not None and not isinstance(deploy_config, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="'config' must be a JSON object of worker/llama.cpp settings."
+            )
+
+        workload_spec = body.get("workload_spec")
+        if workload_spec is not None and not isinstance(workload_spec, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="'workload_spec' must be a JSON object.",
+            )
+
+        # Boolean options must be actual JSON booleans when supplied. Accepting
+        # truthy strings would turn "false" into True.
+        for bool_key in ("enable_gpu", "keep_alive", "is_persistent", "is_public"):
+            value = body.get(bool_key)
+            if value is not None and not isinstance(value, bool):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{bool_key}' must be a boolean.",
+                )
+
+        def _optional_string(container: dict, key: str, label: str) -> Optional[str]:
+            value = container.get(key)
+            if value is not None and not isinstance(value, str):
+                raise HTTPException(status_code=400, detail=f"'{label}' must be a string or null.")
+            return value
+
+        def _number(value: Any, label: str, *, integer: bool = False) -> None:
+            valid_type = isinstance(value, int) if integer else isinstance(value, (int, float))
+            if isinstance(value, bool) or not valid_type or not math.isfinite(float(value)):
+                expected = "an integer" if integer else "a finite number"
+                raise HTTPException(status_code=400, detail=f"'{label}' must be {expected}.")
+
+        def _validate_deployment_config(config: Optional[dict], label: str = "config") -> None:
+            """Validate all documented DeploymentConfig fields before accepting a job."""
+            if config is None:
+                return
+            if not isinstance(config, dict):
+                raise HTTPException(status_code=400, detail=f"'{label}' must be a JSON object.")
+
+            for key in ("enable_embeddings",):
+                if key in config and not isinstance(config[key], bool):
+                    raise HTTPException(status_code=400, detail=f"'{label}.{key}' must be a boolean.")
+            if config.get("enable_mtp") is not None and not isinstance(config["enable_mtp"], bool):
+                raise HTTPException(status_code=400, detail=f"'{label}.enable_mtp' must be a boolean or null.")
+            if config.get("spec_draft_n_max") is not None:
+                _number(config["spec_draft_n_max"], f"{label}.spec_draft_n_max", integer=True)
+            if config.get("mmproj_file") is not None and not isinstance(config["mmproj_file"], str):
+                raise HTTPException(status_code=400, detail=f"'{label}.mmproj_file' must be a string or null.")
+
+            gpu = config.get("gpu")
+            if gpu is not None:
+                if not isinstance(gpu, dict):
+                    raise HTTPException(status_code=400, detail=f"'{label}.gpu' must be a JSON object.")
+                if "split_mode" in gpu and gpu["split_mode"] not in ("none", "layer", "row"):
+                    raise HTTPException(status_code=400, detail=f"'{label}.gpu.split_mode' is invalid.")
+                tensor_split = gpu.get("tensor_split")
+                if tensor_split is not None:
+                    if not isinstance(tensor_split, list):
+                        raise HTTPException(status_code=400, detail=f"'{label}.gpu.tensor_split' must be an array or null.")
+                    for index, value in enumerate(tensor_split):
+                        _number(value, f"{label}.gpu.tensor_split[{index}]")
+                if "flash_attn" in gpu and not isinstance(gpu["flash_attn"], bool):
+                    raise HTTPException(status_code=400, detail=f"'{label}.gpu.flash_attn' must be a boolean.")
+                n_ctx = gpu.get("n_ctx")
+                if n_ctx is not None and (
+                    isinstance(n_ctx, bool) or not isinstance(n_ctx, (int, str))
+                ):
+                    raise HTTPException(status_code=400, detail=f"'{label}.gpu.n_ctx' must be an integer or string.")
+                for key in ("n_batch", "n_ubatch", "n_threads", "n_gpu_layers", "parallel"):
+                    if key in gpu:
+                        _number(gpu[key], f"{label}.gpu.{key}", integer=True)
+                for key in ("cache_type_k", "cache_type_v"):
+                    if gpu.get(key) is not None and gpu[key] not in ("q8_0", "q4_0"):
+                        raise HTTPException(status_code=400, detail=f"'{label}.gpu.{key}' is invalid.")
+
+            vram = config.get("vram_management")
+            if vram is not None:
+                if not isinstance(vram, dict):
+                    raise HTTPException(status_code=400, detail=f"'{label}.vram_management' must be a JSON object.")
+                for key in ("headroom_fraction", "oom_shrink_factor"):
+                    if key in vram:
+                        _number(vram[key], f"{label}.vram_management.{key}")
+                for key in ("min_n_ctx", "max_oom_retries", "max_auto_n_ctx"):
+                    if key in vram:
+                        _number(vram[key], f"{label}.vram_management.{key}", integer=True)
+
+            generation = config.get("default_generation")
+            if generation is not None:
+                if not isinstance(generation, dict):
+                    raise HTTPException(status_code=400, detail=f"'{label}.default_generation' must be a JSON object.")
+                for key in ("temperature", "top_p"):
+                    if key in generation:
+                        _number(generation[key], f"{label}.default_generation.{key}")
+                if generation.get("max_tokens") is not None:
+                    _number(generation["max_tokens"], f"{label}.default_generation.max_tokens", integer=True)
+
+        rotation_strategy = body.get("rotation_strategy")
+        if rotation_strategy is not None:
+            if not isinstance(rotation_strategy, str) or rotation_strategy not in VALID_ROTATION_STRATEGIES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'rotation_strategy' must be one of: {sorted(VALID_ROTATION_STRATEGIES)}.",
+                )
+
+        rotation_threshold_minutes = body.get("rotation_threshold_minutes")
+        if rotation_threshold_minutes is not None:
+            if (
+                isinstance(rotation_threshold_minutes, bool)
+                or not isinstance(rotation_threshold_minutes, (int, float))
+                or not math.isfinite(rotation_threshold_minutes)
+                or rotation_threshold_minutes <= 0
+                or rotation_threshold_minutes > MAX_ROTATION_THRESHOLD_MINUTES
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "'rotation_threshold_minutes' must be a finite number "
+                        f"between 0 and {MAX_ROTATION_THRESHOLD_MINUTES} minutes."
+                    ),
+                )
+            rotation_threshold_minutes = float(rotation_threshold_minutes)
+
+        model_repo = _optional_string(body, "model_repo", "model_repo")
+        model_file = _optional_string(body, "model_file", "model_file")
+        model_name = _optional_string(body, "model_name", "model_name")
+        explicit_mmproj = _optional_string(body, "mmproj_file", "mmproj_file")
+        _validate_deployment_config(deploy_config)
+        mmproj_file = explicit_mmproj or (deploy_config or {}).get("mmproj_file")
+
+        # Workload-specific early validation (same rules as create_deployment).
+        if workload_type == WORKLOAD_TYPE_MODEL:
+            if workload_spec:
+                spec_model_repo = _optional_string(workload_spec, "model_repo", "workload_spec.model_repo")
+                spec_model_file = _optional_string(workload_spec, "model_file", "workload_spec.model_file")
+                spec_model_name = _optional_string(workload_spec, "model_name", "workload_spec.model_name")
+                spec_mmproj = _optional_string(workload_spec, "mmproj_file", "workload_spec.mmproj_file")
+                model_repo = model_repo or spec_model_repo
+                model_file = model_file or spec_model_file
+                model_name = model_name or spec_model_name or model_file or "default-model"
+                mmproj_file = mmproj_file or spec_mmproj
+                deploy_config = deploy_config or workload_spec.get("config")
+            if not model_repo or not model_file:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required fields for model workload: model_repo, model_file"
+                )
+        elif workload_type == WORKLOAD_TYPE_SCRIPT:
+            spec = workload_spec or {}
+            script_src = spec.get("script_source") or spec.get("script")
+            if not script_src:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required field for python script workload: workload_spec.script_source"
+                )
+            validate_script_source(script_src)
+        elif workload_type == WORKLOAD_TYPE_NOTEBOOK:
+            spec = workload_spec or {}
+            nb_raw = spec.get("notebook_json") or spec.get("notebook")
+            if not nb_raw:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing required field for notebook workload: workload_spec.notebook_json"
+                )
+            validate_notebook_json(nb_raw)
+
+        # A config sourced from workload_spec must itself be a mapping.
+        if deploy_config is not None and not isinstance(deploy_config, dict):
+            raise HTTPException(
+                status_code=400,
+                detail="'config' must be a JSON object of worker/llama.cpp settings."
+            )
+        _validate_deployment_config(deploy_config, "workload_spec.config" if body.get("config") is None else "config")
+
+        job_id = f"bulk-{uuid.uuid4().hex}"
+        now = time.time()
+        job = {
+            "job_id": job_id,
+            "status": JOB_STATUS_QUEUED,
+            "requested": raw_count,
+            "created": 0,
+            "failed": 0,
+            "created_deployment_ids": [],
+            "failures": [],
+            "shortfall": 0,
+            "shortfall_reason": None,
+            "error": None,
+            "workload_type": workload_type,
+            "created_at": now,
+            "started_at": None,
+            "finished_at": None,
+            # Internal launch state — never serialized through get_deployment_job.
+            "_payload": {
+                "count": raw_count,
+                "workload_type": workload_type,
+                "workload_spec": workload_spec,
+                "model_repo": model_repo,
+                "model_file": model_file,
+                "model_name": model_name,
+                "mmproj_file": mmproj_file,
+                "config": deploy_config,
+                "enable_gpu": body.get("enable_gpu"),
+                "keep_alive": body.get("keep_alive"),
+                "is_persistent": body.get("is_persistent"),
+                "is_public": body.get("is_public"),
+                "rotation_strategy": rotation_strategy,
+                "rotation_threshold_minutes": rotation_threshold_minutes,
+            },
+            "_excluded_accounts": set(),
+        }
+        self._prune_terminal_jobs()
+        self.deployment_jobs[job_id] = job
+        return self.get_deployment_job(job_id)
+
+    def _prune_terminal_jobs(self) -> None:
+        """Bound the in-memory job store by evicting the oldest terminal jobs.
+
+        Only terminal jobs are eligible; queued/running jobs are never pruned
+        (their ``_payload``/``_excluded_accounts`` must stay live until they
+        finish). Keeps at most ``MAX_RETAINED_BULK_JOBS`` entries.
+        """
+        if len(self.deployment_jobs) < MAX_RETAINED_BULK_JOBS:
+            return
+        terminal = [
+            (jid, job) for jid, job in self.deployment_jobs.items()
+            if job.get("status") in TERMINAL_BULK_JOB_STATUSES
+        ]
+        # Oldest first (finished_at, then created_at, then job_id) — evict in
+        # insertion order for jobs that never recorded a finish time.
+        terminal.sort(
+            key=lambda item: (
+                item[1].get("finished_at") or item[1].get("created_at") or 0.0,
+                item[0],
+            )
+        )
+        overflow = len(self.deployment_jobs) - MAX_RETAINED_BULK_JOBS + 1
+        for jid, _job in terminal[:overflow]:
+            self.deployment_jobs.pop(jid, None)
+
+    def get_deployment_job(self, job_id: str) -> Optional[dict]:
+        """Return the public (stable, JSON-safe) view of a bulk job, or None."""
+        job = self.deployment_jobs.get(job_id)
+        if job is None:
+            return None
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "requested": job["requested"],
+            "created": job["created"],
+            "failed": job["failed"],
+            "created_deployment_ids": list(job["created_deployment_ids"]),
+            "failures": [dict(f) for f in job["failures"]],
+            "shortfall": job["shortfall"],
+            "shortfall_reason": job["shortfall_reason"],
+            "error": job["error"],
+            "workload_type": job["workload_type"],
+            "created_at": job["created_at"],
+            "started_at": job["started_at"],
+            "finished_at": job["finished_at"],
+        }
+
+    def _bulk_candidate_accounts(self, excluded: Set[str]) -> List[AccountState]:
+        """Eligible candidate accounts for one bulk assignment, in exact order.
+
+        Eligibility (only): enabled, has a kaggle_api_token, not previously
+        failed in this job, and has capacity. Quota is NEVER an eligibility
+        filter — it is only a *sort* key.
+        """
+        candidates = [
+            acc for acc in self.accounts.values()
+            if acc.username not in excluded
+            and getattr(acc, "enabled", True)
+            and acc.kaggle_api_token
+            and self.account_has_capacity(acc.username)
+        ]
+        # Primary: remaining GPU quota desc; secondary: fewest active
+        # deployments; tertiary: username asc (fully deterministic).
+        candidates.sort(
+            key=lambda a: (
+                -int(a.gpu_quota_remaining_seconds or 0),
+                len(self.active_deployments_for_account(a.username)),
+                a.username,
+            )
+        )
+        return candidates
+
+    @staticmethod
+    def _apply_bulk_payload(job: dict) -> dict:
+        """Split an internal job payload into ``create_deployment`` kwargs."""
+        payload = job["_payload"]
+        kwargs: Dict[str, Any] = {
+            "workload_type": payload["workload_type"],
+            "workload_spec": payload["workload_spec"],
+            "model_repo": payload["model_repo"],
+            "model_file": payload["model_file"],
+            "model_name": payload["model_name"],
+            "mmproj_file": payload["mmproj_file"],
+            "config": payload["config"],
+        }
+        for key in ("enable_gpu", "keep_alive", "is_persistent", "is_public"):
+            value = payload.get(key)
+            if value is not None:
+                kwargs[key] = bool(value)
+        rotation_strategy = payload.get("rotation_strategy")
+        if rotation_strategy:
+            kwargs["rotation_strategy"] = rotation_strategy
+        rotation_threshold_minutes = payload.get("rotation_threshold_minutes")
+        if rotation_threshold_minutes is not None:
+            kwargs["rotation_threshold_minutes"] = float(rotation_threshold_minutes)
+        return kwargs
+
+    async def _bulk_broadcast(self, message: dict) -> None:
+        """Broadcast a bulk-job event, never letting a send failure escape.
+
+        A WebSocket broadcast error must not be able to undo a job's terminal
+        state, so it is logged and swallowed here.
+        """
+        try:
+            await self.websocket.broadcast(message)
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(f"Bulk job broadcast failed (ignored): {e}")
+
+    @staticmethod
+    def _finalize_bulk_job(job: dict, *, exclude_internal: bool) -> None:
+        """Mark a bulk job terminal, compute its shortfall, and drop internals.
+
+        Idempotent: a status already terminal (set by a systemic/cancelled
+        handler) is preserved, while ``shortfall``/``finished_at`` are always
+        (re)computed so any escaping exception still leaves a coherent terminal
+        job. When ``exclude_internal`` is set, the internal ``_payload`` and
+        ``_excluded_accounts`` are removed so no request payload is retained
+        once the job can no longer make progress.
+        """
+        requested = job.get("requested", 0) or 0
+        created = job.get("created", 0) or 0
+        if job.get("status") not in TERMINAL_BULK_JOB_STATUSES:
+            if created >= requested:
+                job["status"] = JOB_STATUS_COMPLETED
+            elif created > 0:
+                job["status"] = JOB_STATUS_PARTIALLY_COMPLETED
+            else:
+                job["status"] = JOB_STATUS_FAILED
+
+        shortfall = max(0, requested - created)
+        job["shortfall"] = shortfall
+        if shortfall == 0:
+            job["shortfall_reason"] = None
+        elif job.get("shortfall_reason") is None:
+            # Remaining shortfall with no fault recorded means candidates /
+            # capacity were exhausted (quota is never a shortfall reason).
+            job["shortfall_reason"] = BULK_SHORTFALL_REASON
+        job["finished_at"] = time.time()
+
+        if exclude_internal:
+            job.pop("_payload", None)
+            job.pop("_excluded_accounts", None)
+
+    def _bulk_finished_event(self, job_id: str, job: dict) -> dict:
+        return {
+            "event": "bulk_deployment_finished",
+            "job_id": job_id,
+            "status": job["status"],
+            "created": job["created"],
+            "requested": job["requested"],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    async def _run_bulk_deployment_loop(
+        self, job_id: str, job: dict, requested: int, excluded: Set[str]
+    ) -> None:
+        """Drive one bulk job's assignment loop, recomputing candidates each pass.
+
+        Raises ``_SystemicBulkError`` for orchestrator-wide faults and lets
+        ``asyncio.CancelledError`` propagate; every account-scoped failure is
+        recorded and the loop continues.
+        """
+        # Accounts that lost a concurrent capacity race. Tracked separately from
+        # ``excluded`` (which means "failed this job") so a lost race neither
+        # increments ``failed`` nor appends a failure entry. Such an account is
+        # NOT excluded permanently: once the remaining candidates run out it is
+        # reconsidered (the slot may have been released), but only for a bounded
+        # number of passes so a permanently-full account cannot spin forever.
+        capacity_blocked: Set[str] = set()
+        reconsider_rounds = 0
+
+        while job["created"] < requested:
+            candidates = [
+                acc for acc in self._bulk_candidate_accounts(excluded)
+                if acc.username not in capacity_blocked
+            ]
+            if (
+                not candidates
+                and capacity_blocked
+                and reconsider_rounds < MAX_CAPACITY_RECONSIDERATION_ROUNDS
+            ):
+                # All remaining candidates are capacity-deferred. Start one more
+                # reconsideration round: a slot that was temporarily reserved and
+                # then released becomes usable again. Bounded so a permanently
+                # full account yields a capacity shortfall instead of looping.
+                reconsider_rounds += 1
+                capacity_blocked.clear()
+                candidates = self._bulk_candidate_accounts(excluded)
+            if not candidates:
+                break
+
+            account = candidates[0]
+            try:
+                kwargs = self._apply_bulk_payload(job)
+                deployment = await self.create_deployment(account_id=account.username, **kwargs)
+            except CapacityUnavailableError:
+                # Capacity was consumed by a concurrent create between the
+                # candidate check and the reservation. Not an account error:
+                # defer the account and recompute candidates.
+                capacity_blocked.add(account.username)
+                logger.info(
+                    f"[BULK:{job_id}] Capacity on account {account.username} was consumed "
+                    f"concurrently; deferring it for reconsideration after other candidates."
+                )
+                continue
+            except AccountDeploymentError as e:
+                excluded.add(account.username)
+                job["failed"] += 1
+                job["failures"].append({
+                    "account_id": account.username,
+                    "error": str(getattr(e, "detail", e)),
+                })
+                logger.warning(
+                    f"[BULK:{job_id}] Deployment on account {account.username} failed "
+                    f"(account-scoped): {getattr(e, 'detail', e)}; excluding account and continuing."
+                )
+                continue
+            except HTTPException as e:
+                if getattr(e, "status_code", 500) >= 500:
+                    raise _SystemicBulkError(
+                        f"Systemic failure deploying on account '{account.username}': "
+                        f"{getattr(e, 'detail', e)}"
+                    )
+                excluded.add(account.username)
+                job["failed"] += 1
+                job["failures"].append({
+                    "account_id": account.username,
+                    "error": str(getattr(e, "detail", e)),
+                })
+                logger.warning(
+                    f"[BULK:{job_id}] Deployment on account {account.username} failed "
+                    f"(non-systemic <500): {getattr(e, 'detail', e)}; excluding account and continuing."
+                )
+                continue
+            except _SystemicBulkError:
+                raise
+            except Exception as e:
+                raise _SystemicBulkError(
+                    f"Systemic failure deploying on account '{account.username}': {e}"
+                ) from e
+
+            job["created"] += 1
+            job["created_deployment_ids"].append(deployment.deployment_id)
+            await self._bulk_broadcast({
+                "event": "bulk_deployment_progress",
+                "job_id": job_id,
+                "created": job["created"],
+                "requested": requested,
+                "account_id": account.username,
+                "deployment_id": deployment.deployment_id,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
+    async def run_bulk_deployment_job(self, job_id: str) -> None:
+        """Background worker: assign one deployment per iteration, recomputing
+        candidate order each time.
+
+        Failure taxonomy:
+        - ``AccountDeploymentError`` (an account-scoped Kaggle upload failure,
+          still an HTTP 500 for the single route): recorded, account excluded,
+          job continues.
+        - ``CapacityUnavailableError`` (a concurrent create consumed the slot):
+          not a failure; the account is deferred and reconsidered after the
+          other candidates, for a bounded number of rounds.
+        - Other ``HTTPException`` < 500: a per-account failure; recorded and the
+          job continues.
+        - ``HTTPException`` >= 500 or any other exception: systemic; the job
+          stops and is marked failed.
+
+        The entire lifecycle is wrapped so *every* escaping exception guarantees
+        a terminal status with ``error`` populated, ``finished_at`` set, the
+        shortfall computed, internal launch state dropped, and a final broadcast
+        attempted (a broadcast failure can never undo the terminal state).
+        """
+        job = self.deployment_jobs.get(job_id)
+        if job is None:
+            return
+
+        job["status"] = JOB_STATUS_RUNNING
+        job["started_at"] = time.time()
+        requested = job["requested"]
+        excluded: Set[str] = job["_excluded_accounts"]
+
+        try:
+            await self._run_bulk_deployment_loop(job_id, job, requested, excluded)
+        except _SystemicBulkError as e:
+            job["status"] = JOB_STATUS_FAILED
+            job["error"] = str(e)
+            # Truthful systemic reason; never the capacity reason.
+            job["shortfall_reason"] = BULK_SYSTEMIC_SHORTFALL_REASON
+            logger.error(f"[BULK:{job_id}] Failed (systemic): {e}")
+        except asyncio.CancelledError:
+            # Shutdown / task cancellation: the job never finished. The schema
+            # has no 'cancelled' status, so record a terminal FAILED state
+            # (never falsely 'completed'); the finally below finalises it and
+            # re-raises for cooperative cancellation.
+            job["status"] = JOB_STATUS_FAILED
+            if not job.get("error"):
+                job["error"] = "Bulk deployment job was cancelled before completion."
+            job["shortfall_reason"] = BULK_SYSTEMIC_SHORTFALL_REASON
+            logger.warning(f"[BULK:{job_id}] Cancelled before completion.")
+            raise
+        except Exception as e:
+            job["status"] = JOB_STATUS_FAILED
+            job["error"] = str(e) or repr(e)
+            job["shortfall_reason"] = BULK_SYSTEMIC_SHORTFALL_REASON
+            logger.exception(f"[BULK:{job_id}] Unexpected failure: {e}")
+        finally:
+            # Guarantees a terminal, pollable job even if the loop/error handler
+            # above raised for any reason.
+            try:
+                self._finalize_bulk_job(job, exclude_internal=True)
+            except Exception as fe:  # pragma: no cover - defensive
+                logger.error(f"[BULK:{job_id}] Finalization error (ignored): {fe}")
+            try:
+                logger.info(
+                    f"[BULK:{job_id}] Finished status={job.get('status')} "
+                    f"created={job.get('created')}/{requested} failed={job.get('failed')} "
+                    f"shortfall={job.get('shortfall')}"
+                )
+            except Exception:  # pragma: no cover - defensive
+                pass
+            # Attempted last so a failing broadcast (or cancellation mid-send)
+            # cannot undo the terminal state written above.
+            await self._bulk_broadcast(self._bulk_finished_event(job_id, job))
+
+    async def bulk_delete_deployments(self, deployment_ids: List[str]) -> dict:
+        """Delete multiple deployments, reporting per-id outcomes.
+
+        Contract:
+        - Valid ids are normalized (stripped) and de-duplicated, preserving
+          first-occurrence order; a duplicate produces no second result.
+        - Invalid (non-string/empty) entries are reported with status
+          ``invalid`` (and count toward ``failed``).
+        - ``requested`` equals the number of reported/distinct operations, so it
+          reconciles exactly with ``deleted + failed + not_found`` (a duplicate
+          never inflates it).
+        - A failing purge never rolls back already-succeeded deletions.
+        """
+        results: List[dict] = []
+        seen: Set[str] = set()
+        deleted = 0
+        failed = 0
+        not_found = 0
+
+        for raw_id in deployment_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, str) or not raw_id.strip():
+                failed += 1
+                results.append({
+                    "deployment_id": raw_id if isinstance(raw_id, str) else str(raw_id),
+                    "status": "invalid",
+                    "error": "Invalid deployment id",
+                })
+                continue
+
+            deployment_id = raw_id.strip()
+            if deployment_id in seen:
+                # Dedupe preserving first occurrence; do not double count and
+                # emit no second result.
+                continue
+            seen.add(deployment_id)
+
+            if deployment_id not in self.deployments:
+                not_found += 1
+                results.append({
+                    "deployment_id": deployment_id,
+                    "status": "not_found",
+                    "error": "Deployment not found",
+                })
+                continue
+
+            try:
+                await self.purge_deployment(deployment_id)
+                deleted += 1
+                results.append({
+                    "deployment_id": deployment_id,
+                    "status": "deleted",
+                    "error": None,
+                })
+            except Exception as e:
+                failed += 1
+                results.append({
+                    "deployment_id": deployment_id,
+                    "status": "failed",
+                    "error": str(e),
+                })
+
+        return {
+            "requested": len(results),
+            "deleted": deleted,
+            "failed": failed,
+            "not_found": not_found,
+            "results": results,
+        }
+
+    # ------------------------------------------------------------------ #
+    # Notebook download
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _sanitize_notebook_filename(name: str) -> str:
+        """Turn an arbitrary model_name/deployment_id into a safe .ipynb filename."""
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip())
+        cleaned = cleaned.strip("._-")
+        if not cleaned:
+            return "notebook.ipynb"
+        if cleaned.lower().endswith(".ipynb"):
+            return cleaned
+        return f"{cleaned}.ipynb"
+
+    def get_notebook_download(self, deployment: DeploymentState) -> Tuple[str, bytes]:
+        """Return ``(filename, notebook_json_bytes)`` for a deployment's notebook.
+
+        Resolution order:
+          1. The exact on-disk notebook written during the Kaggle upload — this
+             is byte-for-byte what was deployed.
+          2. Regenerate via the current generator/config, which applies the same
+             deploy transform (injected env / requirements / keep-alive cells)
+             as a fresh deployment.
+          3. The raw ``workload_spec`` notebook as a last-resort recovery only
+             (used when regeneration is unavailable or fails). This is the
+             *pre-transform* source and omits the orchestrator-injected cells,
+             so it is not the deployed form.
+
+        Raises HTTPException(404) only when all three sources fail.
+        """
+        deployment_id = deployment.deployment_id
+        filename = self._sanitize_notebook_filename(deployment.model_name or deployment_id)
+        candidates = []
+        if deployment.notebook_id:
+            candidates.append(str(deployment.notebook_id))
+        candidates.append(f"{NOTEBOOK_SLUG_PREFIX}{deployment_id}")
+
+        base = Path(getattr(self, "kernels_workdir", KERNELS_WORKDIR))
+        for slug in candidates:
+            path = base / deployment_id / f"{slug}.ipynb"
+            try:
+                if path.is_file():
+                    with open(path, "rb") as f:
+                        return filename, f.read()
+            except OSError as e:
+                logger.warning(f"Failed to read on-disk notebook {path}: {e}")
+
+        # Preferred fallback: regenerate the deployed-form notebook.
+        try:
+            if self.generator is not None and self.config is not None:
+                notebook_json = self.generator.generate(deployment, self.config)
+                payload = json.dumps(notebook_json, indent=1).encode("utf-8")
+                return filename, payload
+        except Exception as e:
+            logger.error(
+                f"Notebook regeneration failed for deployment {deployment_id}: {e}; "
+                f"falling back to the raw workload_spec notebook."
+            )
+
+        # Last-resort recovery: the raw (pre-transform) workload_spec notebook.
+        spec = getattr(deployment, "workload_spec", None)
+        if isinstance(spec, dict):
+            nb_raw = spec.get("notebook_json") or spec.get("notebook")
+            if nb_raw:
+                try:
+                    if isinstance(nb_raw, str):
+                        parsed = json.loads(nb_raw)
+                    else:
+                        parsed = nb_raw
+                    payload = json.dumps(parsed, indent=1).encode("utf-8")
+                    return filename, payload
+                except Exception as e:
+                    logger.warning(f"Failed to use workload_spec notebook for {deployment_id}: {e}")
+
+        raise HTTPException(status_code=404, detail="Notebook file is not available for this deployment")

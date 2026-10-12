@@ -71,6 +71,36 @@ class KaggleSessionError(Exception):
     """Raised internally for session-auth problems; always caught and handled."""
 
 
+class KaggleClientSetupError(RuntimeError):
+    """Raised when the *shared* Kaggle client cannot be imported/constructed.
+
+    This is a systemic (orchestrator-wide) fault, not scoped to a single
+    account: every account would fail identically. Callers must let it
+    propagate so a bulk job aborts instead of retrying it on every account.
+    """
+
+
+class KaggleAccountOperationError(Exception):
+    """Raised when a Kaggle operation fails for one *specific* account.
+
+    Covers account-scoped conditions only:
+
+    - the account has no usable credentials / Kaggle rejects authentication;
+    - the Kaggle API rejects the push (``kernels_push``)
+      or reports an error for the kernel.
+
+    It deliberately does NOT cover local filesystem writes, JSON
+    serialization, or shared client setup — those remain systemic so callers
+    (notably the bulk runner) can distinguish "this account is bad" from "the
+    orchestrator is bad".
+    """
+
+    def __init__(self, detail: str, *, account_id: Optional[str] = None):
+        super().__init__(detail)
+        self.detail = detail
+        self.account_id = account_id
+
+
 class KaggleSessionManager:
     """
     Owns every account's storage_state in memory.
@@ -516,12 +546,20 @@ class KaggleService:
 
     @contextmanager
     def _authenticated_api(self, account: AccountState):
-        """Yields a KaggleApi authenticated as `account`."""
+        """Yields a KaggleApi authenticated as `account`.
+
+        Failure taxonomy (typed, never message-string based):
+
+        - missing account credentials / Kaggle rejects ``authenticate()``:
+          :class:`KaggleAccountOperationError` (account-scoped);
+        - the shared ``kaggle`` client cannot be imported/constructed:
+          :class:`KaggleClientSetupError` (systemic, orchestrator-wide).
+        """
         if not account.kaggle_api_token:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Account {account.username} has no kaggle_api_token configured. "
-                       f"Generate one at kaggle.com/settings/api -> 'Generate New Token'."
+            raise KaggleAccountOperationError(
+                f"Account {account.username} has no kaggle_api_token configured. "
+                f"Generate one at kaggle.com/settings/api -> 'Generate New Token'.",
+                account_id=account.username,
             )
 
         if not account.kaggle_api_token.startswith("KGAT_"):
@@ -542,11 +580,36 @@ class KaggleService:
             self._purge_kaggle_modules()
 
             try:
-                import kaggle  # noqa: F401
-                from kaggle.api.kaggle_api_extended import KaggleApi
+                try:
+                    import kaggle  # noqa: F401
+                    from kaggle.api.kaggle_api_extended import KaggleApi
+                except Exception as e:
+                    # Import/availability of the shared client is systemic: every
+                    # account fails identically, so callers must not treat this
+                    # as a single account's problem.
+                    raise KaggleClientSetupError(
+                        f"Failed to import the Kaggle client library: {e}"
+                    ) from e
 
-                api = KaggleApi()
-                api.authenticate()
+                try:
+                    api = KaggleApi()
+                except Exception as e:
+                    raise KaggleClientSetupError(
+                        f"Failed to construct the Kaggle API client: {e}"
+                    ) from e
+
+                try:
+                    api.authenticate()
+                except Exception as e:
+                    self._log_http_error_detail(
+                        e, f"Kaggle authentication failed for account {account.username}"
+                    )
+                    raise KaggleAccountOperationError(
+                        f"Kaggle authentication failed for account "
+                        f"{account.username}: {e}",
+                        account_id=account.username,
+                    ) from e
+
                 yield api
             finally:
                 def _restore(var, previous):
@@ -667,7 +730,18 @@ class KaggleService:
         deployment: DeploymentState,
         config: OrchestratorConfig,
     ) -> tuple:
-        """Pushes a notebook (kernel) to Kaggle via kernels_push, returns (notebook_id, notebook_url)."""
+        """Pushes a notebook (kernel) to Kaggle via kernels_push, returns (notebook_id, notebook_url).
+
+        Failure taxonomy:
+
+        - local filesystem / JSON serialization failures (writing the kernel
+          directory and metadata) propagate unchanged — they are systemic, not
+          account-scoped;
+        - shared client setup failures propagate as :class:`KaggleClientSetupError`;
+        - account credentials / authentication and Kaggle push rejections raise
+          :class:`KaggleAccountOperationError` (account-scoped), which the caller
+          may retry on another account.
+        """
 
         def _push():
             notebook_slug = f"{NOTEBOOK_SLUG_PREFIX}{deployment.deployment_id}"
@@ -720,29 +794,32 @@ class KaggleService:
                 f"machine_shape={machine_shape!r} for deployment {deployment.deployment_id}"
             )
 
-            try:
-                with self._authenticated_api(account) as api:
+            # Account-scoped remote operation. ``_authenticated_api`` already
+            # raises typed errors for missing credentials / auth rejection and
+            # shared client setup; only the push itself needs translating here.
+            with self._authenticated_api(account) as api:
+                try:
                     push_result = api.kernels_push(kernel_dir)
-                    logger.info(f"kernels_push result for {kernel_id}: {push_result!r}")
+                except Exception as e:
+                    self._log_http_error_detail(e, f"kernels_push failed for {kernel_id}")
+                    raise KaggleAccountOperationError(
+                        f"kernels_push failed for {kernel_id}: {e}",
+                        account_id=account.username,
+                    ) from e
 
-                    push_error = getattr(push_result, "error", None)
-                    if push_error:
-                        raise RuntimeError(f"kernels_push reported an error: {push_error}")
-            except Exception as e:
-                self._log_http_error_detail(e, f"kernels_push failed for {kernel_id}")
-                raise
+                logger.info(f"kernels_push result for {kernel_id}: {push_result!r}")
+
+                push_error = getattr(push_result, "error", None)
+                if push_error:
+                    raise KaggleAccountOperationError(
+                        f"kernels_push reported an error for {kernel_id}: {push_error}",
+                        account_id=account.username,
+                    )
 
             notebook_url = f"https://www.kaggle.com/code/{account.username}/{notebook_slug}"
             return notebook_slug, notebook_url
 
-        try:
-            notebook_id, notebook_url = await asyncio.get_event_loop().run_in_executor(None, _push)
-            return notebook_id, notebook_url
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Failed to upload notebook: {e}")
-            raise HTTPException(status_code=500, detail=f"Notebook upload failed: {e}")
+        return await asyncio.get_event_loop().run_in_executor(None, _push)
 
     async def get_notebook_last_run_time(
         self, notebook_slug: str, account: AccountState
