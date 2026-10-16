@@ -7,7 +7,6 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from './ConfirmDialog';
 import { QueryErrorState } from './QueryErrorState';
-import { JsonViewer } from './JsonViewer';
 import {
   Table,
   TableBody,
@@ -31,25 +30,10 @@ import {
   Server,
   Skull,
   Radio,
-  Clock,
-  ChevronDown,
-  ChevronUp,
-  Hash,
-  ExternalLink,
-  Copy,
-  Check,
   Loader2,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/hooks/use-toast';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-} from '@/components/ui/dialog';
-import { ScrollArea } from '@/components/ui/scroll-area';
 
 interface WorkerGpuStats {
   name?: string | null;
@@ -89,42 +73,13 @@ interface ProxyHealthResponse {
   in_flight_jobs: number;
 }
 
-interface RequestLogEntry {
-  timestamp: string;
-  endpoint: string;
-  method: string;
-  worker_id: string | null;
-  status_code: number;
-  request: Record<string, any>;
-  response: Record<string, any>;
-}
-
 export function ProxyDashboardTab() {
   const { secret, orchestratorUrl } = useAuth();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [ctxInputs, setCtxInputs] = useState<Record<string, string>>({});
-  const [selectedLog, setSelectedLog] = useState<RequestLogEntry | null>(null);
-  const [copiedReq, setCopiedReq] = useState(false);
-  const [copiedRes, setCopiedRes] = useState(false);
   const [killWorkerTarget, setKillWorkerTarget] = useState<string | null>(null);
   const [killAllOpen, setKillAllOpen] = useState(false);
-
-  const handleCopyJson = (data: unknown, type: 'req' | 'res') => {
-    const jsonStr = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-    navigator.clipboard.writeText(jsonStr);
-    if (type === 'req') {
-      setCopiedReq(true);
-      setTimeout(() => setCopiedReq(false), 2000);
-    } else {
-      setCopiedRes(true);
-      setTimeout(() => setCopiedRes(false), 2000);
-    }
-    toast({
-      title: 'Copied to Clipboard',
-      description: `${type === 'req' ? 'Request' : 'Response'} JSON copied to clipboard.`,
-    });
-  };
 
   // Helper for authenticated fetch
   const authFetch = async (path: string, options: RequestInit = {}) => {
@@ -160,19 +115,6 @@ export function ProxyDashboardTab() {
   } = useQuery<ProxyHealthResponse>({
     queryKey: ['proxy-health'],
     queryFn: () => authFetch('/health'),
-    refetchInterval: 3000,
-  });
-
-  // Poll Proxy Logs every 3 seconds
-  const {
-    data: logsData,
-    isLoading: isLogsLoading,
-    isError: isLogsError,
-    error: logsError,
-    refetch: refetchLogs,
-  } = useQuery<{ logs: RequestLogEntry[] }>({
-    queryKey: ['proxy-logs'],
-    queryFn: () => authFetch('/api/proxy-logs'),
     refetchInterval: 3000,
   });
 
@@ -279,17 +221,14 @@ export function ProxyDashboardTab() {
             <Server className="w-5 h-5 text-primary" /> Proxy & Fleet Dashboard
           </h2>
           <p className="text-sm text-muted-foreground">
-            Real-time multi-worker router state, GPU metrics, and inference request logging.
+            Real-time multi-worker router state and GPU metrics.
           </p>
         </div>
         <div className="flex items-center gap-2">
           <Button
             variant="outline"
             size="sm"
-            onClick={() => {
-              refetchHealth();
-              refetchLogs();
-            }}
+            onClick={() => refetchHealth()}
             disabled={isHealthFetching}
           >
             <RefreshCw className={cn('w-4 h-4 mr-2', isHealthFetching && 'animate-spin')} />
@@ -512,190 +451,6 @@ export function ProxyDashboardTab() {
       </Card>
       </>
       )}
-
-      {/* Inference Request Logs (Token Counts & Request History) */}
-      <Card className="border-border/60 shadow-sm overflow-hidden">
-        <CardHeader className="pb-3">
-          <div className="flex justify-between items-center">
-            <div>
-              <CardTitle className="text-base font-semibold flex items-center gap-2">
-                <Hash className="w-4 h-4 text-primary" /> Last 3 Request Logs & Token Counts
-              </CardTitle>
-              <CardDescription>Detailed token metrics and status for recent inference requests.</CardDescription>
-            </div>
-            <Button variant="ghost" size="sm" onClick={() => refetchLogs()} disabled={isLogsLoading}>
-              <RefreshCw className={cn('w-3.5 h-3.5 mr-1', isLogsLoading && 'animate-spin')} /> Refresh Logs
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-3 overflow-x-auto w-full pb-4">
-          {isLogsError ? (
-            <QueryErrorState
-              title="Failed to load request logs"
-              error={logsError}
-              onRetry={() => refetchLogs()}
-              compact
-            />
-          ) : !logsData?.logs || logsData.logs.length === 0 ? (
-            <div className="p-8 text-center text-muted-foreground font-mono text-xs border border-dashed rounded-md">
-              No recent inference requests logged yet.
-            </div>
-          ) : (
-            <div className="space-y-3 min-w-[750px] px-1">
-              {logsData.logs.slice(0, 3).map((log, idx) => {
-                const promptTokens = log.response?.usage?.prompt_tokens ?? log.response?.prompt_tokens ?? 0;
-                const completionTokens = log.response?.usage?.completion_tokens ?? log.response?.completion_tokens ?? 0;
-                const totalTokens = log.response?.usage?.total_tokens ?? log.response?.total_tokens ?? (promptTokens + completionTokens);
-                const modelName = log.request?.model || 'unknown';
-
-                return (
-                  <div
-                    key={idx}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSelectedLog(log)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setSelectedLog(log);
-                      }
-                    }}
-                    aria-label={`View ${log.method} ${log.endpoint} request details`}
-                    className="border border-border/60 rounded-md bg-card p-3.5 space-y-2 font-mono text-xs cursor-pointer hover:border-primary/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring transition-colors shadow-sm overflow-x-auto scrollbar-thin"
-                  >
-                    <div className="flex justify-between items-center min-w-max gap-4 pr-2">
-                      <div className="flex items-center gap-2 whitespace-nowrap">
-                        <Badge variant="outline" className="text-xs bg-primary/10 border-primary/20 text-primary font-semibold whitespace-nowrap">
-                          {log.method}
-                        </Badge>
-                        <span className="font-semibold text-foreground whitespace-nowrap">{log.endpoint}</span>
-                        <Badge
-                          variant="outline"
-                          className={cn('whitespace-nowrap', log.status_code === 200 ? 'text-green-500 border-green-500/20' : 'text-red-500 border-red-500/20')}
-                        >
-                          {log.status_code}
-                        </Badge>
-                        <span className="text-muted-foreground text-[11px] font-sans whitespace-nowrap">Model: <strong className="text-foreground font-mono">{modelName}</strong></span>
-                        {log.worker_id && <span className="text-muted-foreground text-[11px] font-sans whitespace-nowrap">Worker: <strong className="text-foreground font-mono">{log.worker_id}</strong></span>}
-                      </div>
-                      <div className="flex items-center gap-2 text-muted-foreground text-[11px] whitespace-nowrap shrink-0">
-                        <Clock className="w-3.5 h-3.5" />
-                        <span>{new Date(log.timestamp).toLocaleTimeString()}</span>
-                        <ExternalLink className="w-3.5 h-3.5 ml-1 text-primary" />
-                      </div>
-                    </div>
-
-                    {/* Token Count Stats */}
-                    <div className="grid grid-cols-3 gap-2 bg-muted/40 p-2 rounded border border-border/40 text-center min-w-max md:min-w-0">
-                      <div>
-                        <span className="text-[10px] uppercase text-muted-foreground block font-sans whitespace-nowrap">Input (Prompt Tokens)</span>
-                        <span className="font-bold text-sm text-foreground">{promptTokens}</span>
-                      </div>
-                      <div>
-                        <span className="text-[10px] uppercase text-muted-foreground block font-sans whitespace-nowrap">Output (Completion Tokens)</span>
-                        <span className="font-bold text-sm text-foreground">{completionTokens}</span>
-                      </div>
-                      <div>
-                        <span className="text-[10px] uppercase text-muted-foreground block font-sans whitespace-nowrap">Total Tokens</span>
-                        <span className="font-bold text-sm text-primary">{totalTokens}</span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Log Details Modal Dialog */}
-      <Dialog open={!!selectedLog} onOpenChange={() => setSelectedLog(null)}>
-        <DialogContent className="w-full max-w-3xl max-h-[85vh] flex flex-col font-mono p-0 overflow-hidden">
-          <DialogHeader className="shrink-0 p-6 pb-3 border-b border-border/40">
-            <DialogTitle className="flex items-center gap-2 text-base font-bold">
-              <Hash className="w-4 h-4 text-primary" />
-              Inference Request & Response Details
-            </DialogTitle>
-            <DialogDescription className="text-xs font-mono text-muted-foreground break-all">
-              {selectedLog?.method} {selectedLog?.endpoint} &middot; Status {selectedLog?.status_code} &middot; {selectedLog?.timestamp ? new Date(selectedLog.timestamp).toLocaleString() : ''}
-            </DialogDescription>
-          </DialogHeader>
-
-          {selectedLog && (() => {
-            const promptTokens = selectedLog.response?.usage?.prompt_tokens ?? selectedLog.response?.prompt_tokens ?? 0;
-            const completionTokens = selectedLog.response?.usage?.completion_tokens ?? selectedLog.response?.completion_tokens ?? 0;
-            const totalTokens = selectedLog.response?.usage?.total_tokens ?? selectedLog.response?.total_tokens ?? (promptTokens + completionTokens);
-
-            return (
-              <div className="flex-1 overflow-y-auto p-6 pt-4 space-y-5">
-                {/* Token Summary */}
-                <div className="grid grid-cols-3 gap-2 w-full bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
-                  <div className="min-w-0">
-                    <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Input Tokens</span>
-                    <span className="font-bold text-sm md:text-base text-foreground block truncate">
-                      {promptTokens}
-                    </span>
-                  </div>
-                  <div className="min-w-0">
-                    <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Output Tokens</span>
-                    <span className="font-bold text-sm md:text-base text-foreground block truncate">
-                      {completionTokens}
-                    </span>
-                  </div>
-                  <div className="min-w-0">
-                    <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Total Tokens</span>
-                    <span className="font-bold text-sm md:text-base text-primary block truncate">
-                      {totalTokens}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Metadata */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs p-3 bg-card border border-border/60 rounded-md w-full min-w-0 shadow-sm">
-                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Model:</span> <span className="font-semibold text-foreground break-all">{selectedLog.request?.model || 'N/A'}</span></div>
-                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Worker ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.worker_id || 'N/A'}</span></div>
-                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Method:</span> <span className="font-semibold text-foreground">{selectedLog.method}</span></div>
-                  <div className="min-w-0"><span className="text-muted-foreground font-sans">Endpoint:</span> <span className="font-semibold text-foreground break-all">{selectedLog.endpoint}</span></div>
-                </div>
-
-                {/* Full Request Body */}
-                <div className="space-y-1.5 w-full min-w-0">
-                  <h4 className="text-xs font-semibold text-foreground uppercase font-sans flex items-center justify-between">
-                    <span>Request Body</span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
-                      onClick={() => handleCopyJson(selectedLog.request, 'req')}
-                    >
-                      {copiedReq ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedReq ? 'Copied!' : 'Copy JSON'}</span>
-                    </Button>
-                  </h4>
-                  <JsonViewer data={selectedLog.request} />
-                </div>
-
-                {/* Full Response Body */}
-                <div className="space-y-1.5 w-full min-w-0">
-                  <h4 className="text-xs font-semibold text-foreground uppercase font-sans flex items-center justify-between">
-                    <span>Response Body</span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
-                      onClick={() => handleCopyJson(selectedLog.response, 'res')}
-                    >
-                      {copiedRes ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedRes ? 'Copied!' : 'Copy JSON'}</span>
-                    </Button>
-                  </h4>
-                  <JsonViewer data={selectedLog.response} />
-                </div>
-              </div>
-            );
-          })()}
-        </DialogContent>
-      </Dialog>
 
       <ConfirmDialog
         open={killAllOpen}

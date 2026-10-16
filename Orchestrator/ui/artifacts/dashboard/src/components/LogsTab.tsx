@@ -39,6 +39,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { QueryErrorState } from './QueryErrorState';
 import { JsonViewer } from './JsonViewer';
+import { ChatView } from './ChatView';
 import {
   ScrollText,
   RefreshCw,
@@ -94,18 +95,18 @@ export function LogsTab() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [selectedLog, setSelectedLog] = useState<InferenceLogEntry | null>(null);
-  const [payloadTab, setPayloadTab] = useState<'response' | 'request'>('response');
+  const [payloadTab, setPayloadTab] = useState<'chat' | 'response' | 'request'>('chat');
   const [copiedRequest, setCopiedRequest] = useState(false);
   const [copiedResponse, setCopiedResponse] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   // When enabled, every log whose endpoint contains "/models" is excluded
   // (e.g. /v1/models and /v1/models/{id} listing calls).
-  const [ignoreModels, setIgnoreModels] = useState(false);
+  const [ignoreModels, setIgnoreModels] = useState(true);
 
-  // Opening a log always lands on the Response payload (the usual thing a
-  // developer wants to inspect) while keeping the Request one tab away.
+  // Opening a log lands on the Chat view (the whole conversation rendered as
+// bubbles); the raw Request/Response JSON is one tab away.
   const openLog = (log: InferenceLogEntry) => {
-    setPayloadTab('response');
+    setPayloadTab('chat');
     setSelectedLog(log);
   };
 
@@ -261,7 +262,7 @@ export function LogsTab() {
             Full request &amp; response history for every OpenAI-compatible inference call handled by the proxy.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant={ignoreModels ? 'default' : 'outline'}
             size="sm"
@@ -508,7 +509,7 @@ export function LogsTab() {
 
       {/* Log detail dialog */}
       <Dialog open={!!selectedLog} onOpenChange={() => setSelectedLog(null)}>
-        <DialogContent className="w-full max-w-3xl max-h-[85vh] flex! flex-col! grid-rows-[auto_minmax(0,1fr)] font-mono p-0 overflow-hidden!">
+        <DialogContent className="w-full max-w-3xl max-h-[88dvh] sm:max-h-[85vh] flex! flex-col! grid-rows-[auto_minmax(0,1fr)] font-mono p-0 overflow-hidden!">
           <DialogHeader className="shrink-0 p-6 pb-3 border-b border-border/40">
             <DialogTitle className="flex items-center gap-2 text-base font-bold">
               <ScrollText className="w-4 h-4 text-primary" />
@@ -526,7 +527,7 @@ export function LogsTab() {
             const t = selectedLog.usage?.total_tokens ?? p + c;
 
             return (
-              <div className="flex-1 min-h-0 flex flex-col gap-4 p-6 pt-4">
+              <div className="flex-1 min-h-0 flex flex-col gap-3 sm:gap-4 p-4 pt-3 sm:p-6 sm:pt-4">
                   {/* Token Summary */}
                   <div className="grid grid-cols-3 gap-2 w-full shrink-0 bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
                     <div className="min-w-0">
@@ -543,29 +544,30 @@ export function LogsTab() {
                     </div>
                   </div>
 
-                  {/* Metadata */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs p-3 shrink-0 bg-card border border-border/60 rounded-md w-full min-w-0 shadow-sm">
+                  {/* Metadata — Method/Endpoint/Status live in the header
+                      subtitle, so this stays compact on narrow screens. */}
+                  <div className="grid grid-cols-2 gap-1.5 md:gap-2 text-[11px] md:text-xs p-2.5 md:p-3 shrink-0 bg-card border border-border/60 rounded-md w-full min-w-0 shadow-sm">
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Model:</span> <span className="font-semibold text-foreground break-all">{selectedLog.model || 'N/A'}</span></div>
-                    <div className="min-w-0"><span className="text-muted-foreground font-sans">Worker ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.worker_id || 'N/A'}</span></div>
-                    <div className="min-w-0"><span className="text-muted-foreground font-sans">Method:</span> <span className="font-semibold text-foreground">{selectedLog.method}</span></div>
-                    <div className="min-w-0"><span className="text-muted-foreground font-sans">Endpoint:</span> <span className="font-semibold text-foreground break-all">{selectedLog.endpoint}</span></div>
-                    <div className="min-w-0"><span className="text-muted-foreground font-sans">Status:</span> <span className="font-semibold text-foreground font-mono">{selectedLog.status_code}</span></div>
+                    <div className="min-w-0"><span className="text-muted-foreground font-sans">Worker:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.worker_id || 'N/A'}</span></div>
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Streaming:</span> <span className="font-semibold text-foreground font-mono">{String(selectedLog.stream)}</span></div>
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Duration:</span> <span className="font-semibold text-foreground font-mono">{selectedLog.duration_ms != null ? `${Math.round(selectedLog.duration_ms)} ms` : 'N/A'}</span></div>
-                    <div className="min-w-0"><span className="text-muted-foreground font-sans">Log ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.id}</span></div>
+                    <div className="min-w-0 col-span-2"><span className="text-muted-foreground font-sans">Log ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.id}</span></div>
                   </div>
 
-                  {/* Payload tabs: Response first (the usual thing to inspect),
-                      Request one click away. The active viewer fills the
-                      remaining dialog height and is the single scroll region,
-                      so there is no nested scroll trap. */}
+                  {/* Payload tabs: Chat (whole conversation as markdown bubbles) first,
+                      then the raw Request/Response JSON. The active view fills
+                      the remaining dialog height and is the single scroll
+                      region, so there is no nested scroll trap. */}
                   <Tabs
                     value={payloadTab}
-                    onValueChange={(v) => setPayloadTab(v as 'response' | 'request')}
+                    onValueChange={(v) => setPayloadTab(v as 'chat' | 'response' | 'request')}
                     className="flex-1 min-h-0 flex flex-col"
                   >
-                    <div className="flex items-center justify-between gap-3 shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
                       <TabsList>
+                        <TabsTrigger value="chat" data-testid="tab-log-chat">
+                          Chat
+                        </TabsTrigger>
                         <TabsTrigger value="response" data-testid="tab-log-response">
                           Response
                         </TabsTrigger>
@@ -573,6 +575,7 @@ export function LogsTab() {
                           Request
                         </TabsTrigger>
                       </TabsList>
+                      {payloadTab !== 'chat' && (
                       <Button
                         variant="ghost"
                         size="sm"
@@ -596,7 +599,11 @@ export function LogsTab() {
                             : 'Copy JSON'}
                         </span>
                       </Button>
+                      )}
                     </div>
+                    <TabsContent value="chat" className="flex-1 min-h-0 flex flex-col">
+                      <ChatView entry={selectedLog} />
+                    </TabsContent>
                     <TabsContent value="response" className="flex-1 min-h-0 flex flex-col">
                       <JsonViewer data={selectedLog.response} fill />
                     </TabsContent>
