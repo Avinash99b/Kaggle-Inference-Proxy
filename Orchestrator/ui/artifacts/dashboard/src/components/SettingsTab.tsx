@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react';
-import { useSettings } from '@/context/SettingsContext';
 import { formatDuration } from '@/lib/sessionLimit';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -47,7 +46,6 @@ import { cn } from '@/lib/utils';
 export function SettingsTab() {
   const { toast } = useToast();
   const { invalidateSettings, invalidateAccounts } = useQueryInvalidation();
-  const { sessionLimitHours, setSessionLimitHours } = useSettings();
 
   // -------------------------------------------------------------------------
   // Queries & Mutations
@@ -115,7 +113,6 @@ export function SettingsTab() {
       const auth = (orchData as any).authentication || {};
 
       setOrchDraft({
-        session_limit_hours: g.session_limit_hours ?? 11.0,
         max_deployment_age_hours: g.max_deployment_age_hours ?? 12.0,
         completed_deployment_retention_days: g.completed_deployment_retention_days ?? 10.0,
         machine_shape: d.machine_shape ?? 'NvidiaTeslaT4',
@@ -185,10 +182,6 @@ export function SettingsTab() {
       await updateOrchMutation.mutateAsync({
         data: payload,
       });
-
-      if (orchDraft.session_limit_hours) {
-        setSessionLimitHours(Number(orchDraft.session_limit_hours));
-      }
 
       setOrchSaved(true);
       invalidateSettings();
@@ -565,29 +558,12 @@ export function SettingsTab() {
               <div>
                 <h3 className="text-sm font-semibold text-foreground">Session & Lifecycle Policies</h3>
                 <p className="text-xs text-muted-foreground">
-                  Control worker session thresholds, auto-cleanup intervals, and finished deployment retention.
+                  Control the deployment age limit (also used for the dashboard urgency countdown), auto-cleanup intervals, and finished deployment retention.
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="space-y-1.5">
-                <Label htmlFor="orch-session-limit" className="text-xs font-medium text-foreground">Session Limit Warning (Hours)</Label>
-                <Input
-                  id="orch-session-limit"
-                  type="number"
-                  step="0.5"
-                  min="0.5"
-                  max="24"
-                  value={orchDraft.session_limit_hours ?? 11.0}
-                  onChange={(e) =>
-                    setOrchDraft({ ...orchDraft, session_limit_hours: parseFloat(e.target.value) || 11.0 })
-                  }
-                  className="bg-background text-sm font-mono"
-                />
-                <p className="text-[10px] text-muted-foreground">Used for visual dashboard urgency countdown.</p>
-              </div>
-
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <Label htmlFor="orch-max-age" className="text-xs font-medium text-foreground">Max Deployment Age (Hours)</Label>
                 <Input
@@ -596,9 +572,9 @@ export function SettingsTab() {
                   step="1"
                   min="1"
                   max="72"
-                  value={orchDraft.max_deployment_age_hours ?? 24.0}
+                  value={orchDraft.max_deployment_age_hours ?? 12.0}
                   onChange={(e) =>
-                    setOrchDraft({ ...orchDraft, max_deployment_age_hours: parseFloat(e.target.value) || 24.0 })
+                    setOrchDraft({ ...orchDraft, max_deployment_age_hours: parseFloat(e.target.value) || 12.0 })
                   }
                   className="bg-background text-sm font-mono"
                 />

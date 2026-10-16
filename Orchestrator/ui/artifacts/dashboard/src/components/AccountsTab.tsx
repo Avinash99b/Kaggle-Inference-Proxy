@@ -180,12 +180,18 @@ export function AccountsTab() {
     ? [...data.accounts].sort((a, b) => b.gpu_quota_remaining_seconds - a.gpu_quota_remaining_seconds)
     : [];
 
-  // Map account_id → running deployment so we can show session progress
-  const runningByAccount = new Map<string, Deployment>();
+  // Map account_id → running deployments so we can show session progress for
+  // every deployment on the account (an account can host several at once).
+  const runningByAccount = new Map<string, Deployment[]>();
   for (const dep of deploymentsData?.deployments ?? []) {
     const status = (dep as { notebook_status?: string }).notebook_status ?? dep.status;
     if (status === 'running') {
-      runningByAccount.set(dep.account_id, dep);
+      const existing = runningByAccount.get(dep.account_id);
+      if (existing) {
+        existing.push(dep);
+      } else {
+        runningByAccount.set(dep.account_id, [dep]);
+      }
     }
   }
 
@@ -266,7 +272,7 @@ export function AccountsTab() {
             ) : (
               sortedAccounts.map((account) => {
                 const isOnline = (Date.now() / 1000) - account.last_quota_update < 720;
-                const runningDep = runningByAccount.get(account.username);
+                const runningDeps = runningByAccount.get(account.username) ?? [];
 
                 return (
                   <TableRow
@@ -300,10 +306,24 @@ export function AccountsTab() {
 
                     {hasAnySessions && (
                       <TableCell>
-                        {runningDep ? (
-                          <SessionCell deployment={runningDep} />
-                        ) : (
+                        {runningDeps.length === 0 ? (
                           <span className="text-xs text-muted-foreground/40 font-mono">—</span>
+                        ) : runningDeps.length === 1 ? (
+                          <SessionCell deployment={runningDeps[0]} />
+                        ) : (
+                          <div className="flex flex-col gap-2.5">
+                            {runningDeps.map((dep) => (
+                              <div key={dep.deployment_id} className="flex flex-col gap-0.5">
+                                <span
+                                  className="text-[11px] font-medium text-muted-foreground truncate max-w-[180px]"
+                                  title={dep.model_name || dep.deployment_id}
+                                >
+                                  {dep.model_name || dep.deployment_id}
+                                </span>
+                                <SessionCell deployment={dep} />
+                              </div>
+                            ))}
+                          </div>
                         )}
                       </TableCell>
                     )}

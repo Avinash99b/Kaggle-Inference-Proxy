@@ -1,8 +1,10 @@
 /**
- * Default session cap (11 hours) used when the user hasn't configured one.
- * The actual limit used at runtime comes from SettingsContext.
+ * Default session cap (12 hours) used when the user hasn't configured one.
+ * Mirrors the orchestrator's `general.max_deployment_age_hours` default, which
+ * is what actually expires deployments at runtime. The live value comes from
+ * SettingsContext (synced from that setting).
  */
-export const DEFAULT_SESSION_LIMIT_SECONDS = 11 * 3600; // 39 600 s
+export const DEFAULT_SESSION_LIMIT_SECONDS = 12 * 3600; // 43 200 s
 
 export type SessionUrgency = 'safe' | 'warning' | 'critical';
 
@@ -20,8 +22,11 @@ export interface SessionInfo {
  *
  * Urgency thresholds are expressed as fractions of `limitSeconds` so they
  * scale automatically when the user changes their session limit:
- *   • warning  — elapsed > 63.6 % of limit  (≈ 7 h out of 11 h default)
- *   • critical — elapsed > 86.4 % of limit  (≈ 9.5 h out of 11 h default)
+ *   • warning  — elapsed > 58.3 % of limit  (≈ 7 h out of 12 h default)
+ *   • critical — elapsed > 79.2 % of limit  (≈ 9.5 h out of 12 h default)
+ *
+ * The limit trails the orchestrator's `max_deployment_age_hours` setting
+ * (default 12 h), which is when the backend auto-expires a deployment.
  */
 export function getSessionInfo(
   sinceUnix: number,
@@ -34,8 +39,8 @@ export function getSessionInfo(
   const progressFraction = Math.min(1, elapsedSeconds / limit);
 
   let urgency: SessionUrgency = 'safe';
-  if (progressFraction >= 7 / 11)  urgency = 'warning';
-  if (progressFraction >= 9.5 / 11) urgency = 'critical';
+  if (progressFraction >= 7 / 12)  urgency = 'warning';
+  if (progressFraction >= 9.5 / 12) urgency = 'critical';
 
   return { elapsedSeconds, remainingSeconds, progressFraction, urgency };
 }

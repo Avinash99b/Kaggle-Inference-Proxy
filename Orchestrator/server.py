@@ -57,6 +57,11 @@ except (ImportError, ValueError):
 
 logger = logging.getLogger(__name__)
 
+# Upper bound on ids accepted by a single POST /api/bulk-redeploy request. Each
+# entry provisions a full new deployment, so it is bounded independently of the
+# (cheaper) bulk-delete limit.
+MAX_BULK_REDEPLOY_COUNT = 50
+
 # Global orchestrator instance holder
 _global_orchestrator: Optional[Orchestrator] = None
 
@@ -736,6 +741,54 @@ async def bulk_delete(body: dict):
     return await orch.bulk_delete_deployments(list(deployment_ids))
 
 
+async def bulk_redeploy(body: dict):
+    """Redeploy multiple existing deployments as brand-new deployments.
+
+    For each id a new deployment is created, copying the original's workload
+    settings. ``overrides`` may replace the notebook/script source (the UI lets
+    the user upload a ``.ipynb`` or ``.py``); it is validated strictly so a
+    malformed option is a clean 400 rather than a 500. Per-id outcomes are
+    reported in ``results`` and a failure for one id never aborts the batch.
+    """
+    orch = get_orchestrator()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+    deployment_ids = body.get("deployment_ids")
+    if not isinstance(deployment_ids, list) or not deployment_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="'deployment_ids' must be a non-empty list.",
+        )
+    if len(deployment_ids) > MAX_BULK_REDEPLOY_COUNT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'deployment_ids' must contain at most {MAX_BULK_REDEPLOY_COUNT} ids.",
+        )
+    if any(not isinstance(dep_id, str) for dep_id in deployment_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="'deployment_ids' must be a list of strings.",
+        )
+
+    overrides = body.get("overrides")
+    if overrides is not None:
+        if not isinstance(overrides, dict):
+            raise HTTPException(status_code=400, detail="'overrides' must be a JSON object.")
+        if overrides.get("notebook_json") is not None and not isinstance(overrides["notebook_json"], dict):
+            raise HTTPException(
+                status_code=400, detail="'overrides.notebook_json' must be a JSON object."
+            )
+        for key in ("notebook_filename", "script_source", "script_entrypoint"):
+            value = overrides.get(key)
+            if value is not None and not isinstance(value, str):
+                raise HTTPException(
+                    status_code=400, detail=f"'overrides.{key}' must be a string."
+                )
+
+    return await orch.bulk_redeploy_deployments(list(deployment_ids), overrides)
+
+
 async def list_model_files(repo: str):
     """List GGUF files in HuggingFace repo."""
     orch = get_orchestrator()
@@ -1270,6 +1323,7 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     app.add_api_route("/api/bulk-deployments", bulk_deploy, methods=["POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/bulk-deployments/{job_id}", get_bulk_deployment_job, methods=["GET"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/bulk-delete", bulk_delete, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/bulk-redeploy", bulk_redeploy, methods=["POST"], dependencies=[Depends(require_shared_secret)])
 
     # Settings - Orchestrator Runtime Settings
     app.add_api_route("/api/settings/orchestrator", get_orchestrator_settings, methods=["GET"], dependencies=[Depends(require_shared_secret)])

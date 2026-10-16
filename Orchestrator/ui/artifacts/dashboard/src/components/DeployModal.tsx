@@ -139,7 +139,7 @@ function isManagedNotebookCell(cell: unknown): boolean {
  * original or disturbing user cells/order. Returns a shallow-cloned notebook
  * with a filtered cells array; non-notebook input is returned unchanged.
  */
-function stripOrchestratorManagedCells(notebook: any): any {
+export function stripOrchestratorManagedCells(notebook: any): any {
   if (!notebook || typeof notebook !== 'object' || !Array.isArray(notebook.cells)) {
     return notebook;
   }

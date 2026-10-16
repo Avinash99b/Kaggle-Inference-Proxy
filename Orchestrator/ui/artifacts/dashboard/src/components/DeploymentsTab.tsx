@@ -11,6 +11,8 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { QueryErrorState } from './QueryErrorState';
 import { DeploymentDetailDialog } from './DeploymentDetailDialog';
 import { BulkDeployDialog } from './BulkDeployDialog';
+import { BulkRedeployDialog } from './BulkRedeployDialog';
+import type { BulkRedeployResponse } from './BulkRedeployDialog';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
@@ -121,6 +123,7 @@ export function DeploymentsTab() {
   // survives page/filter changes, and ids are inherently deduped by the Map.
   const [selected, setSelected] = useState<Map<string, string>>(() => new Map());
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkRedeployOpen, setBulkRedeployOpen] = useState(false);
 
   // Guard so the terminal result is toasted/invalidated exactly once per job.
   const notifiedJobRef = useRef<string | null>(null);
@@ -365,6 +368,21 @@ export function DeploymentsTab() {
     );
   };
 
+  // ------------------------------------------------------------------ #
+  // Bulk redeploy
+  // ------------------------------------------------------------------ #
+  const handleBulkRedeployDone = (result: BulkRedeployResponse) => {
+    const created = result.created ?? 0;
+    const failed = result.failed ?? 0;
+    toast({
+      title: `${created} redeployed${failed ? `, ${failed} failed` : ''}`,
+    });
+    invalidateDeployments();
+    invalidateAccounts();
+    setSelected(new Map());
+    setBulkRedeployOpen(false);
+  };
+
   // Server returns only this page's lightweight, already-filtered records,
   // newest-first. Keep a defensive client sort so ties/clock skew stay stable.
   const pageDeployments = useMemo(
@@ -404,6 +422,14 @@ export function DeploymentsTab() {
   );
 
   const hiddenCount = pageDeployments.length - visibleDeployments.length;
+
+  // Resolve selected ids to the deployment objects we know about from the
+  // current list (for type/account lookup). Ids selected on another page/filter
+  // have no object here and are only forwarded as ids.
+  const selectedDeployments = useMemo(
+    () => pageDeployments.filter((dep) => selected.has(dep.deployment_id)),
+    [pageDeployments, selected],
+  );
 
   // NOTE: "all" intentionally means all *currently visible* cards on the
   // current server-side page after the active status filter and showAll hiding,
@@ -474,6 +500,17 @@ export function DeploymentsTab() {
           >
             <Trash2 className="w-3.5 h-3.5" />
             Delete selected
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setBulkRedeployOpen(true)}
+            disabled={selected.size === 0}
+            className="gap-1.5 h-8 px-2.5 text-xs border-border/60"
+            data-testid="button-bulk-redeploy"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Redeploy selected ({selected.size})
           </Button>
           <Button
             variant="secondary"
@@ -1038,6 +1075,14 @@ export function DeploymentsTab() {
         open={bulkDeployOpen}
         onOpenChange={setBulkDeployOpen}
         onJobStarted={startBulkJob}
+      />
+
+      <BulkRedeployDialog
+        open={bulkRedeployOpen}
+        onOpenChange={setBulkRedeployOpen}
+        deployments={selectedDeployments}
+        deploymentIds={Array.from(selected.keys())}
+        onDone={handleBulkRedeployDone}
       />
 
       <DeploymentDetailDialog

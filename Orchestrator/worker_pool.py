@@ -9,6 +9,7 @@ Worker pool management, orchestration engine, and lifecycle loops for Kaggle wor
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 import json
@@ -2518,6 +2519,140 @@ class Orchestrator:
         return {
             "requested": len(results),
             "deleted": deleted,
+            "failed": failed,
+            "not_found": not_found,
+            "results": results,
+        }
+
+    # ------------------------------------------------------------------ #
+    # Bulk redeploy (existing deployments -> new deployments)
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _redeploy_kwargs(dep: DeploymentState, overrides: Optional[dict]) -> dict:
+        """Build ``create_deployment`` kwargs from an existing deployment.
+
+        ``config`` and ``workload_spec`` are deep-copied so the original
+        deployment is never mutated (neither by the redeploy itself nor by
+        ``create_deployment``'s in-place normalization). Source overrides are
+        applied per workload type:
+
+        - ``script_source`` / ``script_entrypoint`` for script deployments;
+        - ``notebook_json`` / ``notebook_filename`` for notebook deployments.
+
+        ``model_name`` (and, for model deployments, repo/file/mmproj/config) are
+        carried over from the original so the new deployment matches it.
+        """
+        overrides = overrides or {}
+        workload_type = getattr(dep, "workload_type", WORKLOAD_TYPE_MODEL) or WORKLOAD_TYPE_MODEL
+
+        workload_spec = copy.deepcopy(dep.workload_spec) if dep.workload_spec is not None else None
+
+        if workload_type == WORKLOAD_TYPE_SCRIPT:
+            if workload_spec is None:
+                workload_spec = {}
+            if overrides.get("script_source") is not None:
+                workload_spec["script_source"] = overrides["script_source"]
+            if overrides.get("script_entrypoint") is not None:
+                workload_spec["entrypoint"] = overrides["script_entrypoint"]
+        elif workload_type == WORKLOAD_TYPE_NOTEBOOK:
+            if workload_spec is None:
+                workload_spec = {}
+            if overrides.get("notebook_json") is not None:
+                workload_spec["notebook_json"] = copy.deepcopy(overrides["notebook_json"])
+            if overrides.get("notebook_filename") is not None:
+                workload_spec["filename"] = overrides["notebook_filename"]
+
+        return {
+            "workload_type": workload_type,
+            "workload_spec": workload_spec,
+            "model_repo": dep.model_repo,
+            "model_file": dep.model_file,
+            "model_name": dep.model_name,
+            "mmproj_file": dep.mmproj_file,
+            "config": copy.deepcopy(dep.config) if dep.config is not None else None,
+            "enable_gpu": getattr(dep, "enable_gpu", True),
+            "keep_alive": getattr(dep, "keep_alive", False),
+            "is_persistent": getattr(dep, "is_persistent", False),
+            "is_public": getattr(dep, "is_public", True),
+            "rotation_strategy": getattr(dep, "rotation_strategy", ROTATION_STRATEGY_DRAIN),
+            "rotation_threshold_minutes": getattr(
+                dep, "rotation_threshold_minutes", DEFAULT_ROTATION_THRESHOLD_MINUTES
+            ),
+        }
+
+    async def bulk_redeploy_deployments(
+        self, deployment_ids: List[str], overrides: Optional[dict] = None
+    ) -> dict:
+        """Create a new deployment for each existing deployment id.
+
+        Contract:
+        - ids are de-duplicated preserving first-occurrence order; a duplicate
+          produces no second result.
+        - An unknown id is reported with status ``not_found``.
+        - Each known id copies the original's workload settings (deep-copied
+          mutable values) and may override the notebook/script source via
+          ``overrides``.
+        - The target account prefers the original, then falls back to the first
+          candidate account with capacity, then back to the original so
+          ``create_deployment`` raises ``CapacityUnavailableError``.
+        - A failure for one id (capacity/HTTP/any exception) is recorded and the
+          batch continues; it never aborts the whole request.
+        """
+        overrides = overrides or {}
+        results: List[dict] = []
+        seen: Set[str] = set()
+        created = 0
+        failed = 0
+        not_found = 0
+
+        for raw_id in deployment_ids:
+            deployment_id = raw_id.strip() if isinstance(raw_id, str) else raw_id
+
+            if deployment_id in seen:
+                # Dedupe preserving first occurrence; emit no second result.
+                continue
+            seen.add(deployment_id)
+
+            dep = self.deployments.get(deployment_id) if isinstance(deployment_id, str) else None
+            if dep is None:
+                not_found += 1
+                results.append({"deployment_id": deployment_id, "status": "not_found"})
+                continue
+
+            kwargs = self._redeploy_kwargs(dep, overrides)
+
+            # Prefer the original account when it still has a free slot;
+            # otherwise use the first candidate with capacity, falling back to
+            # the original so create_deployment surfaces the capacity error.
+            account_id = dep.account_id
+            if not self.account_has_capacity(account_id):
+                candidates = self._bulk_candidate_accounts(set())
+                account_id = candidates[0].username if candidates else dep.account_id
+
+            try:
+                new_dep = await self.create_deployment(account_id=account_id, **kwargs)
+            except Exception as e:
+                failed += 1
+                detail = getattr(e, "detail", None)
+                results.append({
+                    "deployment_id": deployment_id,
+                    "status": "failed",
+                    "error": detail if detail is not None else str(e),
+                })
+                continue
+
+            created += 1
+            results.append({
+                "deployment_id": deployment_id,
+                "status": "created",
+                "account_id": new_dep.account_id,
+                "new_deployment_id": new_dep.deployment_id,
+            })
+
+        return {
+            "requested": len(deployment_ids),
+            "created": created,
             "failed": failed,
             "not_found": not_found,
             "results": results,

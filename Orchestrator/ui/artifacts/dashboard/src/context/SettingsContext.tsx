@@ -29,7 +29,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const [hours, setHoursState] = useState<number>(() => readStoredHours());
 
   const setSessionLimitHours = useCallback((h: number) => {
-    const clamped = Math.max(0.5, Math.min(24, h));
+    const clamped = Math.max(0.5, Math.min(72, h));
     setHoursState(clamped);
     try {
       localStorage.setItem(STORAGE_KEY, String(clamped));
