@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { cn } from '@/lib/utils';
 
 /**
  * Read-only, syntax-highlighted JSON viewer with line numbers.
@@ -6,11 +7,29 @@ import type { ReactNode } from 'react';
  * Extracted from `ProxyDashboardTab` so the request/response bodies rendered
  * there and in `LogsTab` share one implementation (highlighting, line numbers,
  * scrolling) instead of drifting apart.
+ *
+ * By default the viewer is capped at `max-h-[420px]` and scrolls itself. Pass
+ * `fill` to instead stretch to the available height and act as the single
+ * scroll region (used by the Logs dialog so it does not nest scroll containers).
  */
-export function JsonViewer({ data }: { data: unknown }) {
+export function JsonViewer({
+  data,
+  fill = false,
+  className,
+}: {
+  data: unknown;
+  fill?: boolean;
+  className?: string;
+}) {
   if (data === undefined || data === null) {
     return (
-      <div className="p-4 bg-slate-950/80 rounded-md border border-border/60 text-slate-500 text-xs font-mono">
+      <div
+        className={cn(
+          'p-4 bg-slate-950/80 rounded-md border border-border/60 text-slate-500 text-xs font-mono',
+          fill && 'h-full',
+          className,
+        )}
+      >
         null
       </div>
     );
@@ -21,7 +40,13 @@ export function JsonViewer({ data }: { data: unknown }) {
   const lines = jsonString.split('\n');
 
   return (
-    <div className="max-h-[420px] h-auto w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all shadow-inner">
+    <div
+      className={cn(
+        'w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all shadow-inner',
+        fill ? 'h-full' : 'max-h-[420px] h-auto',
+        className,
+      )}
+    >
       <div className="table w-full border-collapse font-mono">
         {lines.map((line, lineIdx) => {
           let lastIndex = 0;

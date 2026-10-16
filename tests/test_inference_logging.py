@@ -218,6 +218,27 @@ class TestPagination(_LogStoreTestBase):
         res = proxy_config.get_inference_logs(offset=0, limit=0)
         self.assertEqual(res["limit"], 1)
 
+    def test_exclude_endpoint_filters_before_pagination(self):
+        base = int(time.time() * 1000)
+        self._write_raw([
+            {"id": "a", "timestamp": "t1", "timestamp_ms": base + 3,
+             "endpoint": "/v1/models"},
+            {"id": "b", "timestamp": "t2", "timestamp_ms": base + 2,
+             "endpoint": "/v1/chat/completions"},
+            {"id": "c", "timestamp": "t3", "timestamp_ms": base + 1,
+             "endpoint": "/v1/models/gpt"},
+            {"id": "d", "timestamp": "t4", "timestamp_ms": base + 0,
+             "endpoint": "/v1/embeddings"},
+        ])
+        res = proxy_config.get_inference_logs(0, 10, exclude_endpoint="/models")
+        self.assertEqual([e["id"] for e in res["logs"]], ["b", "d"])
+        self.assertEqual(res["total"], 2)
+        # No exclusion returns everything.
+        self.assertEqual(proxy_config.get_inference_logs(0, 10)["total"], 4)
+        # Case-insensitive substring match.
+        self.assertEqual(
+            proxy_config.get_inference_logs(0, 10, exclude_endpoint="MODELS")["total"], 2)
+
 
 class TestClearAndExport(_LogStoreTestBase):
     def test_clear_empties_store(self):
@@ -454,6 +475,18 @@ class TestInferenceLogEndpoints(unittest.TestCase):
         dele = self.client.delete("/api/inference-logs", headers=self.headers)
         self.assertEqual(dele.status_code, 200)
         self.assertEqual(dele.json()["status"], "cleared")
+
+    def test_exclude_endpoint_query_param(self):
+        proxy_config.CONFIG.setdefault("logging", {})["inference_log_retention_days"] = 3.0
+        for ep in ("/v1/models", "/v1/chat/completions", "/v1/models/abc"):
+            proxy_config._sync_log_proxy_request(ep, "POST", {"model": "m"}, {"usage": {}}, 200)
+        res = self.client.get(
+            "/api/inference-logs", headers=self.headers,
+            params={"offset": 0, "limit": 50, "exclude_endpoint": "/models"})
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["logs"][0]["endpoint"], "/v1/chat/completions")
 
 
 if __name__ == "__main__":

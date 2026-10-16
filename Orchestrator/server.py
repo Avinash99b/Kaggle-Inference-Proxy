@@ -977,8 +977,13 @@ def _proxy_fetch_context():
     return proxy_base, headers
 
 
-async def get_inference_logs(offset: int = 0, limit: int = 50):
+async def get_inference_logs(offset: int = 0, limit: int = 50,
+                             exclude_endpoint: Optional[str] = None):
     """Page through proxy inference logs, preferring the co-located proxy.
+
+    ``exclude_endpoint`` (optional) removes entries whose endpoint contains the
+    given substring (case-insensitive) before pagination — e.g. the dashboard's
+    "Ignore /models" toggle passes ``/models``.
 
     On proxy failure this falls back to reading the shared log file and
     paginates it locally, returning the same {logs, total, offset, limit} shape.
@@ -994,6 +999,8 @@ async def get_inference_logs(offset: int = 0, limit: int = 50):
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
     params = {"offset": offset, "limit": limit}
+    if exclude_endpoint:
+        params["exclude_endpoint"] = exclude_endpoint
 
     proxy_base, headers = _proxy_fetch_context()
     for candidate_url in [f"{proxy_base}/api/inference-logs",
@@ -1015,6 +1022,13 @@ async def get_inference_logs(offset: int = 0, limit: int = 50):
             entries = await asyncio.to_thread(_read_inference_logs_file, log_file)
         except Exception as e:
             logger.warning(f"Failed to read inference log file '{log_file}': {e}")
+    if exclude_endpoint:
+        needle = str(exclude_endpoint).lower()
+        entries = [
+            e for e in entries
+            if not (isinstance(e.get("endpoint"), str)
+                    and needle in e["endpoint"].lower())
+        ]
     total = len(entries)
     return {"logs": entries[offset:offset + limit], "total": total,
             "offset": offset, "limit": limit}

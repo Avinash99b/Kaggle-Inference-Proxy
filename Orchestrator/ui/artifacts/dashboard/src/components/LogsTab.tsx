@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/hooks/use-toast';
@@ -6,7 +6,7 @@ import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
-import { ScrollArea } from '@/components/ui/scroll-area';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Select,
   SelectContent,
@@ -51,6 +51,7 @@ import {
   ChevronRight,
   Hash,
   Info,
+  EyeOff,
 } from 'lucide-react';
 
 interface InferenceLogUsage {
@@ -93,9 +94,20 @@ export function LogsTab() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [selectedLog, setSelectedLog] = useState<InferenceLogEntry | null>(null);
+  const [payloadTab, setPayloadTab] = useState<'response' | 'request'>('response');
   const [copiedRequest, setCopiedRequest] = useState(false);
   const [copiedResponse, setCopiedResponse] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
+  // When enabled, every log whose endpoint contains "/models" is excluded
+  // (e.g. /v1/models and /v1/models/{id} listing calls).
+  const [ignoreModels, setIgnoreModels] = useState(false);
+
+  // Opening a log always lands on the Response payload (the usual thing a
+  // developer wants to inspect) while keeping the Request one tab away.
+  const openLog = (log: InferenceLogEntry) => {
+    setPayloadTab('response');
+    setSelectedLog(log);
+  };
 
   // Helper for authenticated fetch (mirrors ProxyDashboardTab so both tabs
   // route through the orchestrator with the same secret handling).
@@ -122,6 +134,9 @@ export function LogsTab() {
   };
 
   const offset = (page - 1) * pageSize;
+  const excludeModelsParam = ignoreModels
+    ? `&exclude_endpoint=${encodeURIComponent('/models')}`
+    : '';
 
   const {
     data,
@@ -131,14 +146,23 @@ export function LogsTab() {
     error,
     refetch,
   } = useQuery<InferenceLogsResponse>({
-    queryKey: ['inference-logs', page, pageSize],
-    queryFn: () => authFetch(`/api/inference-logs?offset=${offset}&limit=${pageSize}`),
+    queryKey: ['inference-logs', page, pageSize, ignoreModels],
+    queryFn: () =>
+      authFetch(
+        `/api/inference-logs?offset=${offset}&limit=${pageSize}${excludeModelsParam}`,
+      ),
     refetchInterval: 5000,
   });
 
   const logs = data?.logs ?? [];
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+  // Keep the page in range when the filtered result set shrinks (e.g. after
+  // enabling "Ignore /models" or clearing logs).
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
 
   const handleCopyJson = (payload: unknown, which: 'request' | 'response') => {
     const jsonStr = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
@@ -239,6 +263,20 @@ export function LogsTab() {
         </div>
         <div className="flex items-center gap-2">
           <Button
+            variant={ignoreModels ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => {
+              setIgnoreModels((v) => !v);
+              setPage(1);
+            }}
+            aria-pressed={ignoreModels}
+            title="Hide every log entry whose endpoint contains /models (e.g. /v1/models and /v1/models/{id})"
+            data-testid="button-toggle-ignore-models"
+          >
+            <EyeOff className="w-4 h-4 mr-2" />
+            Ignore /models
+          </Button>
+          <Button
             variant="outline"
             size="sm"
             onClick={() => refetch()}
@@ -253,6 +291,7 @@ export function LogsTab() {
             size="sm"
             onClick={() => exportMutation.mutate()}
             disabled={exportMutation.isPending}
+            title="Download ALL logs as JSON (not affected by filters)"
             data-testid="button-export-logs"
           >
             {exportMutation.isPending ? (
@@ -349,11 +388,11 @@ export function LogsTab() {
                           key={log.id}
                           role="button"
                           tabIndex={0}
-                          onClick={() => setSelectedLog(log)}
+                          onClick={() => openLog(log)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
-                              setSelectedLog(log);
+                              openLog(log);
                             }
                           }}
                           aria-label={`View ${log.method} ${log.endpoint} request details`}
@@ -487,10 +526,9 @@ export function LogsTab() {
             const t = selectedLog.usage?.total_tokens ?? p + c;
 
             return (
-              <ScrollArea className="flex-1">
-                <div className="p-6 pt-4 space-y-5">
+              <div className="flex-1 min-h-0 flex flex-col gap-4 p-6 pt-4">
                   {/* Token Summary */}
-                  <div className="grid grid-cols-3 gap-2 w-full bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
+                  <div className="grid grid-cols-3 gap-2 w-full shrink-0 bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
                     <div className="min-w-0">
                       <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Input Tokens</span>
                       <span className="font-bold text-sm md:text-base text-foreground block truncate">{p}</span>
@@ -506,7 +544,7 @@ export function LogsTab() {
                   </div>
 
                   {/* Metadata */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs p-3 bg-card border border-border/60 rounded-md w-full min-w-0 shadow-sm">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs p-3 shrink-0 bg-card border border-border/60 rounded-md w-full min-w-0 shadow-sm">
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Model:</span> <span className="font-semibold text-foreground break-all">{selectedLog.model || 'N/A'}</span></div>
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Worker ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.worker_id || 'N/A'}</span></div>
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Method:</span> <span className="font-semibold text-foreground">{selectedLog.method}</span></div>
@@ -517,43 +555,56 @@ export function LogsTab() {
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Log ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.id}</span></div>
                   </div>
 
-                  {/* Full Request Body */}
-                  <div className="space-y-1.5 w-full min-w-0">
-                    <h4 className="text-xs font-semibold text-foreground uppercase font-sans flex items-center justify-between">
-                      <span>Request Body</span>
+                  {/* Payload tabs: Response first (the usual thing to inspect),
+                      Request one click away. The active viewer fills the
+                      remaining dialog height and is the single scroll region,
+                      so there is no nested scroll trap. */}
+                  <Tabs
+                    value={payloadTab}
+                    onValueChange={(v) => setPayloadTab(v as 'response' | 'request')}
+                    className="flex-1 min-h-0 flex flex-col"
+                  >
+                    <div className="flex items-center justify-between gap-3 shrink-0">
+                      <TabsList>
+                        <TabsTrigger value="response" data-testid="tab-log-response">
+                          Response
+                        </TabsTrigger>
+                        <TabsTrigger value="request" data-testid="tab-log-request">
+                          Request
+                        </TabsTrigger>
+                      </TabsList>
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
-                        onClick={() => handleCopyJson(selectedLog.request, 'request')}
-                        data-testid="button-copy-log-request"
+                        className="h-7 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
+                        onClick={() =>
+                          handleCopyJson(
+                            payloadTab === 'response' ? selectedLog.response : selectedLog.request,
+                            payloadTab,
+                          )
+                        }
+                        data-testid="button-copy-log-payload"
                       >
-                        {copiedRequest ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedRequest ? 'Copied!' : 'Copy JSON'}</span>
+                        {(payloadTab === 'response' ? copiedResponse : copiedRequest) ? (
+                          <Check className="w-3.5 h-3.5 text-green-500" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {(payloadTab === 'response' ? copiedResponse : copiedRequest)
+                            ? 'Copied!'
+                            : 'Copy JSON'}
+                        </span>
                       </Button>
-                    </h4>
-                    <JsonViewer data={selectedLog.request} />
-                  </div>
-
-                  {/* Full Response Body */}
-                  <div className="space-y-1.5 w-full min-w-0">
-                    <h4 className="text-xs font-semibold text-foreground uppercase font-sans flex items-center justify-between">
-                      <span>Response Body</span>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-2 text-xs font-sans text-muted-foreground hover:text-foreground flex items-center gap-1.5"
-                        onClick={() => handleCopyJson(selectedLog.response, 'response')}
-                        data-testid="button-copy-log-response"
-                      >
-                        {copiedResponse ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedResponse ? 'Copied!' : 'Copy JSON'}</span>
-                      </Button>
-                    </h4>
-                    <JsonViewer data={selectedLog.response} />
-                  </div>
+                    </div>
+                    <TabsContent value="response" className="flex-1 min-h-0">
+                      <JsonViewer data={selectedLog.response} fill />
+                    </TabsContent>
+                    <TabsContent value="request" className="flex-1 min-h-0">
+                      <JsonViewer data={selectedLog.request} fill />
+                    </TabsContent>
+                  </Tabs>
                 </div>
-              </ScrollArea>
             );
           })()}
         </DialogContent>

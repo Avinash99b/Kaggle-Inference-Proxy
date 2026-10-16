@@ -696,8 +696,33 @@ def _prune_and_sort(logs: List[dict], persist: bool = True) -> List[dict]:
     return pruned
 
 
-def get_inference_logs(offset: int = 0, limit: int = 50) -> dict:
-    """Return a newest-first page of retained inference logs."""
+def _apply_endpoint_exclusion(logs: List[dict],
+                              exclude_endpoint: Optional[str]) -> List[dict]:
+    """Drop entries whose endpoint contains ``exclude_endpoint`` (case-insensitive).
+
+    Used by the dashboard's "Ignore /models" toggle so noisy endpoint-listing
+    calls can be excluded while keeping server-side pagination correct.
+    """
+    if not exclude_endpoint:
+        return logs
+    needle = str(exclude_endpoint).lower()
+    return [
+        entry for entry in logs
+        if not (
+            isinstance(entry.get("endpoint"), str)
+            and needle in entry["endpoint"].lower()
+        )
+    ]
+
+
+def get_inference_logs(offset: int = 0, limit: int = 50,
+                       exclude_endpoint: Optional[str] = None) -> dict:
+    """Return a newest-first page of retained inference logs.
+
+    ``exclude_endpoint`` (optional) removes entries whose endpoint contains the
+    given substring (case-insensitive) before pagination, so ``total`` reflects
+    the filtered count.
+    """
     try:
         limit = int(limit)
     except (TypeError, ValueError):
@@ -711,6 +736,7 @@ def get_inference_logs(offset: int = 0, limit: int = 50) -> dict:
 
     with _PROXY_LOGS_LOCK:
         logs = _prune_and_sort(_load_proxy_logs())
+        logs = _apply_endpoint_exclusion(logs, exclude_endpoint)
         total = len(logs)
         page = logs[offset:offset + limit]
     return {"logs": page, "total": total, "offset": offset, "limit": limit}

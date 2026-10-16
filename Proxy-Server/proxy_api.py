@@ -418,8 +418,10 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
         return {"logs": get_proxy_logs()}
 
     @router.get("/api/inference-logs", dependencies=[Depends(require_proxy_shared_secret)])
-    async def api_get_inference_logs(offset: int = 0, limit: int = 50):
-        return get_inference_logs(offset=offset, limit=limit)
+    async def api_get_inference_logs(offset: int = 0, limit: int = 50,
+                                     exclude_endpoint: Optional[str] = None):
+        return get_inference_logs(offset=offset, limit=limit,
+                                  exclude_endpoint=exclude_endpoint)
 
     @router.get("/api/inference-logs/export", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_export_inference_logs():
