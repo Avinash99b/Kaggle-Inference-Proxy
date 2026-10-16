@@ -428,8 +428,10 @@ function ModelFilePicker({
   };
 
   const selected = files.find((f) => f.path === value);
-  const displayName = selected ? (selected.path.split('/').pop() ?? selected.path) : null;
-  const quant = selected ? extractQuant(selected.path) : null;
+  const displayName = selected
+    ? (selected.path.split('/').pop() ?? selected.path)
+    : (value ? (value.split('/').pop() ?? value) : null);
+  const quant = extractQuant(selected?.path ?? value);
 
   let listContent = null;
   if (isLoading) {
@@ -482,7 +484,7 @@ function ModelFilePicker({
         )}
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
-          {selected ? (
+          {displayName ? (
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="font-mono text-xs text-foreground truncate">{displayName}</span>
               {quant && (
@@ -788,9 +790,24 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
   useEffect(() => {
     if (activeTab !== 'model') return;
+    // On redeploy the repo is seeded from the previous deployment, so the
+    // debounced repo transition ('' -> model_repo) fires right after the init
+    // effect. That transition must NOT wipe the quant/mmproj files preselected
+    // from the previous deployment; only a genuine user edit of the repo should
+    // clear them. Re-apply the previous selection while the repo still matches
+    // the deployment being redeployed.
+    if (
+      initialDeployment &&
+      debouncedRepo &&
+      debouncedRepo === initialDeployment.model_repo
+    ) {
+      setModelFile(initialDeployment.model_file || '');
+      setMmprojFile(initialDeployment.mmproj_file || '');
+      return;
+    }
     setModelFile('');
     setMmprojFile('');
-  }, [debouncedRepo, activeTab]);
+  }, [debouncedRepo, activeTab, initialDeployment]);
 
   const {
     data: ggufFiles = [],

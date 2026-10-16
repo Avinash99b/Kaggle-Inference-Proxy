@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider, QueryCache, MutationCache } from '@ta
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
-import { Terminal, LogOut, Settings, Activity, Users, Rocket, Loader2 } from 'lucide-react';
+import { Terminal, LogOut, Settings, Activity, Users, Rocket, Loader2, ScrollText } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
 
@@ -23,6 +23,9 @@ const SettingsTab = lazy(() =>
 );
 const ProxyDashboardTab = lazy(() =>
   import('./components/ProxyDashboardTab').then((m) => ({ default: m.ProxyDashboardTab })),
+);
+const LogsTab = lazy(() =>
+  import('./components/LogsTab').then((m) => ({ default: m.LogsTab })),
 );
 
 function TabFallback() {
@@ -111,7 +114,7 @@ function Dashboard() {
       <main className="flex-1 container mx-auto px-4 md:px-8 py-8 max-w-[1700px] w-full">
         <Tabs defaultValue="accounts" className="w-full">
           <div className="flex justify-center mb-8">
-            <TabsList className="grid w-full max-w-xl grid-cols-4 bg-card border border-border/60 shadow-sm p-1 h-auto">
+            <TabsList className="grid w-full max-w-xl grid-cols-5 bg-card border border-border/60 shadow-sm p-1 h-auto">
               <TabsTrigger
                 value="accounts"
                 className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-1.5"
@@ -140,6 +143,15 @@ function Dashboard() {
                 <span className="sr-only sm:hidden">Dashboard</span>
               </TabsTrigger>
               <TabsTrigger
+                value="logs"
+                className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-1.5"
+                data-testid="tab-logs"
+              >
+                <ScrollText className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Logs</span>
+                <span className="sr-only sm:hidden">Logs</span>
+              </TabsTrigger>
+              <TabsTrigger
                 value="settings"
                 className="data-[state=active]:bg-background data-[state=active]:shadow-sm text-sm gap-1.5"
                 data-testid="tab-settings"
@@ -160,6 +172,11 @@ function Dashboard() {
           <TabsContent value="proxy-dashboard" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
             <Suspense fallback={<TabFallback />}>
               <ProxyDashboardTab />
+            </Suspense>
+          </TabsContent>
+          <TabsContent value="logs" className="mt-0 focus-visible:outline-none focus-visible:ring-0">
+            <Suspense fallback={<TabFallback />}>
+              <LogsTab />
             </Suspense>
           </TabsContent>
           <TabsContent value="settings" className="mt-0 focus-visible:outline-none focus-visible:ring-0">

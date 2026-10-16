@@ -158,6 +158,31 @@ class TestOrchestratorProxyLogs(unittest.TestCase):
         out = _read_proxy_logs_file(self.log_path)
         self.assertEqual([e["timestamp"] for e in out], ["2", "1"])
 
+    def test_read_file_handles_jsonl_shape(self):
+        # Append-only JSONL: one JSON object per line, newest-first after sort.
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": "2", "endpoint": "a"}) + "\n")
+            f.write(json.dumps({"timestamp": "3", "endpoint": "b"}) + "\n")
+        out = _read_proxy_logs_file(self.log_path)
+        self.assertEqual([e["timestamp"] for e in out], ["3", "2"])
+
+    def test_read_file_single_jsonl_entry(self):
+        # A one-line JSONL file parses as a single JSON object; it must NOT be
+        # mistaken for a legacy dict-of-lists (returns []).
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": "5", "endpoint": "a"}) + "\n")
+        out = _read_proxy_logs_file(self.log_path)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["timestamp"], "5")
+
+    def test_read_inference_logs_file_jsonl(self):
+        from Orchestrator.server import _read_inference_logs_file
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"timestamp": "1", "id": "a"}) + "\n")
+            f.write(json.dumps({"timestamp": "2", "id": "b"}) + "\n")
+        out = _read_inference_logs_file(self.log_path)
+        self.assertEqual([e["id"] for e in out], ["b", "a"])
+
 
 class TestProxyLogThreadSafety(unittest.TestCase):
     def setUp(self):
@@ -167,16 +192,24 @@ class TestProxyLogThreadSafety(unittest.TestCase):
         proxy_config.PROXY_LOGS_FILE = type(self._orig)(self.log_path)
         with proxy_config._PROXY_LOGS_LOCK:
             proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
 
     def tearDown(self):
         proxy_config.PROXY_LOGS_FILE = self._orig
         with proxy_config._PROXY_LOGS_LOCK:
             proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
         self.tmp.cleanup()
+
+    def _read_jsonl(self):
+        """Parse the append-only JSONL log file (one JSON object per line)."""
+        with open(self.log_path, encoding="utf-8") as f:
+            text = f.read()
+        return [json.loads(ln) for ln in text.splitlines() if ln.strip()]
 
     def test_concurrent_writes_do_not_lose_distinct_models(self):
         # 60 distinct models logged concurrently must ALL survive (no lost
-        # read-modify-write updates).
+        # appends). The store is now an append-only JSONL file.
         n = 60
 
         def worker(i):
@@ -193,21 +226,22 @@ class TestProxyLogThreadSafety(unittest.TestCase):
         for t in threads:
             t.join()
 
-        with open(self.log_path) as f:
-            data = json.load(f)  # file must remain valid JSON
-        self.assertEqual(len(data), n, "concurrent logging lost model entries")
+        data = self._read_jsonl()  # file must remain valid line-delimited JSON
+        self.assertEqual(len(data), n, "concurrent logging lost entries")
+        models = {e.get("model") for e in data}
         for i in range(n):
-            self.assertIn(f"model-{i}", data)
+            self.assertIn(f"model-{i}", models)
 
-    def test_concurrent_same_model_keeps_last_three_valid(self):
+    def test_concurrent_same_model_writes_are_retained(self):
+        # Same-model writes are no longer limited to the last 3 entries; all
+        # retained entries survive (subject to the retention window and cap).
         for i in range(40):
             proxy_config._sync_log_proxy_request(
                 "/v1/chat/completions", "POST", {"model": "same"},
                 {"usage": {}}, 200, worker_id="w")
-        with open(self.log_path) as f:
-            data = json.load(f)
-        self.assertLessEqual(len(data["same"]), 3)
-        self.assertGreaterEqual(len(data["same"]), 1)
+        data = self._read_jsonl()
+        self.assertEqual(len(data), 40)
+        self.assertTrue(all(e.get("model") == "same" for e in data))
 
 
 if __name__ == "__main__":

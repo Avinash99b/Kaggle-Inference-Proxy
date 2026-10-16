@@ -16,8 +16,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -61,6 +63,7 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "logging": {
         "level": "INFO",
         "file": "proxy_server.log",
+        "inference_log_retention_days": 3.0,
     },
     "dashboard": {
         "enabled": True,
@@ -245,13 +248,48 @@ logger = logging.getLogger("proxy_server_multi")
 
 
 # --------------------------------------------------------------------------- #
-# Request/Response Logging (last 3 requests per model, persisted to file)
+# Inference Request/Response Logging
+#
+# All OpenAI-compatible requests (streaming and non-streaming) are recorded in
+# an append-only JSON Lines (JSONL) file — one compact JSON object per line,
+# written oldest-first so the newest entry is the last line. Appends are O(1);
+# the file is only fully rewritten (pruned + capped + atomically replaced)
+# periodically or when it grows past a size threshold. Reads are bounded by a
+# retention window (CONFIG["logging"]["inference_log_retention_days"], default
+# 3 days) plus a hard entry cap (MAX_INFERENCE_LOG_ENTRIES). Image payloads in
+# logged requests/responses are redacted to the literal string "<Image>".
 # --------------------------------------------------------------------------- #
 
 PROXY_LOGS_FILE = Path(os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json"))
 
+# Hard upper bound on the number of retained entries, so a runaway client or a
+# huge retention window cannot grow the file (and the in-memory list) unbounded.
+MAX_INFERENCE_LOG_ENTRIES = 10000
+
+# Compaction policy: after this many appends (or once the JSONL file grows past
+# MAX_LOG_FILE_BYTES) the store is pruned + capped + atomically rewritten.
+# Between compactions each request costs a single O(1) line append instead of a
+# full re-read/re-serialize of every retained entry.
+COMPACT_EVERY_APPENDS = 200
+MAX_LOG_FILE_BYTES = 16 * 1024 * 1024
+
+# Content-block types whose payloads are images/videos and must be redacted.
+_IMAGE_BLOCK_TYPES = {"image_url", "image", "input_image", "video", "video_url"}
+# Keys inside an image content block that carry the (potentially huge) payload.
+_IMAGE_PAYLOAD_KEYS = (
+    "image_url", "image", "input_image", "video_url", "data", "b64_json", "url",
+    "source",
+)
+# Keys whose *string* value may itself be an inline image (data URI / long blob).
+_IMAGE_STRING_KEYS = ("image_url", "image", "input_image")
+
 # Cache of the parsed log file keyed by (mtime_ns, size); see _load_proxy_logs.
 _PROXY_LOGS_CACHE: Optional[tuple] = None
+# Number of appends since the last compaction; reset by _compact_log_store().
+_LOG_APPENDS_SINCE_COMPACT = 0
+
+# Keys that identify a single log-entry dict (vs a legacy model->list mapping).
+_ENTRY_KEYS = frozenset({"endpoint", "id", "timestamp", "timestamp_ms", "status_code"})
 # Serialises read-modify-write of the log file. log_proxy_request() dispatches
 # _sync_log_proxy_request on executor threads, so two requests finishing
 # concurrently could otherwise clobber each other's entries (lost updates) or
@@ -259,43 +297,309 @@ _PROXY_LOGS_CACHE: Optional[tuple] = None
 _PROXY_LOGS_LOCK = threading.RLock()
 
 
-def _load_proxy_logs() -> Dict[str, List[dict]]:
-    """Load per-model logs from JSON file.
+def _looks_like_inline_image_string(val: str) -> bool:
+    """Heuristic: a string is likely an inline image (data URI or long blob)."""
+    if not isinstance(val, str):
+        return False
+    if val.strip().lower().startswith("data:"):
+        return True
+    return len(val) > 256
 
-    Cached by (mtime_ns, size) so repeated dashboard polls do not re-parse the
-    whole file on every request. The file is small (a bounded number of models
-    x last-3 entries) but re-reading/parsing it synchronously on the event loop
-    for every poll added avoidable latency.
+
+def _redact_images(value: Any) -> Any:
+    """Recursively redact image/video payloads. Never raises on odd shapes."""
+    if isinstance(value, dict):
+        is_image_block = (
+            isinstance(value.get("type"), str)
+            and value["type"].lower() in _IMAGE_BLOCK_TYPES
+        )
+        out: Dict[str, Any] = {}
+        for key, val in value.items():
+            if is_image_block and key in _IMAGE_PAYLOAD_KEYS:
+                out[key] = "<Image>"
+            elif key == "image_url" and isinstance(val, dict):
+                out[key] = "<Image>"
+            elif key in _IMAGE_STRING_KEYS and isinstance(val, str) \
+                    and _looks_like_inline_image_string(val):
+                out[key] = "<Image>"
+            else:
+                out[key] = _redact_images(val)
+        return out
+    if isinstance(value, list):
+        return [_redact_images(item) for item in value]
+    return value
+
+
+def redact_images(obj: Any) -> Any:
+    """Public deep-copy redaction of image/video payloads to "<Image>"."""
+    try:
+        return _redact_images(obj)
+    except Exception:
+        # Redaction must never break logging; fall back to the original object.
+        return obj
+
+
+def _retention_days() -> float:
+    try:
+        return float(
+            CONFIG.get("logging", {}).get("inference_log_retention_days", 3.0))
+    except (TypeError, ValueError):
+        return 3.0
+
+
+def _entry_timestamp_ms(entry: Any) -> Optional[int]:
+    """Best-effort epoch-ms for an entry, or None when it can't be determined."""
+    if not isinstance(entry, dict):
+        return None
+    raw = entry.get("timestamp_ms")
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    ts = entry.get("timestamp")
+    if isinstance(ts, str) and ts:
+        try:
+            parsed = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return int(parsed.timestamp() * 1000)
+        except (ValueError, TypeError):
+            return None
+    return None
+
+
+def _entry_sort_key(entry: Any) -> int:
+    ts_ms = _entry_timestamp_ms(entry)
+    return ts_ms if ts_ms is not None else 0
+
+
+def _prune_logs(logs: List[dict]) -> List[dict]:
+    """Drop entries older than the retention window and enforce the hard cap."""
+    retention = _retention_days()
+    cutoff_ms = int((time.time() - retention * 86400) * 1000)
+    kept: List[dict] = []
+    for entry in logs:
+        if not isinstance(entry, dict):
+            continue
+        ts_ms = _entry_timestamp_ms(entry)
+        if ts_ms is None or ts_ms >= cutoff_ms:
+            # Entries with no determinable timestamp are kept (never silently
+            # discard data we cannot reason about).
+            kept.append(entry)
+    return kept[:MAX_INFERENCE_LOG_ENTRIES]
+
+
+def _flatten_logs(data: Any) -> List[dict]:
+    """Normalise a parsed log payload into a flat list of dict entries.
+
+    Accepts the current on-disk shape (a list, newest first) as well as the
+    legacy grouped shape ({model: [entries, ...]}).
+    """
+    entries: List[dict] = []
+    if isinstance(data, list):
+        entries = [e for e in data if isinstance(e, dict)]
+    elif isinstance(data, dict):
+        for model_entries in data.values():
+            if isinstance(model_entries, list):
+                entries.extend(e for e in model_entries if isinstance(e, dict))
+    return entries
+
+
+def _write_jsonl_atomic(entries_newest_first: List[dict]) -> None:
+    """Atomically write entries as JSON Lines, oldest-first (newest last).
+
+    Uses a temp file in the same directory plus ``os.replace`` so a crash
+    mid-write can never leave a partially-written/corrupt log file.
+    """
+    parent = PROXY_LOGS_FILE.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    content = "".join(
+        json.dumps(entry, separators=(",", ":")) + "\n"
+        for entry in reversed(entries_newest_first)
+    )
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(parent), prefix=PROXY_LOGS_FILE.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, PROXY_LOGS_FILE)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _log_file_size() -> int:
+    try:
+        return PROXY_LOGS_FILE.stat().st_size
+    except OSError:
+        return 0
+
+
+def _is_entry_dict(obj: Any) -> bool:
+    """True if ``obj`` looks like a single JSONL log-entry dict."""
+    return isinstance(obj, dict) and bool(_ENTRY_KEYS & set(obj.keys()))
+
+
+def _looks_like_whole_document() -> bool:
+    """Cheaply detect a legacy whole-document JSON file (array / dict-of-lists).
+
+    Reads only the first line, so it never re-reads a large JSONL log file.
+    """
+    try:
+        with open(PROXY_LOGS_FILE, "r", encoding="utf-8") as f:
+            first = f.readline()
+    except Exception:
+        return False
+    stripped = first.lstrip()
+    if not stripped:
+        return False
+    if stripped[0] == "[":
+        return True
+    if stripped[0] != "{":
+        return True
+    try:
+        obj = json.loads(stripped)
+    except Exception:
+        # e.g. an indented object ("{" alone on the first line).
+        return True
+    # A JSONL line is a single log entry; a legacy dict-of-lists maps model->list.
+    return not _is_entry_dict(obj)
+
+
+def _append_log_entry(entry: dict) -> None:
+    """Append one entry as a compact JSONL line. Never reads the whole file."""
+    global _PROXY_LOGS_CACHE, _LOG_APPENDS_SINCE_COMPACT
+    # If the file is still a legacy whole-document JSON blob, migrate it to
+    # JSONL first so a plain append cannot corrupt it.
+    if _looks_like_whole_document():
+        _compact_log_store()
+    parent = PROXY_LOGS_FILE.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    line = json.dumps(entry, separators=(",", ":")) + "\n"
+    with open(PROXY_LOGS_FILE, "a", encoding="utf-8") as f:
+        f.write(line)
+    with _PROXY_LOGS_LOCK:
+        _PROXY_LOGS_CACHE = None
+        _LOG_APPENDS_SINCE_COMPACT += 1
+
+
+def _compact_log_store(entries: Optional[List[dict]] = None) -> None:
+    """Prune + cap + atomically rewrite the store as JSONL (newest last).
+
+    When ``entries`` is None the store is re-read freshly (cache reset first so
+    a stale cache cannot resurrect already-pruned data).
+    """
+    global _PROXY_LOGS_CACHE, _LOG_APPENDS_SINCE_COMPACT
+    with _PROXY_LOGS_LOCK:
+        if entries is None:
+            _PROXY_LOGS_CACHE = None
+            entries = _load_proxy_logs()
+        pruned = _prune_logs(entries)
+        pruned.sort(key=_entry_sort_key, reverse=True)
+        try:
+            _write_jsonl_atomic(pruned)
+        finally:
+            _PROXY_LOGS_CACHE = None
+            _LOG_APPENDS_SINCE_COMPACT = 0
+
+
+def _load_proxy_logs() -> List[dict]:
+    """Load request logs from the JSONL file as a flat list (newest-first).
+
+    Cached by (mtime_ns, size). Legacy whole-document files (a JSON array or a
+    dict-of-lists) are flattened and transparently migrated to JSONL. Malformed
+    JSONL lines are ignored.
     """
     global _PROXY_LOGS_CACHE
     try:
         stat = PROXY_LOGS_FILE.stat()
         cache_key = (stat.st_mtime_ns, stat.st_size)
     except OSError:
-        return {}
+        return []
     with _PROXY_LOGS_LOCK:
         cached = _PROXY_LOGS_CACHE
         if cached is not None and cached[0] == cache_key:
             return cached[1]
     try:
-        with open(PROXY_LOGS_FILE, "r") as f:
-            logs = json.load(f)
+        text = PROXY_LOGS_FILE.read_text(encoding="utf-8")
     except Exception:
-        return {}
+        return []
+
+    stripped = text.lstrip()
+    if not stripped:
+        logs: List[dict] = []
+        with _PROXY_LOGS_LOCK:
+            _PROXY_LOGS_CACHE = (cache_key, logs)
+        return logs
+
+    if stripped[0] in "[{":
+        parsed = None
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            parsed = None
+        # A whole-document legacy file is a JSON array, or a dict-of-lists that
+        # is NOT a single log entry (a one-line JSONL file also parses as one
+        # JSON object, so we must not misclassify it as legacy).
+        is_legacy = parsed is not None and (
+            isinstance(parsed, list)
+            or (isinstance(parsed, dict) and not _is_entry_dict(parsed))
+        )
+        if is_legacy:
+            logs = _flatten_logs(parsed)
+            logs.sort(key=_entry_sort_key, reverse=True)
+            try:
+                _compact_log_store(logs)
+            except Exception as e:
+                logger.warning(f"Failed to migrate legacy proxy logs: {e}")
+            # Cache the (compat) flattened view under the post-compaction file
+            # key so an immediate repeat read is served from cache. Retention is
+            # still enforced on every read by _prune_and_sort().
+            try:
+                st = PROXY_LOGS_FILE.stat()
+                new_key = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                new_key = None
+            if new_key is not None:
+                with _PROXY_LOGS_LOCK:
+                    _PROXY_LOGS_CACHE = (new_key, logs)
+            return logs
+
+    # JSON Lines: parse each non-empty line, ignoring malformed ones.
+    logs = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            logs.append(obj)
+    logs.sort(key=_entry_sort_key, reverse=True)
     with _PROXY_LOGS_LOCK:
         _PROXY_LOGS_CACHE = (cache_key, logs)
     return logs
 
 
-def _save_proxy_logs(logs: Dict[str, List[dict]]) -> None:
-    """Save per-model logs to JSON file."""
+def _save_proxy_logs(logs: List[dict]) -> None:
+    """Atomically save the flat log list as JSONL (oldest-first on disk)."""
     global _PROXY_LOGS_CACHE
     try:
-        with open(PROXY_LOGS_FILE, "w") as f:
-            json.dump(logs, f)
+        _write_jsonl_atomic(logs)
         # Written logs differ from whatever is cached; drop it so the next read
-        # reflects the file (the mtime/size key would also catch this, but
-        # invalidating explicitly avoids aliasing the caller's mutated dict).
+        # reflects the file.
         with _PROXY_LOGS_LOCK:
             _PROXY_LOGS_CACHE = None
     except Exception as e:
@@ -304,67 +608,136 @@ def _save_proxy_logs(logs: Dict[str, List[dict]]) -> None:
 
 def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
                             response_body: dict, status_code: int,
-                            worker_id: Optional[str] = None):
-    """Log request/response with token counts, grouped by model, last 3 per model (synchronous helper)."""
-    prompt_tokens = 0
-    completion_tokens = 0
-    total_tokens = 0
+                            worker_id: Optional[str] = None,
+                            stream: bool = False,
+                            duration_ms: Optional[float] = None) -> None:
+    """Build, redact, persist and prune a single inference log entry."""
+    now = datetime.now(timezone.utc)
 
-    model = request_body.get("model") if isinstance(request_body, dict) else None
+    if not isinstance(request_body, dict):
+        request_body = {}
+    if not isinstance(response_body, dict):
+        response_body = {}
+
+    model = request_body.get("model")
     if not model:
         model = "unknown"
 
-    if response_body and isinstance(response_body, dict):
-        usage = response_body.get("usage", {})
-        if isinstance(usage, dict):
-            prompt_tokens = usage.get("prompt_tokens", 0) or 0
-            completion_tokens = usage.get("completion_tokens", 0) or 0
-            total_tokens = usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    usage = response_body.get("usage", {})
+    if isinstance(usage, dict):
+        prompt_tokens = usage.get("prompt_tokens", 0) or 0
+        completion_tokens = usage.get("completion_tokens", 0) or 0
+        total_tokens = usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
 
     log_entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "id": uuid.uuid4().hex,
+        "timestamp": now.isoformat(),
+        "timestamp_ms": int(now.timestamp() * 1000),
         "endpoint": endpoint,
         "method": method,
+        "model": model,
         "worker_id": worker_id,
         "status_code": status_code,
-        "request": request_body if isinstance(request_body, dict) else {},
-        "response": response_body if isinstance(response_body, dict) else {},
+        "stream": bool(stream),
+        "duration_ms": duration_ms,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        },
+        "request": redact_images(request_body),
+        "response": redact_images(response_body),
     }
 
-    # Hold the lock across the whole read-modify-write so concurrent executor
-    # threads cannot lose entries or interleave partial writes.
+    # Hold the lock across the append + optional compaction so concurrent
+    # executor threads cannot interleave partial lines or race compactions.
     with _PROXY_LOGS_LOCK:
-        logs = _load_proxy_logs()
-        if model not in logs:
-            logs[model] = []
-        logs[model].insert(0, log_entry)
-        logs[model] = logs[model][:3]  # keep only last 3 per model
-        _save_proxy_logs(logs)
+        _append_log_entry(log_entry)
+        if (_LOG_APPENDS_SINCE_COMPACT >= COMPACT_EVERY_APPENDS
+                or _log_file_size() > MAX_LOG_FILE_BYTES):
+            _compact_log_store()
 
     logger.info(f"Request logged: {method} {endpoint} | Tokens: {prompt_tokens}+{completion_tokens}={total_tokens} | Worker: {worker_id} | Model: {model}")
 
 
 def log_proxy_request(endpoint: str, method: str, request_body: dict,
                       response_body: dict, status_code: int,
-                      worker_id: Optional[str] = None):
+                      worker_id: Optional[str] = None,
+                      stream: bool = False,
+                      duration_ms: Optional[float] = None) -> None:
     """Non-blocking wrapper around _sync_log_proxy_request to avoid event-loop disk I/O."""
     try:
         loop = asyncio.get_running_loop()
         loop.run_in_executor(None, _sync_log_proxy_request, endpoint, method,
-                             request_body, response_body, status_code, worker_id)
+                             request_body, response_body, status_code, worker_id,
+                             stream, duration_ms)
     except RuntimeError:
         _sync_log_proxy_request(endpoint, method, request_body, response_body,
-                                status_code, worker_id)
+                                status_code, worker_id, stream, duration_ms)
 
 
 def get_proxy_logs() -> List[dict]:
-    """Get all request logs across all models (newest first, max 3 per model)."""
+    """Get request logs (newest first, max 30) for legacy dashboard/endpoint use."""
     logs = _load_proxy_logs()
-    all_entries = []
-    for model_entries in logs.values():
-        all_entries.extend(model_entries)
-    all_entries.sort(key=lambda x: x["timestamp"], reverse=True)
+    all_entries = [e for e in logs if isinstance(e, dict)]
+    all_entries.sort(key=_entry_sort_key, reverse=True)
     return all_entries[:30]
+
+
+def _prune_and_sort(logs: List[dict], persist: bool = True) -> List[dict]:
+    """Prune by retention, truncate to the cap, and sort newest-first."""
+    pruned = _prune_logs(logs)
+    pruned.sort(key=_entry_sort_key, reverse=True)
+    if persist and len(pruned) != len(logs):
+        _save_proxy_logs(pruned)
+    return pruned
+
+
+def get_inference_logs(offset: int = 0, limit: int = 50) -> dict:
+    """Return a newest-first page of retained inference logs."""
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError):
+        offset = 0
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+
+    with _PROXY_LOGS_LOCK:
+        logs = _prune_and_sort(_load_proxy_logs())
+        total = len(logs)
+        page = logs[offset:offset + limit]
+    return {"logs": page, "total": total, "offset": offset, "limit": limit}
+
+
+def export_inference_logs() -> dict:
+    """Return ALL retained inference logs plus export metadata (newest first)."""
+    with _PROXY_LOGS_LOCK:
+        logs = _prune_and_sort(_load_proxy_logs())
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(logs),
+        "retention_days": _retention_days(),
+        "logs": logs,
+    }
+
+
+def clear_inference_logs() -> dict:
+    """Clear the whole inference log store (atomic truncate to empty JSONL)."""
+    global _PROXY_LOGS_CACHE, _LOG_APPENDS_SINCE_COMPACT
+    with _PROXY_LOGS_LOCK:
+        existing = [e for e in _load_proxy_logs() if isinstance(e, dict)]
+        cleared = len(existing)
+        _write_jsonl_atomic([])
+        _PROXY_LOGS_CACHE = None
+        _LOG_APPENDS_SINCE_COMPACT = 0
+    return {"status": "cleared", "cleared": cleared}
 
 
 # --------------------------------------------------------------------------- #

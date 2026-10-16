@@ -17,6 +17,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -842,11 +843,54 @@ _ORCH_PROXY_LOGS_CACHE: Dict[str, Tuple[Tuple[int, int], Any]] = {}
 _ORCH_PROXY_LOGS_LOCK = threading.Lock()
 
 
+def _parse_log_file_text(text: str) -> List[dict]:
+    """Parse a proxy log file into a flat list of entry dicts.
+
+    Handles the current append-only JSON Lines (JSONL) format, a legacy
+    whole-document JSON array, and a legacy dict-of-lists ``{model: [...]}``.
+    """
+    stripped = text.lstrip()
+    if not stripped:
+        return []
+    if stripped[0] in "[{":
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = None
+        if isinstance(data, list):
+            return [e for e in data if isinstance(e, dict)]
+        if isinstance(data, dict):
+            # A single JSONL entry is one object; a legacy dict-of-lists maps
+            # model -> list. Distinguish by presence of entry-shaped keys.
+            hint = {"timestamp", "timestamp_ms", "endpoint", "status_code"}
+            if hint & set(data.keys()):
+                return [data]
+            entries: List[dict] = []
+            for model_entries in data.values():
+                if isinstance(model_entries, list):
+                    entries.extend(e for e in model_entries if isinstance(e, dict))
+            return entries
+    # JSON Lines: one JSON object per line.
+    entries = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            entries.append(obj)
+    return entries
+
+
 def _read_proxy_logs_file(log_file: str) -> List[dict]:
     """Read + parse the shared proxy log file, returning the latest 30 entries.
 
     Cached by (mtime_ns, size) so repeated fallback polls neither re-parse the
     whole file nor block the event loop (callers run this via asyncio.to_thread).
+    Handles both JSONL and legacy whole-document formats.
     """
     abs_path = os.path.abspath(log_file)
     try:
@@ -862,17 +906,11 @@ def _read_proxy_logs_file(log_file: str) -> List[dict]:
 
     try:
         with open(abs_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            text = f.read()
     except Exception:
         return []
 
-    all_entries: List[dict] = []
-    if isinstance(data, dict):
-        for model_entries in data.values():
-            if isinstance(model_entries, list):
-                all_entries.extend(model_entries)
-    elif isinstance(data, list):
-        all_entries = [e for e in data if isinstance(e, dict)]
+    all_entries = _parse_log_file_text(text)
     all_entries.sort(key=lambda x: x.get("timestamp", "") if isinstance(x, dict) else "",
                      reverse=True)
     result = all_entries[:30]
@@ -880,6 +918,160 @@ def _read_proxy_logs_file(log_file: str) -> List[dict]:
     with _ORCH_PROXY_LOGS_LOCK:
         _ORCH_PROXY_LOGS_CACHE[abs_path] = (cache_key, result)
     return result
+
+
+def _inference_log_file_path() -> str:
+    """Resolve the shared inference-log file path (env override, else CWD)."""
+    log_file = os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json")
+    if not os.path.exists(log_file) and os.path.exists("proxy_request_logs.json"):
+        log_file = "proxy_request_logs.json"
+    return log_file
+
+
+def _read_inference_logs_file(log_file: str) -> List[dict]:
+    """Read + parse the shared inference log file as a flat, newest-first list.
+
+    Used only as a fallback when the co-located proxy is unreachable. Handles
+    the append-only JSONL format as well as legacy whole-document shapes.
+    """
+    abs_path = os.path.abspath(log_file)
+    try:
+        with open(abs_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except Exception:
+        return []
+
+    entries = _parse_log_file_text(text)
+    entries.sort(key=lambda x: str(x.get("timestamp") or ""), reverse=True)
+    return entries
+
+
+def _write_inference_logs_file(log_file: str, logs: List[dict]) -> None:
+    """Atomically overwrite the shared inference-log file as JSONL."""
+    abs_path = os.path.abspath(log_file)
+    content = "".join(
+        json.dumps(entry, separators=(",", ":")) + "\n"
+        for entry in reversed(logs)
+    )
+    fd, tmp_path = tempfile.mkstemp(
+        dir=os.path.dirname(abs_path) or ".", prefix=os.path.basename(abs_path) + ".",
+        suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _proxy_fetch_context():
+    """Return (proxy_base, headers) for talking to the co-located proxy."""
+    orch = get_orchestrator()
+    secret = orch.config.proxy_shared_secret if orch.config else ""
+    headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+    proxy_base = (orch.config.proxy_url if orch.config else "http://127.0.0.1:8000").rstrip("/")
+    return proxy_base, headers
+
+
+async def get_inference_logs(offset: int = 0, limit: int = 50):
+    """Page through proxy inference logs, preferring the co-located proxy.
+
+    On proxy failure this falls back to reading the shared log file and
+    paginates it locally, returning the same {logs, total, offset, limit} shape.
+    """
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError):
+        offset = 0
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    params = {"offset": offset, "limit": limit}
+
+    proxy_base, headers = _proxy_fetch_context()
+    for candidate_url in [f"{proxy_base}/api/inference-logs",
+                          "http://127.0.0.1:8000/api/inference-logs"]:
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                res = await client.get(candidate_url, headers=headers, params=params)
+                if res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, dict) and isinstance(data.get("logs"), list):
+                        return data
+        except Exception as e:
+            logger.warning(f"Failed to fetch inference logs from proxy server: {e}")
+
+    log_file = _inference_log_file_path()
+    entries: List[dict] = []
+    if os.path.exists(log_file):
+        try:
+            entries = await asyncio.to_thread(_read_inference_logs_file, log_file)
+        except Exception as e:
+            logger.warning(f"Failed to read inference log file '{log_file}': {e}")
+    total = len(entries)
+    return {"logs": entries[offset:offset + limit], "total": total,
+            "offset": offset, "limit": limit}
+
+
+async def export_inference_logs():
+    """Export ALL retained proxy inference logs (fallback reads the local file)."""
+    proxy_base, headers = _proxy_fetch_context()
+    for candidate_url in [f"{proxy_base}/api/inference-logs/export",
+                          "http://127.0.0.1:8000/api/inference-logs/export"]:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                res = await client.get(candidate_url, headers=headers)
+                if res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, dict) and isinstance(data.get("logs"), list):
+                        return data
+        except Exception as e:
+            logger.warning(f"Failed to export inference logs from proxy server: {e}")
+
+    log_file = _inference_log_file_path()
+    entries: List[dict] = []
+    if os.path.exists(log_file):
+        try:
+            entries = await asyncio.to_thread(_read_inference_logs_file, log_file)
+        except Exception as e:
+            logger.warning(f"Failed to read inference log file '{log_file}': {e}")
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "total": len(entries),
+        "logs": entries,
+    }
+
+
+async def clear_inference_logs():
+    """Clear proxy inference logs (fallback truncates the local file to [])."""
+    proxy_base, headers = _proxy_fetch_context()
+    for candidate_url in [f"{proxy_base}/api/inference-logs/clear",
+                          "http://127.0.0.1:8000/api/inference-logs/clear"]:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                res = await client.post(candidate_url, headers=headers)
+                if res.status_code == 200:
+                    return res.json()
+        except Exception as e:
+            logger.warning(f"Failed to clear inference logs via proxy server: {e}")
+
+    log_file = _inference_log_file_path()
+    cleared = 0
+    if os.path.exists(log_file):
+        try:
+            entries = await asyncio.to_thread(_read_inference_logs_file, log_file)
+            cleared = len(entries)
+            await asyncio.to_thread(_write_inference_logs_file, log_file, [])
+        except Exception as e:
+            logger.warning(f"Failed to clear inference log file '{log_file}': {e}")
+    return {"status": "cleared", "cleared": cleared}
 
 
 async def get_workers_count():
@@ -1098,6 +1290,12 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     app.add_api_route("/api/health", health, methods=["GET"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/dashboard", dashboard_json, methods=["GET"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/proxy-logs", get_proxy_logs, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+
+    # Inference Request Logs (full request/response logging)
+    app.add_api_route("/api/inference-logs", get_inference_logs, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/inference-logs/export", export_inference_logs, methods=["GET"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/inference-logs/clear", clear_inference_logs, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/inference-logs", clear_inference_logs, methods=["DELETE"], dependencies=[Depends(require_shared_secret)])
 
     # Workers Count / Pool Scaling
     app.add_api_route("/api/workers-count", get_workers_count, methods=["GET"], dependencies=[Depends(require_shared_secret)])

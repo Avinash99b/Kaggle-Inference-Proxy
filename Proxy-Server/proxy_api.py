@@ -20,6 +20,9 @@ from proxy_config import (
     CONFIG,
     _validate_context_fits_or_400,
     check_client_key,
+    clear_inference_logs,
+    export_inference_logs,
+    get_inference_logs,
     get_proxy_logs,
     get_proxy_runtime_settings,
     save_proxy_runtime_settings,
@@ -66,192 +69,289 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
 
     @router.post("/v1/chat/completions")
     async def chat_completions(request: Request, authorization: Optional[str] = Header(None)):
-        check_client_key(authorization)
-        body = await request.json()
-        model = body.get("model")
-        messages = body.get("messages")
-        if not model or not messages:
-            raise HTTPException(status_code=400, detail=openai_error(
-                "'model' and 'messages' are required.", "invalid_request_error"))
-        validation_error = validate_chat_messages(messages)
-        if validation_error:
-            raise HTTPException(status_code=400, detail=openai_error(
-                validation_error, "invalid_request_error"))
-        stream = bool(body.get("stream", False))
+        t0 = time.perf_counter()
+        body: dict = {}
+        worker = None
+        try:
+            check_client_key(authorization)
+            body = await request.json()
+            model = body.get("model")
+            messages = body.get("messages")
+            if not model or not messages:
+                raise HTTPException(status_code=400, detail=openai_error(
+                    "'model' and 'messages' are required.", "invalid_request_error"))
+            validation_error = validate_chat_messages(messages)
+            if validation_error:
+                raise HTTPException(status_code=400, detail=openai_error(
+                    validation_error, "invalid_request_error"))
+            stream = bool(body.get("stream", False))
 
-        affinity = affinity_worker_id(request)
-        worker = route_or_503(model, affinity, reg)
+            affinity = affinity_worker_id(request)
+            worker = route_or_503(model, affinity, reg)
 
-        params = normalize_generation_params(body)
-        conv_id = extract_conversation_id(request, body)
-        _validate_context_fits_or_400(
-            worker=worker,
-            kind="chat",
-            messages=messages,
-            max_tokens=params.get("max_tokens"),
-            tools=body.get("tools"),
-            tool_choice=body.get("tool_choice"),
-        )
+            params = normalize_generation_params(body)
+            conv_id = extract_conversation_id(request, body)
+            _validate_context_fits_or_400(
+                worker=worker,
+                kind="chat",
+                messages=messages,
+                max_tokens=params.get("max_tokens"),
+                tools=body.get("tools"),
+                tool_choice=body.get("tool_choice"),
+            )
 
-        if stream and worker_supports_real_streaming(worker):
+            if stream and worker_supports_real_streaming(worker):
+                payload = {
+                    "kind": "chat", "model": model, "messages": messages, "stream": True,
+                    "params": params,
+                    "conversation_id": conv_id,
+                    **extract_tool_call_fields(body),
+                }
+                job = await reg.submit_job(worker, "chat", payload, stream=True, request=request)
+                # The streaming generator logs exactly one entry when it ends.
+                return StreamingResponse(
+                    real_stream_generator(job, model, "chat", request, worker, reg,
+                                          request_body=body),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+
             payload = {
-                "kind": "chat", "model": model, "messages": messages, "stream": True,
+                "kind": "chat", "model": model, "messages": messages, "stream": False,
                 "params": params,
                 "conversation_id": conv_id,
                 **extract_tool_call_fields(body),
             }
-            job = await reg.submit_job(worker, "chat", payload, stream=True, request=request)
-            return StreamingResponse(
-                real_stream_generator(job, model, "chat", request, worker, reg),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
-            )
-
-        payload = {
-            "kind": "chat", "model": model, "messages": messages, "stream": False,
-            "params": params,
-            "conversation_id": conv_id,
-            **extract_tool_call_fields(body),
-        }
-        job, result = await run_job_and_wait(worker, "chat", payload, request, reg)
-        response_data = format_chat_completion(job.id, model, result)
-        log_proxy_request("/v1/chat/completions", "POST", body, response_data, 200, worker.worker_id if worker else None)
-        if stream:
-            return StreamingResponse(
-                fake_sse_stream(lambda: to_stream_chat_chunk(job.id, model, result)),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
-            )
-        return JSONResponse(response_data)
+            job, result = await run_job_and_wait(worker, "chat", payload, request, reg)
+            response_data = format_chat_completion(job.id, model, result)
+            log_proxy_request(
+                "/v1/chat/completions", "POST", body, response_data, 200,
+                worker.worker_id if worker else None, stream=stream,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if stream:
+                return StreamingResponse(
+                    fake_sse_stream(lambda: to_stream_chat_chunk(job.id, model, result)),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+            return JSONResponse(response_data)
+        except HTTPException as e:
+            log_proxy_request(
+                "/v1/chat/completions", "POST", body, {"error": e.detail},
+                e.status_code, getattr(worker, "worker_id", None),
+                stream=bool(body.get("stream", False)) if isinstance(body, dict) else False,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+        except Exception as e:
+            log_proxy_request(
+                "/v1/chat/completions", "POST", body, {"error": str(e)}, 500,
+                getattr(worker, "worker_id", None),
+                stream=bool(body.get("stream", False)) if isinstance(body, dict) else False,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
 
     @router.post("/v1/completions")
     async def completions(request: Request, authorization: Optional[str] = Header(None)):
-        check_client_key(authorization)
-        body = await request.json()
-        model = body.get("model")
-        prompt = body.get("prompt")
-        if not model or prompt is None:
-            raise HTTPException(status_code=400, detail=openai_error(
-                "'model' and 'prompt' are required.", "invalid_request_error"))
-        stream = bool(body.get("stream", False))
+        t0 = time.perf_counter()
+        body: dict = {}
+        worker = None
+        try:
+            check_client_key(authorization)
+            body = await request.json()
+            model = body.get("model")
+            prompt = body.get("prompt")
+            if not model or prompt is None:
+                raise HTTPException(status_code=400, detail=openai_error(
+                    "'model' and 'prompt' are required.", "invalid_request_error"))
+            stream = bool(body.get("stream", False))
 
-        affinity = affinity_worker_id(request)
-        worker = route_or_503(model, affinity, reg)
+            affinity = affinity_worker_id(request)
+            worker = route_or_503(model, affinity, reg)
 
-        params = normalize_generation_params(body)
-        conv_id = extract_conversation_id(request, body)
-        _validate_context_fits_or_400(
-            worker=worker,
-            kind="completion",
-            prompt=prompt,
-            max_tokens=params.get("max_tokens"),
-        )
+            params = normalize_generation_params(body)
+            conv_id = extract_conversation_id(request, body)
+            _validate_context_fits_or_400(
+                worker=worker,
+                kind="completion",
+                prompt=prompt,
+                max_tokens=params.get("max_tokens"),
+            )
 
-        if stream and worker_supports_real_streaming(worker):
+            if stream and worker_supports_real_streaming(worker):
+                payload = {
+                    "kind": "completion", "model": model, "prompt": prompt, "stream": True,
+                    "params": params,
+                    "conversation_id": conv_id,
+                }
+                job = await reg.submit_job(worker, "completions", payload, stream=True, request=request)
+                # The streaming generator logs exactly one entry when it ends.
+                return StreamingResponse(
+                    real_stream_generator(job, model, "completion", request, worker, reg,
+                                          request_body=body),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+
             payload = {
-                "kind": "completion", "model": model, "prompt": prompt, "stream": True,
+                "kind": "completion", "model": model, "prompt": prompt, "stream": False,
                 "params": params,
                 "conversation_id": conv_id,
             }
-            job = await reg.submit_job(worker, "completions", payload, stream=True, request=request)
-            return StreamingResponse(
-                real_stream_generator(job, model, "completion", request, worker, reg),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
-            )
-
-        payload = {
-            "kind": "completion", "model": model, "prompt": prompt, "stream": False,
-            "params": params,
-            "conversation_id": conv_id,
-        }
-        job, result = await run_job_and_wait(worker, "completions", payload, request, reg)
-        response_data = format_text_completion(job.id, model, result)
-        log_proxy_request("/v1/completions", "POST", body, response_data, 200, worker.worker_id if worker else None)
-        if stream:
-            return StreamingResponse(
-                fake_sse_stream(lambda: to_stream_text_chunk(job.id, model, result)),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
-            )
-        return JSONResponse(response_data)
+            job, result = await run_job_and_wait(worker, "completions", payload, request, reg)
+            response_data = format_text_completion(job.id, model, result)
+            log_proxy_request(
+                "/v1/completions", "POST", body, response_data, 200,
+                worker.worker_id if worker else None, stream=stream,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if stream:
+                return StreamingResponse(
+                    fake_sse_stream(lambda: to_stream_text_chunk(job.id, model, result)),
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "Connection": "keep-alive",
+                        "X-Accel-Buffering": "no",
+                    },
+                )
+            return JSONResponse(response_data)
+        except HTTPException as e:
+            log_proxy_request(
+                "/v1/completions", "POST", body, {"error": e.detail},
+                e.status_code, getattr(worker, "worker_id", None),
+                stream=bool(body.get("stream", False)) if isinstance(body, dict) else False,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+        except Exception as e:
+            log_proxy_request(
+                "/v1/completions", "POST", body, {"error": str(e)}, 500,
+                getattr(worker, "worker_id", None),
+                stream=bool(body.get("stream", False)) if isinstance(body, dict) else False,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
 
     @router.post("/v1/embeddings")
     async def embeddings(request: Request, authorization: Optional[str] = Header(None)):
-        check_client_key(authorization)
-        body = await request.json()
-        model = body.get("model")
-        input_ = body.get("input")
-        if not model or input_ is None:
-            raise HTTPException(status_code=400, detail=openai_error(
-                "'model' and 'input' are required.", "invalid_request_error"))
+        t0 = time.perf_counter()
+        body: dict = {}
+        worker = None
+        try:
+            check_client_key(authorization)
+            body = await request.json()
+            model = body.get("model")
+            input_ = body.get("input")
+            if not model or input_ is None:
+                raise HTTPException(status_code=400, detail=openai_error(
+                    "'model' and 'input' are required.", "invalid_request_error"))
 
-        inputs = input_ if isinstance(input_, list) else [input_]
+            inputs = input_ if isinstance(input_, list) else [input_]
 
-        affinity = affinity_worker_id(request)
-        worker = route_or_503(model, affinity, reg)
-        payload = {
-            "kind": "embeddings",
-            "model": model,
-            "input": inputs,
-            "encoding_format": body.get("encoding_format", "float"),
-            "dimensions": body.get("dimensions"),
-        }
-        job, result = await run_job_and_wait(worker, "embeddings", payload, request, reg)
-        response_data = format_embeddings_response(model, result)
-        log_proxy_request("/v1/embeddings", "POST", body, response_data, 200, worker.worker_id if worker else None)
-        return JSONResponse(response_data)
+            affinity = affinity_worker_id(request)
+            worker = route_or_503(model, affinity, reg)
+            payload = {
+                "kind": "embeddings",
+                "model": model,
+                "input": inputs,
+                "encoding_format": body.get("encoding_format", "float"),
+                "dimensions": body.get("dimensions"),
+            }
+            job, result = await run_job_and_wait(worker, "embeddings", payload, request, reg)
+            response_data = format_embeddings_response(model, result)
+            log_proxy_request(
+                "/v1/embeddings", "POST", body, response_data, 200,
+                worker.worker_id if worker else None, stream=False,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            return JSONResponse(response_data)
+        except HTTPException as e:
+            log_proxy_request(
+                "/v1/embeddings", "POST", body, {"error": e.detail},
+                e.status_code, getattr(worker, "worker_id", None),
+                stream=False, duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+        except Exception as e:
+            log_proxy_request(
+                "/v1/embeddings", "POST", body, {"error": str(e)}, 500,
+                getattr(worker, "worker_id", None),
+                stream=False, duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
 
     @router.get("/v1/models")
     async def list_models(authorization: Optional[str] = Header(None)):
-        check_client_key(authorization)
-        now = int(time.time())
-        data = [
-            {
-                "id": alias,
-                "object": "model",
-                "created": now,
-                "owned_by": meta.get("worker_id", "kaggle-worker"),
-                "context_length": meta.get("context_length"),
-            }
-            for alias, meta in reg.all_known_models().items()
-        ]
-        return {"object": "list", "data": data}
+        t0 = time.perf_counter()
+        try:
+            check_client_key(authorization)
+            now = int(time.time())
+            data = [
+                {
+                    "id": alias,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": meta.get("worker_id", "kaggle-worker"),
+                    "context_length": meta.get("context_length"),
+                }
+                for alias, meta in reg.all_known_models().items()
+            ]
+            response = {"object": "list", "data": data}
+            log_proxy_request(
+                "/v1/models", "GET", {}, response, 200,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            return response
+        except HTTPException as e:
+            log_proxy_request(
+                "/v1/models", "GET", {}, {"error": e.detail}, e.status_code,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+        except Exception as e:
+            log_proxy_request(
+                "/v1/models", "GET", {}, {"error": str(e)}, 500,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
 
     @router.get("/v1/models/{model_id}")
     async def get_model(model_id: str, authorization: Optional[str] = Header(None)):
-        check_client_key(authorization)
-        meta = reg.all_known_models().get(model_id)
-        if meta is None:
-            raise HTTPException(status_code=404, detail=openai_error(
-                f"The model '{model_id}' does not exist or no worker is "
-                f"currently serving it.", "invalid_request_error"))
-        return {
-            "id": model_id,
-            "object": "model",
-            "created": int(time.time()),
-            "owned_by": meta.get("worker_id", "kaggle-worker"),
-            "context_length": meta.get("context_length"),
-            "repo": meta.get("repo"),
-            "file": meta.get("file"),
-            "supports_embeddings": meta.get("supports_embeddings", False),
-        }
+        t0 = time.perf_counter()
+        try:
+            check_client_key(authorization)
+            meta = reg.all_known_models().get(model_id)
+            if meta is None:
+                raise HTTPException(status_code=404, detail=openai_error(
+                    f"The model '{model_id}' does not exist or no worker is "
+                    f"currently serving it.", "invalid_request_error"))
+            response = {
+                "id": model_id,
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": meta.get("worker_id", "kaggle-worker"),
+                "context_length": meta.get("context_length"),
+                "repo": meta.get("repo"),
+                "file": meta.get("file"),
+                "supports_embeddings": meta.get("supports_embeddings", False),
+            }
+            log_proxy_request(
+                "/v1/models/" + model_id, "GET", {}, response, 200,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            return response
+        except HTTPException as e:
+            log_proxy_request(
+                "/v1/models/" + model_id, "GET", {}, {"error": e.detail},
+                e.status_code, duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+        except Exception as e:
+            log_proxy_request(
+                "/v1/models/" + model_id, "GET", {}, {"error": str(e)}, 500,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
 
     # ----------------------------------------------------------------------- #
     # Control & Health Endpoints
@@ -316,6 +416,19 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
     @router.get("/api/proxy-logs", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_get_proxy_logs():
         return {"logs": get_proxy_logs()}
+
+    @router.get("/api/inference-logs", dependencies=[Depends(require_proxy_shared_secret)])
+    async def api_get_inference_logs(offset: int = 0, limit: int = 50):
+        return get_inference_logs(offset=offset, limit=limit)
+
+    @router.get("/api/inference-logs/export", dependencies=[Depends(require_proxy_shared_secret)])
+    async def api_export_inference_logs():
+        return export_inference_logs()
+
+    @router.post("/api/inference-logs/clear", dependencies=[Depends(require_proxy_shared_secret)])
+    @router.delete("/api/inference-logs", dependencies=[Depends(require_proxy_shared_secret)])
+    async def api_clear_inference_logs():
+        return clear_inference_logs()
 
     @router.get("/api/settings", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_get_proxy_settings():

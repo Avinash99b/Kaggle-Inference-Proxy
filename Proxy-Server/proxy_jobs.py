@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Request
 
-from proxy_config import CONFIG, logger, openai_error
+from proxy_config import CONFIG, logger, log_proxy_request, openai_error
 
 
 # --------------------------------------------------------------------------- #
@@ -225,7 +225,8 @@ def to_stream_text_chunk(job_id: str, model: str, result: dict) -> dict:
 # --------------------------------------------------------------------------- #
 
 async def real_stream_generator(job: Job, model: str, kind: str, request: Request,
-                                 worker: Any, registry: Optional[Any] = None):
+                                 worker: Any, registry: Optional[Any] = None,
+                                 request_body: Optional[dict] = None):
     """True token-by-token SSE stream for jobs delivered over a worker's WebSocket."""
     role_sent = False
     last_finish_reason = None
@@ -234,6 +235,14 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     saw_content = False
     saw_tool_calls = False
     saw_reasoning = False
+    # Accumulators used to emit exactly one inference-log entry when the stream
+    # ends (streaming requests would otherwise be invisible to the log store).
+    t0 = time.perf_counter()
+    content_parts: List[str] = []
+    reasoning_parts: List[str] = []
+    tool_calls_accum: List[Any] = []
+    last_usage: Optional[dict] = None
+    error_emitted = False
     # Terminal/usage chunks are deferred until the stream completes so an empty
     # backend completion can be reported as an explicit error instead of a
     # normal empty stop with a finish_reason.
@@ -277,6 +286,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                         "Timed out waiting for streamed tokens from the worker.",
                         "server_error")
                     yield f"data: {json.dumps(err)}\n\n"
+                    error_emitted = True
                     if registry is not None:
                         await registry.cancel_job_on_worker(worker, job, "stream token timeout")
                     else:
@@ -305,6 +315,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
             if "error" in item:
                 err = openai_error(f"Worker streaming error: {item['error']}", "server_error")
                 yield f"data: {json.dumps(err)}\n\n"
+                error_emitted = True
                 break
 
             delta_text = item.get("delta", "") or ""
@@ -313,10 +324,14 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
             item_usage = item.get("usage")
             if finish_reason is not None:
                 last_finish_reason = finish_reason
+            if item_usage is not None:
+                last_usage = item_usage
             if delta_text:
                 saw_content = True
+                content_parts.append(delta_text)
             if reasoning:
                 saw_reasoning = True
+                reasoning_parts.append(reasoning)
 
             if kind == "chat":
                 if not role_sent:
@@ -330,6 +345,11 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 if "tool_calls" in item:
                     delta_obj["tool_calls"] = item["tool_calls"]
                     saw_tool_calls = True
+                    _tcs = item["tool_calls"]
+                    if isinstance(_tcs, list):
+                        tool_calls_accum.extend(_tcs)
+                    elif _tcs is not None:
+                        tool_calls_accum.append(_tcs)
                 if reasoning:
                     delta_obj["reasoning_content"] = reasoning
 
@@ -427,6 +447,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                     "server_error",
                     code="empty_backend_output")
                 yield f"data: {json.dumps(err)}\n\n"
+                error_emitted = True
             else:
                 # Real output was produced: flush the deferred terminal/usage
                 # chunks, then synthesise a terminal chunk if the backend never
@@ -450,6 +471,62 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                         }
                     yield f"data: {json.dumps(final_chunk)}\n\n"
             yield "data: [DONE]\n\n"
+
+        # Emit exactly one inference-log entry for this streamed request, on
+        # every exit path (normal completion, backend error, timeout, or early
+        # client disconnect). This makes streaming requests visible to the log
+        # store just like non-streaming ones.
+        try:
+            _endpoint = ("/v1/chat/completions" if kind == "chat"
+                         else "/v1/completions")
+            _usage = last_usage if isinstance(last_usage, dict) else {
+                "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            }
+            _text = "".join(content_parts)
+            if kind == "chat":
+                _tool_calls = tool_calls_accum or None
+                _reasoning = "".join(reasoning_parts) or None
+                _message = {
+                    "role": "assistant",
+                    "content": None if _tool_calls else (_text or None),
+                }
+                if _reasoning:
+                    _message["reasoning_content"] = _reasoning
+                if _tool_calls:
+                    _message["tool_calls"] = _tool_calls
+                _assembled = {
+                    "id": f"chatcmpl-{job.id}",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": _message,
+                        "finish_reason": last_finish_reason or "stop",
+                    }],
+                    "usage": _usage,
+                }
+            else:
+                _assembled = {
+                    "id": f"cmpl-{job.id}",
+                    "object": "text_completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "text": _text,
+                        "finish_reason": last_finish_reason or "stop",
+                    }],
+                    "usage": _usage,
+                }
+            log_proxy_request(
+                _endpoint, "POST", request_body or {}, _assembled,
+                500 if error_emitted else 200,
+                getattr(worker, "worker_id", None),
+                stream=True,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except Exception as e:
+            logger.warning(
+                "[proxy] Failed to log streamed request for job %s: %s", job.id, e)
 
 
 # --------------------------------------------------------------------------- #

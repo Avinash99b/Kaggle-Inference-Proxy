@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ConfirmDialog } from './ConfirmDialog';
 import { QueryErrorState } from './QueryErrorState';
+import { JsonViewer } from './JsonViewer';
 import {
   Table,
   TableBody,
@@ -96,89 +97,6 @@ interface RequestLogEntry {
   status_code: number;
   request: Record<string, any>;
   response: Record<string, any>;
-}
-
-function JsonViewer({ data }: { data: unknown }) {
-  if (data === undefined || data === null) {
-    return (
-      <div className="p-4 bg-slate-950/80 rounded-md border border-border/60 text-slate-500 text-xs font-mono">
-        null
-      </div>
-    );
-  }
-
-  const jsonString = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-  const tokenRegex = /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|[{}[\]:,])/g;
-  const lines = jsonString.split('\n');
-
-  return (
-    <div className="max-h-[420px] h-auto w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all shadow-inner">
-      <div className="table w-full border-collapse font-mono">
-        {lines.map((line, lineIdx) => {
-          let lastIndex = 0;
-          const lineTokens: React.ReactNode[] = [];
-          tokenRegex.lastIndex = 0;
-          let match: RegExpExecArray | null;
-
-          while ((match = tokenRegex.exec(line)) !== null) {
-            const matchStr = match[0];
-            const matchStart = match.index;
-
-            if (matchStart > lastIndex) {
-              lineTokens.push(line.slice(lastIndex, matchStart));
-            }
-
-            if (/^"/.test(matchStr)) {
-              if (/:$/.test(matchStr)) {
-                const keyStr = matchStr.slice(0, -1);
-                lineTokens.push(
-                  <span key={lineTokens.length} className="text-sky-400 font-semibold">{keyStr}</span>
-                );
-                lineTokens.push(<span key={lineTokens.length + '_c'} className="text-slate-400">:</span>);
-              } else {
-                lineTokens.push(
-                  <span key={lineTokens.length} className="text-emerald-300">{matchStr}</span>
-                );
-              }
-            } else if (/true|false/.test(matchStr)) {
-              lineTokens.push(
-                <span key={lineTokens.length} className="text-pink-400 font-semibold">{matchStr}</span>
-              );
-            } else if (/null/.test(matchStr)) {
-              lineTokens.push(
-                <span key={lineTokens.length} className="text-slate-500 italic">{matchStr}</span>
-              );
-            } else if (/-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?/.test(matchStr) && !/[{}[\]:,]/.test(matchStr)) {
-              lineTokens.push(
-                <span key={lineTokens.length} className="text-amber-300 font-medium">{matchStr}</span>
-              );
-            } else {
-              lineTokens.push(
-                <span key={lineTokens.length} className="text-slate-400">{matchStr}</span>
-              );
-            }
-
-            lastIndex = tokenRegex.lastIndex;
-          }
-
-          if (lastIndex < line.length) {
-            lineTokens.push(line.slice(lastIndex));
-          }
-
-          return (
-            <div key={lineIdx} className="table-row">
-              <span className="table-cell select-none text-right pr-2.5 text-slate-600 text-[10px] leading-relaxed w-7 font-mono border-r border-slate-800/80">
-                {lineIdx + 1}
-              </span>
-              <span className="table-cell pl-3 leading-relaxed whitespace-pre font-mono">
-                {lineTokens}
-              </span>
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
 }
 
 export function ProxyDashboardTab() {
@@ -624,7 +542,7 @@ export function ProxyDashboardTab() {
             </div>
           ) : (
             <div className="space-y-3 min-w-[750px] px-1">
-              {logsData.logs.map((log, idx) => {
+              {logsData.logs.slice(0, 3).map((log, idx) => {
                 const promptTokens = log.response?.usage?.prompt_tokens ?? log.response?.prompt_tokens ?? 0;
                 const completionTokens = log.response?.usage?.completion_tokens ?? log.response?.completion_tokens ?? 0;
                 const totalTokens = log.response?.usage?.total_tokens ?? log.response?.total_tokens ?? (promptTokens + completionTokens);

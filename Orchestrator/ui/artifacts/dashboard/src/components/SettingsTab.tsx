@@ -40,6 +40,7 @@ import {
   Activity,
   Save,
   Circle,
+  ScrollText,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -155,6 +156,7 @@ export function SettingsTab() {
         routing_affinity_header: p.routing?.affinity_header ?? 'X-Worker-Id',
         logging_level: p.logging?.level ?? 'INFO',
         logging_file: p.logging?.file ?? 'proxy_server.log',
+        inference_log_retention_days: p.logging?.inference_log_retention_days ?? 3,
         dashboard_enabled: p.dashboard?.enabled ?? true,
         dashboard_refresh: p.dashboard?.refresh_seconds ?? 5,
         cors_enabled: p.cors?.enabled ?? true,
@@ -247,6 +249,7 @@ export function SettingsTab() {
         logging: {
           level: String(proxyDraft.logging_level || 'INFO'),
           file: String(proxyDraft.logging_file || 'proxy_server.log'),
+          inference_log_retention_days: Number(proxyDraft.inference_log_retention_days),
         },
         dashboard: {
           enabled: Boolean(proxyDraft.dashboard_enabled),
@@ -1097,6 +1100,44 @@ export function SettingsTab() {
               aria-label="Allowed CORS origins, one per line"
               className="bg-background text-xs font-mono"
             />
+          </div>
+
+          {/* Proxy Section 5: Inference Request Logging */}
+          <div className="rounded-xl border border-border/60 bg-card shadow-sm shadow-black/5 p-5 space-y-4">
+            <div className="flex items-center gap-2.5 pb-2 border-b border-border/50">
+              <ScrollText className="w-4 h-4 text-primary" />
+              <div>
+                <h3 className="text-sm font-semibold text-foreground">Inference Request Logging</h3>
+                <p className="text-xs text-muted-foreground">
+                  Retention window for the OpenAI inference request & response history surfaced in the Logs tab.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="proxy-inference-log-retention" className="text-xs font-medium text-foreground">Inference Log Retention (Days)</Label>
+                <Input
+                  id="proxy-inference-log-retention"
+                  type="number"
+                  step="1"
+                  min="0"
+                  value={proxyDraft.inference_log_retention_days ?? 3}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    setProxyDraft({
+                      ...proxyDraft,
+                      inference_log_retention_days: Number.isNaN(val) ? 3 : Math.max(0, val),
+                    });
+                  }}
+                  className="bg-background text-sm font-mono"
+                  data-testid="input-inference-log-retention-days"
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Logs older than this are automatically removed from the proxy (default 3 days). Applies when you save Proxy Settings.
+                </p>
+              </div>
+            </div>
           </div>
 
           {/* Save Proxy Actions */}

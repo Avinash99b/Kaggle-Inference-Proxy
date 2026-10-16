@@ -1,0 +1,460 @@
+"""
+test_inference_logging.py
+================================================================================
+Tests for the proxy's full inference request/response logging:
+
+  * image payload redaction to the literal "<Image>"
+  * retention-window pruning (default 3 days) on read and on append
+  * paginated reads (get_inference_logs) with total/offset/limit + newest-first
+  * clearing and exporting the store
+  * the hard safety cap (MAX_INFERENCE_LOG_ENTRIES)
+  * streaming requests are logged exactly once with an assembled response
+  * the /api/inference-logs* router endpoints (auth + shapes)
+"""
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "Proxy-Server"))
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+import proxy_config  # noqa: E402
+import proxy_jobs  # noqa: E402
+from proxy_jobs import Job, real_stream_generator  # noqa: E402
+
+
+class _FakeWorker:
+    worker_id = "worker-test"
+    in_flight_jobs = 0
+
+
+class TestRedactImages(unittest.TestCase):
+    def test_redacts_image_url_block_but_keeps_text(self):
+        payload = {
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "describe this"},
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ]},
+            ],
+        }
+        out = proxy_config.redact_images(payload)
+        blocks = out["messages"][0]["content"]
+        self.assertEqual(blocks[0], {"type": "text", "text": "describe this"})
+        self.assertEqual(blocks[1]["image_url"], "<Image>")
+        # Deep-copy: the original payload must be untouched.
+        self.assertEqual(
+            payload["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA")
+
+    def test_redacts_input_image_and_video_payloads(self):
+        out = proxy_config.redact_images({
+            "type": "input_image",
+            "input_image": {"data": "AAAA", "url": "http://x/y.png"},
+            "other": "keep",
+        })
+        self.assertEqual(out["input_image"], "<Image>")
+        self.assertEqual(out["type"], "input_image")
+        self.assertEqual(out["other"], "keep")
+
+        out2 = proxy_config.redact_images(
+            {"type": "video", "video_url": {"url": "http://v"}, "data": "zzz"})
+        self.assertEqual(out2["video_url"], "<Image>")
+        self.assertEqual(out2["data"], "<Image>")
+
+    def test_redacts_bare_image_url_dict_value(self):
+        out = proxy_config.redact_images(
+            {"image_url": {"url": "data:image/jpeg;base64,BBBB"}})
+        self.assertEqual(out["image_url"], "<Image>")
+
+    def test_never_raises_on_odd_shapes(self):
+        self.assertEqual(proxy_config.redact_images("plain"), "plain")
+        self.assertEqual(proxy_config.redact_images(5), 5)
+        self.assertEqual(proxy_config.redact_images([1, {"a": "b"}]),
+                         [1, {"a": "b"}])
+
+    def test_redacts_data_uri_string_under_image_url(self):
+        out = proxy_config.redact_images({
+            "type": "text",
+            "image_url": "data:image/png;base64," + "A" * 10,
+            "text": "keep",
+        })
+        self.assertEqual(out["image_url"], "<Image>")
+        self.assertEqual(out["text"], "keep")
+
+    def test_redacts_long_string_under_image_keys(self):
+        out = proxy_config.redact_images({"image": "B" * 300})
+        self.assertEqual(out["image"], "<Image>")
+        # A short, non-data string is left untouched.
+        out2 = proxy_config.redact_images({"image": "short"})
+        self.assertEqual(out2["image"], "short")
+
+    def test_redacts_anthropic_style_source_data(self):
+        payload = {"type": "image",
+                   "source": {"type": "base64", "data": "QUJDRA=="}}
+        out = proxy_config.redact_images(payload)
+        self.assertEqual(out["source"], "<Image>")
+        self.assertEqual(out["type"], "image")
+        # Deep-copy semantics preserved.
+        self.assertEqual(payload["source"]["data"], "QUJDRA==")
+
+
+class _LogStoreTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_path = os.path.join(self.tmp.name, "logs.json")
+        self._orig_file = proxy_config.PROXY_LOGS_FILE
+        self._orig_logging = json.loads(json.dumps(proxy_config.CONFIG.get("logging", {})))
+        proxy_config.PROXY_LOGS_FILE = type(self._orig_file)(self.log_path)
+        proxy_config.CONFIG.setdefault("logging", {})["inference_log_retention_days"] = 3.0
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
+
+    def tearDown(self):
+        proxy_config.PROXY_LOGS_FILE = self._orig_file
+        proxy_config.CONFIG["logging"] = self._orig_logging
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
+        self.tmp.cleanup()
+
+    def _write_raw(self, entries):
+        """Write a whole-document JSON array (legacy format) for seeding tests."""
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            json.dump(entries, f)
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+
+    def _read_raw(self):
+        """Parse the on-disk JSONL file into a list (oldest-first file order)."""
+        with open(self.log_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        entries = []
+        for line in text.splitlines():
+            line = line.strip()
+            if line:
+                entries.append(json.loads(line))
+        return entries
+
+
+class TestRetention(_LogStoreTestBase):
+    def test_old_entries_pruned_on_read(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        now_ms = int(time.time() * 1000)
+        old_ms = now_ms - int(10 * 86400 * 1000)
+        fresh_ms = now_ms - 1000
+        self._write_raw([
+            {"id": "fresh", "timestamp": "x", "timestamp_ms": fresh_ms, "model": "m"},
+            {"id": "old", "timestamp": "y", "timestamp_ms": old_ms, "model": "m"},
+        ])
+        res = proxy_config.get_inference_logs()
+        self.assertEqual([e["id"] for e in res["logs"]], ["fresh"])
+        self.assertEqual(res["total"], 1)
+
+    def test_small_retention_window_prunes(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 1.0 / 86400.0
+        now_ms = int(time.time() * 1000)
+        self._write_raw([
+            {"id": "justnow", "timestamp": "x", "timestamp_ms": now_ms, "model": "m"},
+            {"id": "before", "timestamp": "y",
+             "timestamp_ms": now_ms - 5000, "model": "m"},
+        ])
+        res = proxy_config.get_inference_logs()
+        self.assertEqual([e["id"] for e in res["logs"]], ["justnow"])
+
+    def test_old_entry_pruned_on_append(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        old_ms = int(time.time() * 1000) - int(10 * 86400 * 1000)
+        self._write_raw([
+            {"id": "old", "timestamp": "y", "timestamp_ms": old_ms, "model": "m"},
+        ])
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+
+        # Retention is honored on read...
+        ids = [e["id"] for e in proxy_config.get_inference_logs()["logs"]]
+        self.assertNotIn("old", ids)
+        self.assertEqual(len(ids), 1)
+
+        # ...and after compaction it is gone from disk too.
+        proxy_config._compact_log_store()
+        disk_ids = [e["id"] for e in self._read_raw()]
+        self.assertNotIn("old", disk_ids)
+        self.assertEqual(disk_ids, ids)
+
+
+class TestPagination(_LogStoreTestBase):
+    def test_pagination_metadata_and_newest_first_order(self):
+        base = int(time.time() * 1000)
+        entries = [
+            {"id": f"e{i}", "timestamp": f"t{i}", "timestamp_ms": base + i, "model": "m"}
+            for i in range(5)
+        ]
+        self._write_raw(list(reversed(entries)))  # store newest-first
+        res = proxy_config.get_inference_logs(offset=1, limit=2)
+        self.assertEqual(res["total"], 5)
+        self.assertEqual(res["offset"], 1)
+        self.assertEqual(res["limit"], 2)
+        self.assertEqual([e["id"] for e in res["logs"]], ["e3", "e2"])
+
+    def test_limit_and_offset_clamped(self):
+        res = proxy_config.get_inference_logs(offset=-5, limit=1000)
+        self.assertEqual(res["limit"], 200)
+        self.assertEqual(res["offset"], 0)
+        res = proxy_config.get_inference_logs(offset=0, limit=0)
+        self.assertEqual(res["limit"], 1)
+
+
+class TestClearAndExport(_LogStoreTestBase):
+    def test_clear_empties_store(self):
+        self._write_raw([
+            {"id": "a", "timestamp": "x", "timestamp_ms": int(time.time() * 1000)},
+        ])
+        out = proxy_config.clear_inference_logs()
+        self.assertEqual(out["status"], "cleared")
+        self.assertEqual(out["cleared"], 1)
+        self.assertEqual(self._read_raw(), [])
+        self.assertEqual(proxy_config.get_inference_logs()["logs"], [])
+
+    def test_export_returns_all_with_metadata(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        base = int(time.time() * 1000)
+        self._write_raw([
+            {"id": f"e{i}", "timestamp": f"t{i}", "timestamp_ms": base + i}
+            for i in range(3)
+        ])
+        out = proxy_config.export_inference_logs()
+        self.assertIn("exported_at", out)
+        self.assertEqual(out["total"], 3)
+        self.assertEqual(out["retention_days"], 3.0)
+        self.assertEqual([e["id"] for e in out["logs"]], ["e2", "e1", "e0"])
+
+
+class TestCap(_LogStoreTestBase):
+    def test_max_entries_cap_enforced(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        with patch.object(proxy_config, "MAX_INFERENCE_LOG_ENTRIES", 5):
+            for i in range(12):
+                proxy_config._sync_log_proxy_request(
+                    "/v1/chat/completions", "POST", {"model": f"m{i}"},
+                    {"usage": {}}, 200)
+            # Reads are capped in memory...
+            self.assertLessEqual(proxy_config.get_inference_logs()["total"], 5)
+            # ...and compaction enforces the cap on disk.
+            proxy_config._compact_log_store()
+            raw = self._read_raw()
+        self.assertEqual(len(raw), 5)
+
+
+class TestAppendOnlyStore(_LogStoreTestBase):
+    def test_legacy_array_migrated_to_jsonl_on_first_append(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        now_ms = int(time.time() * 1000)
+        self._write_raw([
+            {"id": "l2", "timestamp": "t2", "timestamp_ms": now_ms - 100, "model": "m"},
+            {"id": "l1", "timestamp": "t1", "timestamp_ms": now_ms - 200, "model": "m"},
+        ])
+        with open(self.log_path, encoding="utf-8") as f:
+            self.assertTrue(f.read().lstrip().startswith("["))  # legacy, not JSONL
+
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+
+        with open(self.log_path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertFalse(text.lstrip().startswith("["))
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        ids = [json.loads(ln)["id"] for ln in lines]  # every line is valid JSON
+        self.assertEqual(len(ids), 3)
+        self.assertIn("l1", ids)
+        self.assertIn("l2", ids)
+
+    def test_concurrent_appends_valid_jsonl_no_loss(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        n = 60
+
+        def worker(i):
+            proxy_config._sync_log_proxy_request(
+                "/v1/chat/completions", "POST", {"model": f"model-{i}"},
+                {"usage": {}}, 200)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        with open(self.log_path, encoding="utf-8") as f:
+            text = f.read()
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        objs = [json.loads(ln) for ln in lines]  # must remain valid JSONL
+        self.assertEqual(len(lines), n)
+        self.assertEqual(len({o["id"] for o in objs}), n)
+
+    def test_compact_produces_valid_jsonl_oldest_first(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        base = int(time.time() * 1000)
+        self._write_raw([
+            {"id": f"e{i}", "timestamp": f"t{i}", "timestamp_ms": base + i,
+             "model": "m"}
+            for i in range(4)
+        ])
+        proxy_config._compact_log_store()
+        raw = self._read_raw()
+        self.assertEqual([e["id"] for e in raw], ["e0", "e1", "e2", "e3"])
+
+
+class TestStreamingLogging(unittest.TestCase):
+    def _run(self, items, kind="chat", request_body=None, model="m"):
+        job = Job(id="job-1", kind=kind, payload={}, stream=True,
+                  stream_queue=asyncio.Queue())
+
+        async def scenario():
+            for item in items:
+                await job.stream_queue.put(item)
+            await job.stream_queue.put(None)
+            events = []
+            async for raw in real_stream_generator(
+                job, model, kind, request=None, worker=_FakeWorker(),
+                registry=None, request_body=request_body,
+            ):
+                events.append(raw)
+            return events
+
+        return asyncio.run(scenario())
+
+    def test_stream_logs_exactly_one_entry_with_assembled_response(self):
+        calls = []
+        request_body = {"model": "m",
+                        "messages": [{"role": "user", "content": "hi"}]}
+        usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "Hel", "finish_reason": None},
+                {"delta": "lo", "finish_reason": None},
+                {"delta": "", "finish_reason": "stop", "usage": usage},
+            ], request_body=request_body)
+
+        self.assertEqual(len(calls), 1)
+        args, kwargs = calls[0]
+        endpoint, method, req_body, assembled, status_code, worker_id = args
+        self.assertEqual(endpoint, "/v1/chat/completions")
+        self.assertEqual(method, "POST")
+        self.assertEqual(req_body, request_body)
+        self.assertEqual(worker_id, "worker-test")
+        self.assertEqual(status_code, 200)
+        self.assertTrue(kwargs.get("stream"))
+        self.assertIsNotNone(kwargs.get("duration_ms"))
+        self.assertEqual(assembled["object"], "chat.completion")
+        self.assertEqual(assembled["id"], "chatcmpl-job-1")
+        self.assertEqual(
+            assembled["choices"][0]["message"]["content"], "Hello")
+        self.assertEqual(assembled["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(assembled["usage"]["total_tokens"], 5)
+
+    def test_stream_error_logs_500(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"error": "boom"}])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][4], 500)
+
+    def test_completion_stream_logs_text(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "wor", "finish_reason": None},
+                {"delta": "ld", "finish_reason": "stop"},
+            ], kind="completion", request_body={"model": "m", "prompt": "hi"})
+        self.assertEqual(len(calls), 1)
+        args = calls[0][0]
+        self.assertEqual(args[0], "/v1/completions")
+        self.assertEqual(args[3]["object"], "text_completion")
+        self.assertEqual(args[3]["choices"][0]["text"], "world")
+
+
+class TestInferenceLogEndpoints(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_path = os.path.join(self.tmp.name, "logs.json")
+        self._orig_file = proxy_config.PROXY_LOGS_FILE
+        proxy_config.PROXY_LOGS_FILE = type(self._orig_file)(self.log_path)
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
+        self._patch = patch.dict(proxy_config.CONFIG, {
+            "worker_shared_secret": "test-secret",
+            "orchestrator_api_shared_secret": "test-secret",
+            "client_api_keys": ["test-secret"],
+        })
+        self._patch.start()
+
+        import proxy_api
+        app = FastAPI()
+        app.include_router(proxy_api.create_router())
+        self.client = TestClient(app)
+        self.headers = {"Authorization": "Bearer test-secret"}
+
+    def tearDown(self):
+        self._patch.stop()
+        proxy_config.PROXY_LOGS_FILE = self._orig_file
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
+        self.tmp.cleanup()
+
+    def test_requires_auth(self):
+        self.assertEqual(
+            self.client.get("/api/inference-logs").status_code, 401)
+
+    def test_list_export_and_clear_shapes(self):
+        proxy_config.CONFIG.setdefault("logging", {})["inference_log_retention_days"] = 3.0
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+
+        res = self.client.get("/api/inference-logs", headers=self.headers,
+                              params={"offset": 0, "limit": 10})
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["offset"], 0)
+        self.assertEqual(data["limit"], 10)
+        self.assertEqual(len(data["logs"]), 1)
+
+        exp = self.client.get("/api/inference-logs/export", headers=self.headers)
+        self.assertEqual(exp.status_code, 200)
+        self.assertEqual(exp.json()["total"], 1)
+        self.assertIn("exported_at", exp.json())
+
+        clr = self.client.post("/api/inference-logs/clear", headers=self.headers)
+        self.assertEqual(clr.status_code, 200)
+        self.assertEqual(clr.json()["status"], "cleared")
+        self.assertEqual(clr.json()["cleared"], 1)
+
+        # DELETE variant also clears.
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+        dele = self.client.delete("/api/inference-logs", headers=self.headers)
+        self.assertEqual(dele.status_code, 200)
+        self.assertEqual(dele.json()["status"], "cleared")
+
+
+if __name__ == "__main__":
+    unittest.main()
