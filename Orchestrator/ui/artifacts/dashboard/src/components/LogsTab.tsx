@@ -508,7 +508,7 @@ export function LogsTab() {
 
       {/* Log detail dialog */}
       <Dialog open={!!selectedLog} onOpenChange={() => setSelectedLog(null)}>
-        <DialogContent className="w-full max-w-3xl max-h-[85vh] flex flex-col font-mono p-0 overflow-hidden">
+        <DialogContent className="w-full max-w-3xl max-h-[85vh] flex! flex-col! grid-rows-[auto_minmax(0,1fr)] font-mono p-0 overflow-hidden!">
           <DialogHeader className="shrink-0 p-6 pb-3 border-b border-border/40">
             <DialogTitle className="flex items-center gap-2 text-base font-bold">
               <ScrollText className="w-4 h-4 text-primary" />
@@ -597,10 +597,10 @@ export function LogsTab() {
                         </span>
                       </Button>
                     </div>
-                    <TabsContent value="response" className="flex-1 min-h-0">
+                    <TabsContent value="response" className="flex-1 min-h-0 flex flex-col">
                       <JsonViewer data={selectedLog.response} fill />
                     </TabsContent>
-                    <TabsContent value="request" className="flex-1 min-h-0">
+                    <TabsContent value="request" className="flex-1 min-h-0 flex flex-col">
                       <JsonViewer data={selectedLog.request} fill />
                     </TabsContent>
                   </Tabs>

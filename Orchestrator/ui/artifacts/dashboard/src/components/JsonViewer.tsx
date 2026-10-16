@@ -26,7 +26,7 @@ export function JsonViewer({
       <div
         className={cn(
           'p-4 bg-slate-950/80 rounded-md border border-border/60 text-slate-500 text-xs font-mono',
-          fill && 'h-full',
+          fill && 'flex-1 min-h-0',
           className,
         )}
       >
@@ -43,7 +43,7 @@ export function JsonViewer({
     <div
       className={cn(
         'w-full min-w-0 bg-slate-950/90 border border-border/60 rounded-md p-3 overflow-auto font-mono text-[11px] leading-relaxed select-all shadow-inner',
-        fill ? 'h-full' : 'max-h-[420px] h-auto',
+        fill ? 'flex-1 min-h-0' : 'max-h-[420px] h-auto',
         className,
       )}
     >
