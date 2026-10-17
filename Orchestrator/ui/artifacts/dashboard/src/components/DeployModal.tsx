@@ -3,9 +3,11 @@ import {
   useCreateDeployment,
   useListAccounts,
   useGetOrchestratorSettings,
+  useBulkDeploy,
 } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useHuggingFaceGgufFiles, isMmprojFile, isMainModelFile } from '@/hooks/useHuggingFaceGgufFiles';
+import { BULK_DEPLOY_JOB_STORAGE_KEY } from '@/hooks/useBulkDeployJob';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { useToast } from '@/hooks/use-toast';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -52,6 +54,7 @@ import {
   Cpu,
   RotateCcw,
   Globe,
+  Hash,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -582,11 +585,22 @@ interface DeployModalProps {
   onClose: () => void;
   accountId?: string;
   initialDeployment?: Deployment | null;
+  /**
+   * Called with the server-assigned job id when a bulk deployment (count > 1)
+   * is accepted, so the parent can attach its progress panel to the job.
+   */
+  onBulkJobStarted?: (jobId: string) => void;
 }
 
 type WorkloadTab = 'model' | 'script' | 'notebook';
 
-export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: DeployModalProps) {
+export function DeployModal({
+  isOpen,
+  onClose,
+  accountId,
+  initialDeployment,
+  onBulkJobStarted,
+}: DeployModalProps) {
   const { sessionLimitHours } = useSettings();
   const { data: accountsData } = useListAccounts();
   const {
@@ -644,11 +658,22 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
   const [isPublic, setIsPublic] = useState<boolean | null>(resolvedDefaultIsPublic);
   const [keepAlive, setKeepAlive] = useState(false);
   const [rotationStrategy, setRotationStrategy] = useState<'drain' | 'stop_then_start'>('drain');
+  // How many copies of this configuration to create. 1 = a single, account-targeted
+  // deployment; >1 = a bulk job spread across eligible accounts (account_id ignored).
+  const [deploymentCount, setDeploymentCount] = useState('1');
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const { toast } = useToast();
   const { invalidateAll } = useQueryInvalidation();
   const createDeployment = useCreateDeployment();
+  const bulkDeploy = useBulkDeploy();
+
+  // Clamp the raw string input to the backend-supported range (1..100).
+  const deploymentCountValue = Math.max(
+    1,
+    Math.min(100, Math.floor(Number(deploymentCount) || 1)),
+  );
+  const isBulkDeploy = deploymentCountValue > 1;
 
   const isInitializedRef = useRef(false);
   const lastDeploymentIdRef = useRef<string | null>(null);
@@ -720,6 +745,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       setIsPublic(initialDeployment.is_public !== false);
       setKeepAlive(!!initialDeployment.keep_alive);
       setRotationStrategy((initialDeployment.rotation_strategy as any) || 'drain');
+      setDeploymentCount('1');
     } else {
       const preferred = accounts.find((a) => a.username === accountId);
       if (preferred && !isAccountAtCapacity(preferred)) {
@@ -748,6 +774,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       setIsPublic(resolvedDefaultIsPublic);
       setKeepAlive(false);
       setRotationStrategy('drain');
+      setDeploymentCount('1');
     }
   }, [isOpen, initialDeployment, accountId, resolvedDefaultIsPublic]);
 
@@ -896,7 +923,9 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
     e.preventDefault();
 
     const targetAccId = selectedAccountId || accountId;
-    if (!targetAccId) {
+    // For count > 1 the backend spreads copies across eligible accounts and
+    // ignores `account_id`, so the single-account target is not required.
+    if (!isBulkDeploy && !targetAccId) {
       toast({ variant: 'destructive', title: 'Please select a Kaggle account' });
       return;
     }
@@ -969,24 +998,59 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
       };
     }
 
-    createDeployment.mutate(
-      { data: payload },
+    if (deploymentCountValue <= 1) {
+      createDeployment.mutate(
+        { data: payload },
+        {
+          onSuccess: (data) => {
+            toast({
+              title: initialDeployment ? 'Workload redeployed' : 'Deployment started',
+              description: data.notebook_url
+                ? `Notebook: ${data.notebook_url}`
+                : 'Setting up worker…',
+            });
+            invalidateAll();
+            onClose();
+          },
+          onError: (error) => {
+            toast({
+              variant: 'destructive',
+              title: 'Failed to deploy workload',
+              description: error.message || 'Unknown error occurred',
+            });
+          },
+        },
+      );
+      return;
+    }
+
+    // Bulk path: fan the configuration out across eligible accounts. The
+    // backend ignores `account_id` and spreads the copies, so it is dropped.
+    const bulkPayload: any = { ...payload, count: deploymentCountValue };
+    delete bulkPayload.account_id;
+
+    bulkDeploy.mutate(
+      { data: bulkPayload },
       {
-        onSuccess: (data) => {
+        onSuccess: (job) => {
           toast({
-            title: initialDeployment ? 'Workload redeployed' : 'Deployment started',
-            description: data.notebook_url
-              ? `Notebook: ${data.notebook_url}`
-              : 'Setting up worker…',
+            title: `${deploymentCountValue} deployments queued`,
+            description: `Job ${job.job_id.slice(0, 8)} started across available accounts.`,
           });
+          try {
+            window.localStorage.setItem(BULK_DEPLOY_JOB_STORAGE_KEY, job.job_id);
+          } catch {
+            /* ignore storage failures — the parent still receives the job id */
+          }
+          onBulkJobStarted?.(job.job_id);
           invalidateAll();
           onClose();
         },
-        onError: (error) => {
+        onError: (err) => {
           toast({
             variant: 'destructive',
-            title: 'Failed to deploy workload',
-            description: error.message || 'Unknown error occurred',
+            title: 'Failed to start bulk deploy',
+            description: (err as Error)?.message || 'Unknown error',
           });
         },
       },
@@ -1002,8 +1066,8 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
 
   const isSubmitDisabled =
     createDeployment.isPending ||
-    !selectedAccountId ||
-    isSelectedAccountFull ||
+    bulkDeploy.isPending ||
+    (!isBulkDeploy && (!selectedAccountId || isSelectedAccountFull)) ||
     (activeTab === 'model' && (!modelFile || !repo)) ||
     (activeTab === 'script' && !scriptSource.trim()) ||
     (activeTab === 'notebook' && !notebookJson);
@@ -1100,7 +1164,7 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               })}
             </SelectContent>
           </Select>
-          {isSelectedAccountFull && (
+          {isSelectedAccountFull && !isBulkDeploy && (
             <p className="text-[11px] text-destructive-text flex items-center gap-1 font-mono mt-1" role="alert">
               <AlertCircle className="w-3 h-3 shrink-0" />
               Account has reached its deployment limit ({getAccountDeploymentLabel(selectedAccount)}). Choose another account or increase the limit in Settings.
@@ -1471,6 +1535,41 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
                 }}
               />
             </div>
+
+            <div className="pt-2 border-t border-border/40 space-y-1.5">
+              <div className="space-y-0.5">
+                <Label htmlFor="deploy-count" className="text-foreground text-xs font-medium flex items-center gap-1.5">
+                  <Hash className="w-3.5 h-3.5 text-violet-400" />
+                  Deployment Count
+                </Label>
+                <p className="text-[10px] text-muted-foreground">
+                  How many deployments of this configuration to create. Values above 1 are
+                  spread across available Kaggle accounts.
+                </p>
+              </div>
+              <Input
+                id="deploy-count"
+                type="number"
+                min={1}
+                max={100}
+                step={1}
+                value={deploymentCount}
+                onChange={(e) => setDeploymentCount(e.target.value)}
+                className="bg-background text-xs border-border font-mono w-24"
+                data-testid="input-deployment-count"
+              />
+              {isBulkDeploy && (
+                <p
+                  className="text-[10px] text-amber-400 flex items-center gap-1 font-mono"
+                  data-testid="text-bulk-deploy-note"
+                  role="status"
+                >
+                  <AlertCircle className="w-3 h-3 shrink-0" />
+                  {deploymentCountValue} copies will be spread across accounts — the target
+                  account above is ignored.
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Form Actions */}
@@ -1479,7 +1578,9 @@ export function DeployModal({ isOpen, onClose, accountId, initialDeployment }: D
               Cancel
             </Button>
             <Button type="submit" size="sm" disabled={isSubmitDisabled}>
-              {createDeployment.isPending && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
+              {(createDeployment.isPending || bulkDeploy.isPending) && (
+                <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+              )}
               {initialDeployment ? 'Redeploy' : 'Deploy'} {activeTab === 'model' ? 'Model' : activeTab === 'script' ? 'Script' : 'Notebook'}
             </Button>
           </div>
