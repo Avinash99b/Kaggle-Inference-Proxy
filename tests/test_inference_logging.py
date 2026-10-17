@@ -112,6 +112,81 @@ class TestRedactImages(unittest.TestCase):
         self.assertEqual(payload["source"]["data"], "QUJDRA==")
 
 
+class TestEmbeddingTruncation(unittest.TestCase):
+    """Embedding vectors must never be persisted in full (they OOM the proxy)."""
+
+    def test_openai_embeddings_response_is_previewed(self):
+        vec = [round(i / 1000, 3) for i in range(1024)]
+        payload = {
+            "object": "list",
+            "model": "embed",
+            "data": [
+                {"object": "embedding", "index": 0, "embedding": vec},
+                {"object": "embedding", "index": 1, "embedding": vec},
+            ],
+            "usage": {"prompt_tokens": 3, "total_tokens": 3},
+        }
+        out = proxy_config.sanitize_log_payload(payload)
+        for item in out["data"]:
+            self.assertEqual(item["embedding"], [vec[0], vec[1], "..", vec[-2], vec[-1]])
+        # Everything that is not a vector is untouched.
+        self.assertEqual(out["usage"], payload["usage"])
+        self.assertEqual(out["model"], "embed")
+        # Original payload not mutated.
+        self.assertEqual(len(payload["data"][0]["embedding"]), 1024)
+
+    def test_short_vector_is_left_intact(self):
+        out = proxy_config.sanitize_log_payload({"embedding": [0.1, 0.2, 0.3, 0.4]})
+        self.assertEqual(out["embedding"], [0.1, 0.2, 0.3, 0.4])
+
+    def test_list_of_vectors_under_embeddings_key(self):
+        vecs = [[float(i) for i in range(200)], [float(i) for i in range(200)]]
+        out = proxy_config.sanitize_log_payload({"embeddings": vecs})
+        self.assertEqual(out["embeddings"][0], [0.0, 1.0, "..", 198.0, 199.0])
+        self.assertEqual(out["embeddings"][1], [0.0, 1.0, "..", 198.0, 199.0])
+
+    def test_long_numeric_array_anywhere_is_previewed(self):
+        # Not under an "embedding" key, but clearly a vector.
+        out = proxy_config.sanitize_log_payload({"vector": [float(i) for i in range(500)]})
+        self.assertEqual(out["vector"], [0.0, 1.0, "..", 498.0, 499.0])
+        # A small numeric array (e.g. usage counts) is preserved.
+        out2 = proxy_config.sanitize_log_payload({"values": [1, 2, 3, 4, 5]})
+        self.assertEqual(out2["values"], [1, 2, 3, 4, 5])
+
+    def test_sanitize_still_redacts_images(self):
+        out = proxy_config.sanitize_log_payload({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]}],
+        })
+        self.assertEqual(out["messages"][0]["content"][1]["image_url"], "<Image>")
+
+    def test_sync_log_stores_previewed_embeddings(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "logs.json")
+            orig = proxy_config.PROXY_LOGS_FILE
+            proxy_config.PROXY_LOGS_FILE = type(orig)(path)
+            with proxy_config._PROXY_LOGS_LOCK:
+                proxy_config._PROXY_LOGS_CACHE = None
+            try:
+                vec = [float(i) for i in range(4096)]
+                proxy_config._sync_log_proxy_request(
+                    "/v1/embeddings", "POST", {"model": "embed", "input": "hello"},
+                    {"object": "list",
+                     "data": [{"object": "embedding", "index": 0, "embedding": vec}]},
+                    200)
+                entry = proxy_config.get_inference_logs(0, 10)["logs"][0]
+                self.assertEqual(
+                    entry["response"]["data"][0]["embedding"],
+                    [0.0, 1.0, "..", 4094.0, 4095.0])
+            finally:
+                proxy_config.PROXY_LOGS_FILE = orig
+                with proxy_config._PROXY_LOGS_LOCK:
+                    proxy_config._PROXY_LOGS_CACHE = None
+
+
 class _LogStoreTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

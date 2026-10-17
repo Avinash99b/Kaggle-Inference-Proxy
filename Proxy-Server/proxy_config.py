@@ -339,6 +339,87 @@ def redact_images(obj: Any) -> Any:
         return obj
 
 
+# --------------------------------------------------------------------------- #
+# Embedding vectors are enormous (one float per dimension, per input) and are
+# useless to store verbatim — a single batched 4096-dim response can be many
+# megabytes. Persisting them unbounded is what OOMs the proxy, so any embedding
+# vector is replaced with a tiny numeric preview: [first 2, "..", last 2].
+# --------------------------------------------------------------------------- #
+
+EMBEDDING_PREVIEW_HEAD = 2
+EMBEDDING_PREVIEW_TAIL = 2
+# Any longer all-numeric array in a payload is treated as a vector and previewed,
+# even when it is not under a recognised "embedding" key.
+_LONG_NUMERIC_ARRAY = 64
+_EMBEDDING_KEYS = ("embedding", "embeddings")
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _preview_vector(vec: Any) -> Any:
+    """Return ``[first 2, "..", last 2]`` for a long numeric vector."""
+    if len(vec) <= EMBEDDING_PREVIEW_HEAD + EMBEDDING_PREVIEW_TAIL:
+        return list(vec)
+    return (
+        list(vec[:EMBEDDING_PREVIEW_HEAD])
+        + [".."]
+        + list(vec[-EMBEDDING_PREVIEW_TAIL:])
+    )
+
+
+def _truncate_embedding_value(val: Any) -> Any:
+    """Preview a single vector, a list of vectors, or recurse into a mapping."""
+    if isinstance(val, list):
+        if val and all(isinstance(x, list) for x in val):
+            # list of vectors (e.g. the raw `embeddings` field)
+            return [
+                _preview_vector(x) if all(_is_number(v) for v in x)
+                else _truncate_embeddings(x)
+                for x in val
+            ]
+        if all(_is_number(x) for x in val):
+            return _preview_vector(val)
+        return _truncate_embeddings(val)
+    if isinstance(val, dict):
+        return _truncate_embeddings(val)
+    return val
+
+
+def _truncate_embeddings(value: Any) -> Any:
+    """Recursively replace embedding vectors with a small preview. Never raises."""
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for key, val in value.items():
+            if key in _EMBEDDING_KEYS:
+                out[key] = _truncate_embedding_value(val)
+            else:
+                out[key] = _truncate_embeddings(val)
+        return out
+    if isinstance(value, list):
+        if value and len(value) > _LONG_NUMERIC_ARRAY and all(_is_number(x) for x in value):
+            return _preview_vector(value)
+        return [_truncate_embeddings(item) for item in value]
+    return value
+
+
+def sanitize_log_payload(obj: Any) -> Any:
+    """Deep-copy a request/response for logging.
+
+    Redacts image/video payloads to ``"<Image>"`` and replaces embedding vectors
+    with a ``[first 2, "..", last 2]`` preview so full float arrays are never
+    persisted. Always returns something loggable (never raises).
+    """
+    try:
+        return _truncate_embeddings(redact_images(obj))
+    except Exception:
+        try:
+            return redact_images(obj)
+        except Exception:
+            return obj
+
+
 def _retention_days() -> float:
     try:
         return float(
@@ -648,8 +729,8 @@ def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
         },
-        "request": redact_images(request_body),
-        "response": redact_images(response_body),
+        "request": sanitize_log_payload(request_body),
+        "response": sanitize_log_payload(response_body),
     }
 
     # Hold the lock across the append + optional compaction so concurrent
