@@ -43,7 +43,7 @@ try:
         REAUTH_MIN_DAYS,
         SESSIONS_ENV_VAR,
         VALID_MACHINE_SHAPES,
-        _normalize_status,
+        canonical_notebook_status,
         _parse_iso8601,
     )
     from Orchestrator.state import RedisStore
@@ -59,7 +59,7 @@ except (ImportError, ValueError):
         REAUTH_MIN_DAYS,
         SESSIONS_ENV_VAR,
         VALID_MACHINE_SHAPES,
-        _normalize_status,
+        canonical_notebook_status,
         _parse_iso8601,
     )
     from state import RedisStore  # type: ignore
@@ -855,7 +855,7 @@ class KaggleService:
                 raw_status = getattr(result, "status", None)
                 if raw_status is None and isinstance(result, dict):
                     raw_status = result.get("status")
-                return _normalize_status(raw_status)
+                return raw_status
 
         try:
             raw_status = await asyncio.get_event_loop().run_in_executor(None, _status)
@@ -874,27 +874,12 @@ class KaggleService:
             )
             return deployment.notebook_status
 
-        mapping = {
-            "complete": "completed",
-            "completed": "completed",
-            "cancelacknowledged": "stopped",
-            "cancelAcknowledged": "stopped",
-            "cancelpending": "stopped",
-            "cancelPending": "stopped",
-            "cancelled": "stopped",
-            "canceled": "stopped",
-            "stopped": "stopped",
-            "timeout": "completed",
-            "timedout": "completed",
-            "timed_out": "completed",
-            "expired": "completed",
-            "failed": "error",
-            "error": "error",
-            "running": "running",
-            "queued": "idle",
-            "draft": "stopped",
-        }
-        return mapping.get(raw_status, mapping.get(raw_status.lower(), raw_status))
+        # A transient API failure above returns the last known status; only a
+        # successfully probed status is canonicalised here. Kaggle hands back the
+        # KernelWorkerStatus enum (or its name), whose cancel states
+        # (CANCEL_ACKNOWLEDGED / CANCEL_REQUESTED) must map to "stopped" — an
+        # unmapped spelling would keep occupying the account's deploy slot.
+        return canonical_notebook_status(raw_status)
 
     async def stop_notebook(self, deployment: DeploymentState, account: Optional[AccountState] = None):
         """Deletes the kernel (Kaggle has no separate stop endpoint)."""

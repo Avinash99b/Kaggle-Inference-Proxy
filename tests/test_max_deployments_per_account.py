@@ -39,6 +39,7 @@ from Orchestrator.config import (
     DeploymentState,
     OrchestratorConfig,
     OrchestratorRuntimeSettings,
+    canonical_notebook_status,
     coerce_max_deployments_per_account,
     is_active_deployment_status,
     is_terminal_deployment_status,
@@ -78,6 +79,94 @@ class TestMaxDeploymentsDefaultsAndCoercion(unittest.TestCase):
         for active in ("running", "creating", "created", "idle", "unknown", "validating"):
             self.assertTrue(is_active_deployment_status(active))
             self.assertFalse(is_terminal_deployment_status(active))
+
+    def test_cancel_family_statuses_never_occupy_a_slot(self):
+        """A cancelled kernel must free the account's deployment slot.
+
+        Kaggle reports these as KernelWorkerStatus enum names
+        ("CANCEL_ACKNOWLEDGED"), which are NOT in the canonical status set; an
+        unmapped spelling used to look like an active deployment and pinned the
+        slot forever.
+        """
+        for status in ("CANCEL_ACKNOWLEDGED", "CANCEL_REQUESTED", "cancelPending",
+                       "cancel_acknowledged", "cancel-requested", "Cancelled",
+                       "canceled"):
+            self.assertFalse(is_active_deployment_status(status), status)
+            self.assertTrue(is_terminal_deployment_status(status), status)
+
+
+class TestNotebookStatusCanonicalisation(unittest.TestCase):
+    """Raw Kaggle statuses fold to one canonical vocabulary regardless of the
+    spelling the SDK/API version hands back."""
+
+    def test_maps_every_spelling_of_the_same_state(self):
+        equivalents = [
+            ("CANCEL_ACKNOWLEDGED", "cancelacknowledged", "cancelAcknowledged",
+             "cancel acknowledged", "cancel-acknowledged"),
+        ]
+        for group in equivalents:
+            for spelling in group:
+                self.assertEqual(canonical_notebook_status(spelling), "stopped",
+                                 spelling)
+
+    def test_maps_the_int_enum_by_name(self):
+        import enum
+
+        class KernelWorkerStatus(enum.Enum):
+            QUEUED = 0
+            RUNNING = 1
+            COMPLETE = 2
+            ERROR = 3
+            CANCEL_REQUESTED = 4
+            CANCEL_ACKNOWLEDGED = 5
+            NEW_SCRIPT = 6
+
+        self.assertEqual(canonical_notebook_status(KernelWorkerStatus.QUEUED), "idle")
+        self.assertEqual(canonical_notebook_status(KernelWorkerStatus.RUNNING), "running")
+        self.assertEqual(canonical_notebook_status(KernelWorkerStatus.COMPLETE), "completed")
+        self.assertEqual(canonical_notebook_status(KernelWorkerStatus.ERROR), "error")
+        self.assertEqual(canonical_notebook_status(KernelWorkerStatus.CANCEL_REQUESTED),
+                         "stopped")
+        self.assertEqual(
+            canonical_notebook_status(KernelWorkerStatus.CANCEL_ACKNOWLEDGED), "stopped")
+        # An unknown/new state stays visible instead of being silently coerced.
+        self.assertEqual(canonical_notebook_status(KernelWorkerStatus.NEW_SCRIPT),
+                         "NEW_SCRIPT")
+        # ...and intentionally still occupies the account's slot: the kernel is
+        # provisioning a new script version, so releasing the slot here would let
+        # a second deployment land on the same account mid-provision.
+        self.assertTrue(is_active_deployment_status(KernelWorkerStatus.NEW_SCRIPT))
+
+    def test_unknown_and_empty_statuses_are_surfaced(self):
+        self.assertEqual(canonical_notebook_status("totally-new-state"),
+                         "totally-new-state")
+        self.assertEqual(canonical_notebook_status(None), "error")
+        self.assertEqual(canonical_notebook_status("  RUNNING  "), "running")
+
+    def test_cancelled_slot_is_released_for_capacity(self):
+        """End-to-end: a cancel-acknowledged notebook must not block a deploy."""
+        cfg = OrchestratorConfig(
+            proxy_url="http://127.0.0.1:8000",
+            proxy_shared_secret="s",
+            orchestrator_api_shared_secret="s",
+            inference_client_file="/tmp/dummy",
+        )
+        orch = Orchestrator()
+        orch.config = cfg
+        orch.runtime_settings.max_deployments_per_account = 1
+        for raw_status in ("running", "CANCEL_ACKNOWLEDGED"):
+            orch.deployments["dep-1"] = DeploymentState(
+                deployment_id="dep-1", account_id="acct", model_name="m",
+                model_repo="r", model_file="f", notebook_id="nb",
+                notebook_url="", notebook_status=raw_status,
+                created_at=time.time(),
+            )
+            expected_free = raw_status != "running"
+            self.assertEqual(orch.account_has_capacity("acct"), expected_free,
+                             f"capacity with status {raw_status!r}")
+            self.assertEqual(
+                len(orch.active_deployments_for_account("acct")),
+                0 if raw_status != "running" else 1)
 
 
 class TestMaxDeploymentsSettingsApiAndPersistence(unittest.TestCase):

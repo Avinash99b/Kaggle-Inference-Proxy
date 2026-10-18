@@ -680,6 +680,18 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
             ("error", "error"),
             ("running", "running"),
             ("queued", "idle"),
+            # The kagglesdk KernelWorkerStatus enum: `_normalize_status` yields
+            # the enum *name*, so the underscore spellings must map too. Missing
+            # these left a cancelled deployment looking active forever, which
+            # blocked every further deploy on the account.
+            ("CANCEL_ACKNOWLEDGED", "stopped"),
+            ("CANCEL_REQUESTED", "stopped"),
+            ("QUEUED", "idle"),
+            ("RUNNING", "running"),
+            ("COMPLETE", "completed"),
+            ("ERROR", "error"),
+            # An unrecognised status is surfaced verbatim rather than coerced.
+            ("NEW_SCRIPT", "NEW_SCRIPT"),
         ]:
             mock_ctx = MagicMock()
             mock_ctx.__enter__.return_value = MockApi(raw)

@@ -36,7 +36,7 @@ try:
         REDIS_KEY_SUFFIX,
         STATE_FILE,
         _json_safe_default,
-        _normalize_status,
+        canonical_notebook_status,
         is_active_deployment_status,
     )
 except (ImportError, ValueError):
@@ -52,7 +52,7 @@ except (ImportError, ValueError):
         REDIS_KEY_SUFFIX,
         STATE_FILE,
         _json_safe_default,
-        _normalize_status,
+        canonical_notebook_status,
         is_active_deployment_status,
     )
 
@@ -336,7 +336,11 @@ class StateManager:
 
                 if deployment_data:
                     if "notebook_status" in deployment_data:
-                        deployment_data["notebook_status"] = _normalize_status(
+                        # Canonicalise on load so a record persisted with a raw
+                        # Kaggle status (e.g. "CANCEL_ACKNOWLEDGED") stops
+                        # occupying its account's deployment slot immediately,
+                        # without waiting for the next Kaggle status poll.
+                        deployment_data["notebook_status"] = canonical_notebook_status(
                             deployment_data["notebook_status"]
                         )
                     filtered_dep_data = {k: v for k, v in deployment_data.items() if k in dep_fields}
@@ -352,7 +356,9 @@ class StateManager:
 
             for dep_id, dep_data in data.get("deployments", {}).items():
                 if "notebook_status" in dep_data:
-                    dep_data["notebook_status"] = _normalize_status(dep_data["notebook_status"])
+                    # Same healing as the file-backed load: a persisted raw
+                    # Kaggle status must not pin the account's slot.
+                    dep_data["notebook_status"] = canonical_notebook_status(dep_data["notebook_status"])
                 dep_fields = {f.name for f in fields(DeploymentState)}
                 filtered_dep_data = {k: v for k, v in dep_data.items() if k in dep_fields}
                 deployments[dep_id] = DeploymentState(**filtered_dep_data)

@@ -117,7 +117,16 @@ def is_active_deployment_status(status: Any) -> bool:
     """True when `status` represents an active (capacity-occupying) deployment."""
     if status is None:
         return True
-    return str(status) not in TERMINAL_DEPLOYMENT_STATUSES
+    token = _status_token(status)
+    if token in TERMINAL_DEPLOYMENT_STATUSES:
+        return False
+    # Any cancel-family state (CANCEL_REQUESTED / CANCEL_ACKNOWLEDGED / ...) is
+    # terminal for capacity purposes: the notebook is going away and must not
+    # keep occupying the account's deployment slot. Kaggle reports these as
+    # kernel enum names such as "CANCEL_ACKNOWLEDGED", so relying on an exact
+    # spelling match would leave an unrecognised form looking like a live worker
+    # and block every further deploy on that account.
+    return "cancel" not in token
 
 
 def is_terminal_deployment_status(status: Any) -> bool:
@@ -216,6 +225,62 @@ def _normalize_status(raw_status: Any) -> str:
         value = raw_status.value
         return value if isinstance(value, str) else raw_status.name
     return str(raw_status)
+
+
+def _status_token(status: Any) -> str:
+    """Fold any Kaggle status representation into a comparable token.
+
+    Returns the stringified status lowercased with every non-alphanumeric
+    character removed, so ``KernelWorkerStatus.CANCEL_ACKNOWLEDGED``,
+    ``"CANCEL_ACKNOWLEDGED"``, ``"cancelAcknowledged"`` and
+    ``"cancel-acknowledged"`` all collapse to the same key.
+    """
+    if isinstance(status, enum.Enum):
+        value = status.value
+        status = value if isinstance(value, str) else status.name
+    return "".join(ch for ch in str(status or "").strip().lower() if ch.isalnum())
+
+
+# Kaggle reports a kernel's state as the ``KernelWorkerStatus`` enum: QUEUED,
+# RUNNING, COMPLETE, ERROR, CANCEL_REQUESTED, CANCEL_ACKNOWLEDGED, NEW_SCRIPT.
+# Which spelling reaches us depends on the SDK/API version (a real enum, its
+# ``.name``, the older camelCase string, or a human phrase), so every form is
+# keyed by its folded token (:func:`_status_token`) rather than verbatim.
+_NOTEBOOK_STATUS_ALIASES = {
+    "queued": "idle",
+    "pending": "idle",
+    "running": "running",
+    "busy": "running",
+    "complete": "completed",
+    "completed": "completed",
+    "timeout": "completed",
+    "timedout": "completed",
+    "expired": "completed",
+    "cancelled": "stopped",
+    "canceled": "stopped",
+    "cancelpending": "stopped",
+    "cancelrequested": "stopped",
+    "cancelacknowledged": "stopped",
+    "stopped": "stopped",
+    "draft": "stopped",
+    "failed": "error",
+    "error": "error",
+}
+
+
+def canonical_notebook_status(status: Any) -> str:
+    """Map a raw Kaggle kernel status onto this orchestrator's vocabulary.
+
+    Returns one of ``idle`` / ``running`` / ``completed`` / ``stopped`` /
+    ``error``, or the original (stringified) status when it is unrecognised.
+    Unknown statuses are deliberately left untouched so a brand-new Kaggle state
+    stays visible instead of being silently coerced;
+    :func:`is_active_deployment_status` decides what it means for capacity.
+    """
+    if status is None:
+        return "error"
+    mapped = _NOTEBOOK_STATUS_ALIASES.get(_status_token(status))
+    return mapped if mapped else _normalize_status(status)
 
 
 def _deployment_id_from_slug(slug: str) -> Optional[str]:

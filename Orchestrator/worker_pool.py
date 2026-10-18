@@ -42,7 +42,7 @@ try:
         SESSIONS_ENV_VAR,
         _deployment_id_from_slug,
         _load_source_file,
-        _normalize_status,
+        canonical_notebook_status,
         load_orchestrator_config,
         WORKLOAD_TYPE_MODEL,
         WORKLOAD_TYPE_SCRIPT,
@@ -92,7 +92,7 @@ except (ImportError, ValueError):
         SESSIONS_ENV_VAR,
         _deployment_id_from_slug,
         _load_source_file,
-        _normalize_status,
+        canonical_notebook_status,
         load_orchestrator_config,
         WORKLOAD_TYPE_MODEL,
         WORKLOAD_TYPE_SCRIPT,
@@ -743,7 +743,11 @@ class Orchestrator:
                     for dep_id, dep_data in redis_deployments.items():
                         try:
                             if "notebook_status" in dep_data:
-                                dep_data["notebook_status"] = _normalize_status(dep_data["notebook_status"])
+                                # Canonicalise a persisted raw Kaggle status
+                                # (e.g. "CANCEL_ACKNOWLEDGED") so it cannot pin
+                                # the account's deployment slot.
+                                dep_data["notebook_status"] = canonical_notebook_status(
+                                    dep_data["notebook_status"])
                             deployment = DeploymentState(**dep_data)
                             self.deployments[dep_id] = deployment
                         except Exception as e:
