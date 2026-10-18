@@ -31,6 +31,7 @@ from llama_server_client import (  # noqa: E402
     build_completion_body,
     build_embeddings_body,
     normalize_completion_response,
+    usage_from_timings,
 )
 
 
@@ -172,6 +173,47 @@ class TestResponseNormalization(unittest.TestCase):
         result = normalize_completion_response("embeddings", data)
         self.assertEqual(result["embeddings"], [[0.1, 0.2], [0.3]])
         self.assertEqual(result["usage"]["total_tokens"], 2)
+
+
+class TestUsageFromTimings(unittest.TestCase):
+    """llama.cpp reports exact prompt/predicted counts in ``timings``; the worker
+    must turn those into an OpenAI usage object when the backend omits ``usage``
+    (a streamed response only carries usage when it was asked to)."""
+
+    def test_derives_usage_from_timings(self):
+        usage = usage_from_timings({"prompt_n": 21, "predicted_n": 30,
+                                    "prompt_ms": 100.0})
+        self.assertEqual(usage, {"prompt_tokens": 21, "completion_tokens": 30,
+                                 "total_tokens": 51})
+
+    def test_returns_none_without_counts(self):
+        self.assertIsNone(usage_from_timings(None))
+        self.assertIsNone(usage_from_timings({}))
+        self.assertIsNone(usage_from_timings({"prompt_ms": 5.0}))
+        self.assertIsNone(usage_from_timings("nope"))
+
+    def test_ignores_bogus_and_negative_counts(self):
+        self.assertIsNone(usage_from_timings({"prompt_n": -3, "predicted_n": "x"}))
+        self.assertEqual(usage_from_timings({"prompt_n": True, "predicted_n": 4}),
+                         {"prompt_tokens": 0, "completion_tokens": 4,
+                          "total_tokens": 4})
+
+    def test_nonstreaming_response_without_usage_derives_from_timings(self):
+        data = {"choices": [{"message": {"role": "assistant", "content": "hi"},
+                             "finish_reason": "stop"}],
+                "timings": {"prompt_n": 12, "predicted_n": 3}}
+        result = normalize_completion_response("chat", data)
+        self.assertEqual(result["usage"]["prompt_tokens"], 12)
+        self.assertEqual(result["usage"]["completion_tokens"], 3)
+
+    def test_nonstreaming_reported_usage_wins_over_timings(self):
+        usage = {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        data = {"choices": [{"message": {"role": "assistant", "content": "hi"},
+                             "finish_reason": "stop"}],
+                "usage": usage,
+                "timings": {"prompt_n": 99, "predicted_n": 99}}
+        result = normalize_completion_response("chat", data)
+        self.assertEqual(result["usage"], usage)
 
 
 class TestSSEParser(unittest.TestCase):
@@ -444,6 +486,47 @@ class TestStreaming(unittest.TestCase):
         result = client.run_job_streaming({"kind": "chat", "messages": []},
                                           lambda *a: None)
         self.assertIn("ttft_ms", result)
+
+    def test_stream_derives_usage_from_timings_when_absent(self):
+        """A stream with no usage object must still report token counts when the
+        backend exposes llama.cpp timings."""
+        lines = (
+            _sse({"choices": [{"delta": {"content": "hi"},
+                               "finish_reason": "stop"}],
+                  "timings": {"prompt_n": 8, "predicted_n": 1}})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertEqual(result["usage"]["prompt_tokens"], 8)
+        self.assertEqual(result["usage"]["completion_tokens"], 1)
+
+    def test_stream_reported_usage_wins_over_timings(self):
+        usage = {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11}
+        lines = (
+            _sse({"choices": [{"delta": {"content": "hi"},
+                               "finish_reason": "stop"}],
+                  "usage": usage, "timings": {"prompt_n": 99, "predicted_n": 99}})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertEqual(result["usage"], usage)
+
+    def test_stream_without_usage_or_timings_omits_usage_key(self):
+        """No usage and no timings => no fabricated usage; the worker's own
+        delta count supplies the completion fallback."""
+        lines = (
+            _sse({"choices": [{"delta": {"content": "hi"},
+                               "finish_reason": "stop"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertNotIn("usage", result)
 
     def test_embeddings_streaming_rejected(self):
         client = LlamaServerClient("http://127.0.0.1:9")

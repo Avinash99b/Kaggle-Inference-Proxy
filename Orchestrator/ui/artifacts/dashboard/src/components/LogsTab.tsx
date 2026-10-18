@@ -77,6 +77,9 @@ interface InferenceLogEntry {
   /** Time-to-first-token measured by the inference worker and reported to the
    * proxy (ms); null for batch requests. */
   client_ttft_ms: number | null;
+  /** True when `usage` was estimated from text length instead of being reported
+   * by the backend (e.g. a stream that never asked for include_usage). */
+  usage_estimated?: boolean;
   usage: InferenceLogUsage;
   request: Record<string, any>;
   response: Record<string, any>;
@@ -388,7 +391,12 @@ export function LogsTab() {
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Status</TableHead>
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Stream</TableHead>
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Worker</TableHead>
-                    <TableHead className="font-medium whitespace-nowrap px-4 py-3">Tokens (P/C/T)</TableHead>
+                    <TableHead
+                      className="font-medium whitespace-nowrap px-4 py-3"
+                      title="Prompt / completion / total tokens. Estimated from the request and response when the backend does not return a usage object (e.g. streaming without stream_options.include_usage)."
+                    >
+                      Tokens (P/C/T)
+                    </TableHead>
                     <TableHead
                       className="font-medium whitespace-nowrap px-4 py-3"
                       title="Time to first token measured by the proxy (client request → first streamed token)"
@@ -483,7 +491,15 @@ export function LogsTab() {
                           <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap px-4 py-3">
                             {log.worker_id || '—'}
                           </TableCell>
-                          <TableCell className="font-mono text-xs text-foreground whitespace-nowrap px-4 py-3">
+                          <TableCell
+                            className="font-mono text-xs text-foreground whitespace-nowrap px-4 py-3"
+                            title={log.usage_estimated
+                              ? 'Estimated from the request/response text: no usage object was returned for this request.'
+                              : undefined}
+                          >
+                            {log.usage_estimated && (
+                              <span className="text-muted-foreground" aria-label="estimated">≈ </span>
+                            )}
                             {p} / {c} / <span className="text-primary font-semibold">{t}</span>
                           </TableCell>
                           <TableCell
@@ -606,17 +622,27 @@ export function LogsTab() {
                   <div className="grid grid-cols-3 gap-2 w-full shrink-0 bg-muted/40 p-3 rounded-md border border-border/60 text-center shadow-sm">
                     <div className="min-w-0">
                       <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Input Tokens</span>
-                      <span className="font-bold text-sm md:text-base text-foreground block truncate">{p}</span>
+                      <span className="font-bold text-sm md:text-base text-foreground block truncate">{selectedLog.usage_estimated ? '≈ ' : ''}{p}</span>
                     </div>
                     <div className="min-w-0">
                       <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Output Tokens</span>
-                      <span className="font-bold text-sm md:text-base text-foreground block truncate">{c}</span>
+                      <span className="font-bold text-sm md:text-base text-foreground block truncate">{selectedLog.usage_estimated ? '≈ ' : ''}{c}</span>
                     </div>
                     <div className="min-w-0">
                       <span className="text-[10px] uppercase text-muted-foreground block font-sans truncate">Total Tokens</span>
-                      <span className="font-bold text-sm md:text-base text-primary block truncate">{t}</span>
+                      <span className="font-bold text-sm md:text-base text-primary block truncate">{selectedLog.usage_estimated ? '≈ ' : ''}{t}</span>
                     </div>
                   </div>
+                  {selectedLog.usage_estimated && (
+                    <p className="-mt-1 shrink-0 text-[10px] font-sans text-muted-foreground">
+                      ≈ Estimated from the request and response text — no usage object was returned for this
+                      request
+                      {selectedLog.stream
+                        ? ' (a stream only carries usage when stream_options.include_usage is requested)'
+                        : ''}
+                      .
+                    </p>
+                  )}
 
                   {/* Metadata — Method/Endpoint/Status live in the header
                       subtitle, so this stays compact on narrow screens. */}

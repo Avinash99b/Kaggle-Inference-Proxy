@@ -115,6 +115,40 @@ def extract_reasoning_delta(delta: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _timing_token_count(value: Any) -> Optional[int]:
+    """Coerce a llama.cpp timing count to a non-negative int, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 0 else None
+
+
+def usage_from_timings(timings: Any) -> Optional[Dict[str, int]]:
+    """Derive an OpenAI ``usage`` object from llama.cpp's ``timings`` block.
+
+    llama.cpp reports exact ``prompt_n`` / ``predicted_n`` counts there. A
+    streamed response only carries ``usage`` when the backend was asked to
+    include it, so this is often the only exact token count the worker can give
+    the proxy (which otherwise has to estimate).
+    """
+    if not isinstance(timings, dict):
+        return None
+    prompt_tokens = _timing_token_count(timings.get("prompt_n"))
+    completion_tokens = _timing_token_count(timings.get("predicted_n"))
+    if not prompt_tokens and not completion_tokens:
+        return None
+    prompt_tokens = prompt_tokens or 0
+    completion_tokens = completion_tokens or 0
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+
+
 def build_completion_body(payload: Dict[str, Any]) -> Dict[str, Any]:
     body: Dict[str, Any] = {
         "prompt": payload.get("prompt", ""),
@@ -188,6 +222,12 @@ def normalize_completion_response(kind: str, data: Dict[str, Any]) -> Dict[str, 
             text = choice.get("text") or ""
 
     result = {"text": text, "finish_reason": finish_reason, "usage": usage}
+    if not usage:
+        # Fall back to llama.cpp's exact prompt/predicted counts so the proxy
+        # never logs 0/0/0 tokens for a response that clearly has text.
+        derived = usage_from_timings(data.get("timings"))
+        if derived:
+            result["usage"] = derived
     if reasoning:
         result["reasoning_content"] = reasoning
     if tool_calls:
@@ -382,11 +422,16 @@ class LlamaServerClient:
         accumulated_tool_calls: List[dict] = []
         finish_reason: Optional[str] = None
         usage: Optional[dict] = None
+        timings: Optional[dict] = None
         ttft_ms: Optional[float] = None
         got_done = False
 
         def _handle_event(event: dict) -> None:
-            nonlocal usage, finish_reason, ttft_ms
+            nonlocal usage, finish_reason, ttft_ms, timings
+            if isinstance(event.get("timings"), dict):
+                # llama.cpp puts its exact prompt/predicted counts here (usually
+                # on the final chunk); keep the latest one seen.
+                timings = event["timings"]
             if isinstance(event.get("usage"), dict):
                 usage = event["usage"]
 
@@ -475,6 +520,11 @@ class LlamaServerClient:
             result["reasoning_content"] = "".join(accumulated_reasoning)
         if accumulated_tool_calls:
             result["tool_calls"] = accumulated_tool_calls
+        if not usage:
+            # No usage object came from the backend (it only streams one when
+            # asked): derive the exact counts from llama.cpp's timings if it
+            # reported them, so the proxy can log real numbers.
+            usage = usage_from_timings(timings)
         if usage:
             result["usage"] = usage
         return result

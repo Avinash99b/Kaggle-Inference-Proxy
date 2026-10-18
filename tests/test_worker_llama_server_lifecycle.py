@@ -384,6 +384,27 @@ class TestProxyClientDispatch(unittest.TestCase):
         done = [m for m in ws.sent if m["type"] == "stream_done"][0]
         self.assertEqual(done["result"]["ttft_ms"], 61.5)
 
+    def test_stream_job_counts_tokens_when_backend_reports_no_usage(self):
+        """Without a backend usage object the worker still reports the number of
+        streamed deltas (one delta == one token), which the proxy logs instead of
+        a misleading 0."""
+        client = self._client()
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        def fake_stream(payload, job_id, on_chunk):
+            on_chunk("a", None, None, None)
+            on_chunk("b", None, None, None)
+            on_chunk("", "stop", None, None)
+            return {"text": "ab", "finish_reason": "stop"}
+
+        with patch.object(w, "run_job_streaming", side_effect=fake_stream):
+            _run(client.process_stream_job(ws, "job-usage",
+                                           {"kind": "chat", "stream": True}))
+        done = [m for m in ws.sent if m["type"] == "stream_done"][0]
+        self.assertEqual(done["result"]["usage"]["completion_tokens"], 2)
+
     def test_cancel_closes_active_backend_op(self):
         client = self._client()
         client._send_lock = asyncio.Lock()

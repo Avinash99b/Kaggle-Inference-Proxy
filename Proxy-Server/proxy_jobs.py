@@ -11,11 +11,19 @@ import asyncio
 from dataclasses import dataclass, field
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Request
 
-from proxy_config import CONFIG, _coerce_ms, logger, log_proxy_request, openai_error
+from proxy_config import (
+    CONFIG,
+    _coerce_ms,
+    _estimate_chat_prompt_tokens,
+    _estimate_tokens_from_chars,
+    logger,
+    log_proxy_request,
+    openai_error,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -250,6 +258,160 @@ def _worker_ttft_ms(job: Job) -> Optional[float]:
     return _coerce_ms(value)
 
 
+def _as_token_count(value: Any) -> int:
+    """Coerce a usage token count to a non-negative int (0 for anything else)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _estimated_prompt_tokens(kind: str, request_body: Any) -> int:
+    """Rough prompt-token estimate from the request body (never negative)."""
+    if not isinstance(request_body, dict):
+        return 0
+    if kind == "chat":
+        messages = request_body.get("messages")
+        if isinstance(messages, list):
+            return _estimate_chat_prompt_tokens(
+                messages, tools=request_body.get("tools"),
+                tool_choice=request_body.get("tool_choice"))
+        return 0
+    if kind == "completion":
+        prompt = request_body.get("prompt")
+        if isinstance(prompt, str):
+            return _estimate_tokens_from_chars(prompt)
+        if isinstance(prompt, list):
+            return sum(_estimate_tokens_from_chars(item)
+                       for item in prompt if isinstance(item, str))
+    return 0
+
+
+def result_text_for_usage(result: Any) -> str:
+    """Concatenate the generated text/reasoning of a worker result.
+
+    Used only for estimating token counts, never for what is returned to a
+    client. Tool calls are handled separately by ``tool_calls_text_for_usage``.
+    """
+    if not isinstance(result, dict):
+        return ""
+    return (result.get("text") or "") + (result.get("reasoning_content") or "")
+
+
+def _tool_calls_json(tool_calls: Any) -> str:
+    """Serialise tool calls for token estimation; "" when there are none."""
+    if not tool_calls:
+        return ""
+    try:
+        return json.dumps(tool_calls)
+    except (TypeError, ValueError):
+        return ""
+
+
+def tool_calls_text_for_usage(result: Any) -> str:
+    """Serialised tool calls of a worker result (for token estimation).
+
+    A tool-call response has ``content: null`` and no text at all, so without
+    this it would be estimated as 0 output tokens.
+    """
+    if not isinstance(result, dict):
+        return ""
+    return _tool_calls_json(result.get("tool_calls"))
+
+
+def resolve_usage(kind: str, request_body: Optional[dict], text: str,
+                  reported: Optional[dict] = None,
+                  fallback: Optional[dict] = None,
+                  produced_tokens: Optional[int] = None,
+                  tool_calls_text: Optional[str] = None) -> Tuple[dict, bool]:
+    """Resolve the token usage to record for a finished request.
+
+    Returns ``(usage, estimated)``. ``estimated`` is True when at least one field
+    had to be guessed from text length (as opposed to reported by the backend or
+    counted exactly from the stream) — the caller records it so an estimate is
+    never mistaken for real telemetry.
+
+    llama-server only emits a ``usage`` object for a *streamed* response when it
+    was explicitly asked to (``stream_options.include_usage``), so a completed
+    stream that clearly produced text was previously logged as ``0/0/0`` tokens.
+    Resolution order, per field:
+
+      1. ``reported``  -- usage the backend actually sent (stream chunks).
+      2. ``fallback``  -- usage the worker reported with the final result (it
+                          counts streamed deltas, so the completion count is
+                          exact for text even without include_usage).
+      3. a count        -- the number of generated deltas this proxy observed
+                          (one delta == one token for text/reasoning).
+      4. an estimate   -- prompt tokens from the request body, completion tokens
+                          from the serialised tool calls or the produced text,
+                          so the logged usage is never misleadingly zero.
+    """
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    for candidate in (reported, fallback):
+        if not isinstance(candidate, dict):
+            continue
+        if not prompt_tokens:
+            prompt_tokens = _as_token_count(candidate.get("prompt_tokens"))
+        if not completion_tokens:
+            completion_tokens = _as_token_count(candidate.get("completion_tokens"))
+        if not total_tokens:
+            total_tokens = _as_token_count(candidate.get("total_tokens"))
+
+    estimated = False
+    if not prompt_tokens:
+        prompt_tokens = _estimated_prompt_tokens(kind, request_body or {})
+        estimated = estimated or prompt_tokens > 0
+
+    # Only the backend's own usage is authoritative for completion tokens. The
+    # worker's counted fallback (and this proxy's delta count) miss tool-call
+    # output — a tool-call frame is a JSON fragment, not a token — so size that
+    # share from the serialised payload instead of trusting it as complete.
+    reported_completion = (_as_token_count(reported.get("completion_tokens"))
+                           if isinstance(reported, dict) else 0)
+    tool_tokens = _estimate_tokens_from_chars(tool_calls_text or "")
+    if not reported_completion:
+        counted = _as_token_count(produced_tokens)
+        base = completion_tokens or counted          # worker count, else ours
+        if tool_tokens:
+            base += tool_tokens
+        if base:
+            completion_tokens = base
+            # A tool-call share, or a purely text-length guess, is an estimate.
+            estimated = estimated or tool_tokens > 0 or counted == 0
+        else:
+            completion_tokens = _estimate_tokens_from_chars(text or "")
+            estimated = estimated or completion_tokens > 0
+
+    # total_tokens must never understate prompt + completion: the dashboard
+    # renders it directly, and a total smaller than its parts is nonsense.
+    if not total_tokens or total_tokens < prompt_tokens + completion_tokens:
+        total_tokens = prompt_tokens + completion_tokens
+
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }, estimated
+
+
+def finalize_usage(kind: str, request_body: Optional[dict], text: str,
+                   reported: Optional[dict] = None,
+                   fallback: Optional[dict] = None,
+                   produced_tokens: Optional[int] = None,
+                   tool_calls_text: Optional[str] = None) -> dict:
+    """Usage-only wrapper around :func:`resolve_usage` (drops the flag)."""
+    return resolve_usage(
+        kind, request_body, text,
+        reported=reported, fallback=fallback,
+        produced_tokens=produced_tokens, tool_calls_text=tool_calls_text,
+    )[0]
+
+
 async def real_stream_generator(job: Job, model: str, kind: str, request: Request,
                                  worker: Any, registry: Optional[Any] = None,
                                  request_body: Optional[dict] = None,
@@ -284,6 +446,10 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     reasoning_parts: List[str] = []
     tool_calls_accum: List[Any] = []
     last_usage: Optional[dict] = None
+    # Number of generated tokens this stream actually carried (one SSE delta ==
+    # one token), used as an exact completion-token fallback when the backend
+    # never sent a usage object.
+    streamed_token_count = 0
     error_emitted = False
     # Terminal/usage chunks are deferred until the stream completes so an empty
     # backend completion can be reported as an explicit error instead of a
@@ -380,6 +546,8 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
             if reasoning:
                 saw_reasoning = True
                 reasoning_parts.append(reasoning)
+            if delta_text or reasoning:
+                streamed_token_count += 1
 
             if kind == "chat":
                 if not role_sent:
@@ -529,10 +697,22 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         try:
             _endpoint = ("/v1/chat/completions" if kind == "chat"
                          else "/v1/completions")
-            _usage = last_usage if isinstance(last_usage, dict) else {
-                "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
-            }
             _text = "".join(content_parts)
+            _reasoning_text = "".join(reasoning_parts)
+            _tool_calls_for_log = tool_calls_accum or None
+            # Never log a fully-zero usage for a response that produced output:
+            # prefer real reported numbers, then the worker's own count, then an
+            # estimate (see resolve_usage). The second element flags whether any
+            # field had to be guessed so the log never presents a guess as
+            # backend telemetry.
+            _usage, _usage_estimated = resolve_usage(
+                kind, request_body or {}, _text + _reasoning_text,
+                reported=last_usage,
+                fallback=(job.result.get("usage")
+                          if isinstance(job.result, dict) else None),
+                produced_tokens=streamed_token_count,
+                tool_calls_text=_tool_calls_json(_tool_calls_for_log),
+            )
             if kind == "chat":
                 _tool_calls = tool_calls_accum or None
                 _reasoning = "".join(reasoning_parts) or None
@@ -575,6 +755,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 duration_ms=(time.perf_counter() - origin_t0) * 1000.0,
                 ttft_ms=proxy_ttft_ms,
                 client_ttft_ms=_worker_ttft_ms(job),
+                usage_estimated=_usage_estimated,
             )
         except Exception as e:
             logger.warning(

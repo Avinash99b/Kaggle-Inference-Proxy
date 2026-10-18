@@ -31,7 +31,12 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import proxy_config  # noqa: E402
 import proxy_jobs  # noqa: E402
-from proxy_jobs import Job, real_stream_generator, _worker_ttft_ms  # noqa: E402
+from proxy_jobs import (  # noqa: E402
+    Job,
+    finalize_usage,
+    real_stream_generator,
+    _worker_ttft_ms,
+)
 
 
 class _FakeWorker:
@@ -762,6 +767,304 @@ class TestStreamingTtftLogging(unittest.TestCase):
             self._run([{"delta": "hi", "finish_reason": "stop"}],
                       result={"ttft_ms": 33.0, "text": "hi"})
         self.assertEqual(calls[0][1].get("client_ttft_ms"), 33.0)
+
+
+class TestFinalizeUsage(unittest.TestCase):
+    """A completed generation must never be logged as 0/0/0 tokens.
+
+    llama-server only returns a usage object for a streamed response when it was
+    asked to, so the proxy resolves usage from (1) what the backend reported,
+    (2) the worker's own count, then (3) a request/response estimate.
+    """
+
+    def test_reported_usage_is_used_verbatim(self):
+        usage = finalize_usage(
+            "chat", {"messages": [{"role": "user", "content": "hi"}]}, "hello",
+            reported={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        self.assertEqual(usage, {"prompt_tokens": 3, "completion_tokens": 2,
+                                 "total_tokens": 5})
+
+    def test_all_zero_usage_falls_back_to_worker_count(self):
+        """An all-zero usage object must be treated as 'absent'."""
+        usage = finalize_usage(
+            "chat", {"messages": [{"role": "user", "content": "12345678"}]},
+            "hello world!",
+            reported={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            fallback={"completion_tokens": 42},
+            produced_tokens=7,
+        )
+        # Completion takes the worker's exact count (its fallback beats the
+        # proxy's own delta count), prompt is estimated from the request.
+        self.assertEqual(usage["completion_tokens"], 42)
+        self.assertGreater(usage["prompt_tokens"], 0)
+        self.assertEqual(usage["total_tokens"],
+                         usage["prompt_tokens"] + usage["completion_tokens"])
+
+    def test_partial_usage_is_completed_per_field(self):
+        usage = finalize_usage(
+            "chat", {"messages": [{"role": "user", "content": "hi there"}]}, "ok",
+            reported={"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 0},
+            produced_tokens=4,
+        )
+        self.assertEqual(usage["prompt_tokens"], 9)
+        self.assertEqual(usage["completion_tokens"], 4)
+        self.assertEqual(usage["total_tokens"], 13)
+
+    def test_estimates_when_nothing_reported(self):
+        usage = finalize_usage(
+            "chat",
+            {"messages": [{"role": "user", "content": "x" * 400}]},
+            "y" * 200,
+        )
+        # Input estimated from the message length, output from the response text.
+        self.assertEqual(usage["prompt_tokens"], 4 + 400 // 4)
+        self.assertEqual(usage["completion_tokens"], 200 // 4)
+        self.assertEqual(usage["total_tokens"],
+                         usage["prompt_tokens"] + usage["completion_tokens"])
+
+    def test_completion_kind_estimates_from_the_prompt(self):
+        usage = finalize_usage("completion", {"prompt": "z" * 80}, "reply")
+        self.assertEqual(usage["prompt_tokens"], 20)
+        self.assertGreater(usage["completion_tokens"], 0)
+
+    def test_never_negative_and_ignores_bogus_counts(self):
+        usage = finalize_usage(
+            "chat", {"messages": []}, "",
+            reported={"prompt_tokens": -5, "completion_tokens": "lots",
+                      "total_tokens": None},
+            produced_tokens=-3,
+        )
+        self.assertEqual(usage, {"prompt_tokens": 0, "completion_tokens": 0,
+                                 "total_tokens": 0})
+
+    def test_produced_token_count_is_exact_for_a_stream(self):
+        usage = finalize_usage("chat", {}, "some text", produced_tokens=17)
+        self.assertEqual(usage["completion_tokens"], 17)
+        self.assertEqual(usage["total_tokens"], 17)
+
+    def test_total_never_understates_its_parts(self):
+        """A partial backend total must not contradict prompt + completion."""
+        usage = finalize_usage(
+            "chat", {"messages": [{"role": "user", "content": "hello"}]}, "hi",
+            reported={"prompt_tokens": 50, "completion_tokens": 0,
+                      "total_tokens": 50},
+            produced_tokens=25,
+        )
+        self.assertEqual(usage["prompt_tokens"], 50)
+        self.assertEqual(usage["completion_tokens"], 25)
+        self.assertEqual(usage["total_tokens"], 75)
+
+
+class TestUsageEstimatedFlag(unittest.TestCase):
+    """"estimated" must mean "guessed from text length", never merely "derived"."""
+
+    def test_reported_usage_is_not_estimated(self):
+        usage, estimated = proxy_jobs.resolve_usage(
+            "chat", {"messages": [{"role": "user", "content": "hi"}]}, "hello",
+            reported={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        self.assertEqual(usage["total_tokens"], 5)
+        self.assertFalse(estimated)
+
+    def test_counted_stream_tokens_are_not_estimated(self):
+        # A counted stream (one delta == one token) plus a worker prompt count
+        # is real telemetry, not a guess.
+        usage, estimated = proxy_jobs.resolve_usage(
+            "chat", {"messages": []}, "hi",
+            fallback={"prompt_tokens": 9, "completion_tokens": 4},
+            produced_tokens=4)
+        self.assertEqual(usage, {"prompt_tokens": 9, "completion_tokens": 4,
+                                 "total_tokens": 13})
+        self.assertFalse(estimated)
+
+    def test_text_estimates_are_flagged(self):
+        _, estimated = proxy_jobs.resolve_usage(
+            "chat", {"messages": [{"role": "user", "content": "hello there"}]},
+            "some generated text")
+        self.assertTrue(estimated)
+
+    def test_tool_call_estimate_is_flagged(self):
+        _, estimated = proxy_jobs.resolve_usage(
+            "chat", {"messages": []}, "",
+            tool_calls_text='[{"function": {"name": "f", "arguments": "{}"}}]')
+        self.assertTrue(estimated)
+
+    def test_mixed_text_and_tool_calls_includes_both(self):
+        usage, estimated = proxy_jobs.resolve_usage(
+            "chat", {"messages": []}, "text",
+            fallback={"completion_tokens": 3},
+            produced_tokens=3,
+            tool_calls_text='[{"function": {"name": "f", "arguments": "{}"}}]',
+        )
+        # The counted text share survives and the tool-call share is added.
+        self.assertGreater(usage["completion_tokens"], 3)
+        self.assertTrue(estimated)
+
+    def test_reported_completion_is_never_augmented(self):
+        """The backend's own completion count already includes tool calls."""
+        usage, estimated = proxy_jobs.resolve_usage(
+            "chat", {"messages": []}, "text",
+            reported={"prompt_tokens": 5, "completion_tokens": 9,
+                      "total_tokens": 14},
+            tool_calls_text='[{"function": {"name": "f", "arguments": "{}"}}]',
+        )
+        self.assertEqual(usage["completion_tokens"], 9)
+        self.assertFalse(estimated)
+
+    def test_nothing_produced_is_not_estimated(self):
+        usage, estimated = proxy_jobs.resolve_usage("chat", {"messages": []}, "")
+        self.assertEqual(usage, {"prompt_tokens": 0, "completion_tokens": 0,
+                                 "total_tokens": 0})
+        self.assertFalse(estimated)
+
+    def test_sync_log_records_the_flag(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "logs.json")
+            orig = proxy_config.PROXY_LOGS_FILE
+            proxy_config.PROXY_LOGS_FILE = type(orig)(path)
+            with proxy_config._PROXY_LOGS_LOCK:
+                proxy_config._PROXY_LOGS_CACHE = None
+            try:
+                proxy_config._sync_log_proxy_request(
+                    "/v1/chat/completions", "POST", {"model": "m"},
+                    {"usage": {}}, 200, None, stream=True, usage_estimated=True)
+                proxy_config._sync_log_proxy_request(
+                    "/v1/completions", "POST", {"model": "m"},
+                    {"usage": {}}, 200)
+                by_endpoint = {e["endpoint"]: e
+                               for e in proxy_config.get_inference_logs(0, 10)["logs"]}
+                self.assertTrue(
+                    by_endpoint["/v1/chat/completions"]["usage_estimated"])
+                self.assertFalse(by_endpoint["/v1/completions"]["usage_estimated"])
+            finally:
+                proxy_config.PROXY_LOGS_FILE = orig
+                with proxy_config._PROXY_LOGS_LOCK:
+                    proxy_config._PROXY_LOGS_CACHE = None
+
+
+class TestStreamUsageLogging(unittest.TestCase):
+    """The streamed log entry must carry real token counts, not 0/0/0."""
+
+    def _run(self, items, request_body=None, result=None, kind="chat"):
+        job = Job(id="job-1", kind=kind, payload={}, stream=True,
+                  stream_queue=asyncio.Queue())
+        job.result = result
+
+        async def scenario():
+            for item in items:
+                await job.stream_queue.put(item)
+            await job.stream_queue.put(None)
+            async for _raw in real_stream_generator(
+                job, "m", kind, request=None, worker=_FakeWorker(),
+                registry=None, request_body=request_body):
+                pass
+
+        asyncio.run(scenario())
+
+    def _assembled(self, items, **kwargs):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run(items, **kwargs)
+        return calls[0][0][3]
+
+    def test_stream_without_backend_usage_is_not_logged_as_zero(self):
+        assembled = self._assembled(
+            [{"delta": "Hel", "finish_reason": None},
+             {"delta": "lo", "finish_reason": "stop"}],
+            request_body={"model": "m",
+                          "messages": [{"role": "user", "content": "hello there"}]},
+        )
+        usage = assembled["usage"]
+        self.assertGreater(usage["prompt_tokens"], 0)
+        # Two streamed deltas == two generated tokens.
+        self.assertEqual(usage["completion_tokens"], 2)
+        self.assertEqual(usage["total_tokens"],
+                         usage["prompt_tokens"] + usage["completion_tokens"])
+
+    def test_worker_reported_usage_fills_in_a_missing_prompt_count(self):
+        assembled = self._assembled(
+            [{"delta": "hi", "finish_reason": "stop"}],
+            request_body={"model": "m",
+                          "messages": [{"role": "user", "content": "hello"}]},
+            result={"usage": {"completion_tokens": 11}},
+        )
+        self.assertEqual(assembled["usage"]["completion_tokens"], 11)
+        self.assertGreater(assembled["usage"]["prompt_tokens"], 0)
+
+    def test_backend_reported_usage_is_kept(self):
+        usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        assembled = self._assembled(
+            [{"delta": "hi", "finish_reason": None},
+             {"delta": "", "finish_reason": "stop", "usage": usage}],
+            request_body={"model": "m", "messages": []},
+        )
+        self.assertEqual(assembled["usage"], usage)
+
+    def test_reasoning_only_stream_counts_reasoning_tokens(self):
+        assembled = self._assembled(
+            [{"delta": "", "finish_reason": None, "reasoning_content": "think"},
+             {"delta": "", "finish_reason": None, "reasoning_content": " hard"},
+             {"delta": "", "finish_reason": "stop"}],
+            request_body={"model": "m", "messages": []},
+        )
+        self.assertEqual(assembled["usage"]["completion_tokens"], 2)
+
+    def test_stream_flags_estimated_usage(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"delta": "hi", "finish_reason": "stop"}],
+                      request_body={"model": "m",
+                                    "messages": [{"role": "user", "content": "hello"}]})
+        self.assertTrue(calls[0][1]["usage_estimated"])
+
+    def test_stream_does_not_flag_reported_usage(self):
+        usage = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"delta": "hi", "finish_reason": None},
+                       {"delta": "", "finish_reason": "stop", "usage": usage}],
+                      request_body={"model": "m", "messages": []})
+        self.assertFalse(calls[0][1]["usage_estimated"])
+        self.assertEqual(calls[0][0][3]["usage"], usage)
+
+    def test_tool_call_only_stream_is_not_zero_output_tokens(self):
+        """A tool call has no ``text`` (content is null) but is still output."""
+        calls = [{"index": 0, "id": "c1", "type": "function",
+                  "function": {"name": "get_weather",
+                               "arguments": "{\"city\":\"Paris\"}"}}]
+        assembled = self._assembled(
+            [{"delta": "", "finish_reason": None, "tool_calls": calls},
+             {"delta": "", "finish_reason": "tool_calls"}],
+            request_body={"model": "m", "messages": [{"role": "user", "content": "w?"}]},
+        )
+        self.assertGreater(assembled["usage"]["completion_tokens"], 0)
+        self.assertGreater(assembled["usage"]["prompt_tokens"], 0)
+        self.assertEqual(assembled["choices"][0]["message"]["content"], None)
+
+
+class TestResultTextForUsage(unittest.TestCase):
+    def test_text_and_reasoning_are_joined(self):
+        self.assertEqual(proxy_jobs.result_text_for_usage({"text": "hi"}), "hi")
+        self.assertEqual(
+            proxy_jobs.result_text_for_usage({"reasoning_content": "think"}), "think")
+        self.assertEqual(
+            proxy_jobs.result_text_for_usage({"text": "a", "reasoning_content": "b"}), "ab")
+
+    def test_tool_calls_are_serialised_separately(self):
+        result = {"text": "", "tool_calls": [{"id": "c", "function": {"name": "f"}}]}
+        self.assertEqual(proxy_jobs.result_text_for_usage(result), "")
+        text = proxy_jobs.tool_calls_text_for_usage(result)
+        self.assertIn("f", text)
+        self.assertGreater(len(text), 0)
+
+    def test_handles_missing_and_odd_shapes(self):
+        self.assertEqual(proxy_jobs.result_text_for_usage(None), "")
+        self.assertEqual(proxy_jobs.tool_calls_text_for_usage(None), "")
+        self.assertEqual(proxy_jobs.tool_calls_text_for_usage({"text": "hi"}), "")
+        self.assertEqual(proxy_jobs.tool_calls_text_for_usage({"tool_calls": []}), "")
 
 
 if __name__ == "__main__":

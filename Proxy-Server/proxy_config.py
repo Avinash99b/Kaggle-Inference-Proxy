@@ -722,12 +722,15 @@ def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
                             stream: bool = False,
                             duration_ms: Optional[float] = None,
                             ttft_ms: Optional[float] = None,
-                            client_ttft_ms: Optional[float] = None) -> None:
+                            client_ttft_ms: Optional[float] = None,
+                            usage_estimated: Optional[bool] = None) -> None:
     """Build, redact, persist and prune a single inference log entry.
 
     ``ttft_ms`` is the proxy-observed time-to-first-token and ``client_ttft_ms``
     is the time-to-first-token measured by the inference worker and reported
     back; both are millisecond floats (or ``None`` when not applicable).
+    ``usage_estimated`` marks the ``usage`` numbers as guessed from text length
+    rather than reported by the backend.
     """
     now = datetime.now(timezone.utc)
 
@@ -767,6 +770,9 @@ def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
         "duration_ms": duration_ms,
         "ttft_ms": _coerce_ms(ttft_ms),
         "client_ttft_ms": _coerce_ms(client_ttft_ms),
+        # True when the usage numbers below had to be estimated (the backend and
+        # worker both stayed silent), so a guess is never mistaken for telemetry.
+        "usage_estimated": bool(usage_estimated),
         "usage": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -793,17 +799,19 @@ def log_proxy_request(endpoint: str, method: str, request_body: dict,
                       stream: bool = False,
                       duration_ms: Optional[float] = None,
                       ttft_ms: Optional[float] = None,
-                      client_ttft_ms: Optional[float] = None) -> None:
+                      client_ttft_ms: Optional[float] = None,
+                      usage_estimated: Optional[bool] = None) -> None:
     """Non-blocking wrapper around _sync_log_proxy_request to avoid event-loop disk I/O."""
     try:
         loop = asyncio.get_running_loop()
         loop.run_in_executor(None, _sync_log_proxy_request, endpoint, method,
                              request_body, response_body, status_code, worker_id,
-                             stream, duration_ms, ttft_ms, client_ttft_ms)
+                             stream, duration_ms, ttft_ms, client_ttft_ms,
+                             usage_estimated)
     except RuntimeError:
         _sync_log_proxy_request(endpoint, method, request_body, response_body,
                                 status_code, worker_id, stream, duration_ms,
-                                ttft_ms, client_ttft_ms)
+                                ttft_ms, client_ttft_ms, usage_estimated)
 
 
 def get_proxy_logs() -> List[dict]:

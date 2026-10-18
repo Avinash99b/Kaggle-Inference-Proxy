@@ -39,11 +39,15 @@ from proxy_jobs import (
     extract_conversation_id,
     extract_tool_call_fields,
     fake_sse_stream,
+    finalize_usage,
     format_chat_completion,
     format_embeddings_response,
     format_text_completion,
     normalize_generation_params,
     real_stream_generator,
+    resolve_usage,
+    result_text_for_usage,
+    tool_calls_text_for_usage,
     to_stream_chat_chunk,
     to_stream_text_chunk,
     validate_chat_messages,
@@ -129,10 +133,18 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             }
             job, result = await run_job_and_wait(worker, "chat", payload, request, reg)
             response_data = format_chat_completion(job.id, model, result)
+            # Never answer (or log) a successful generation with 0/0/0 tokens.
+            usage, usage_estimated = resolve_usage(
+                "chat", body, result_text_for_usage(result),
+                reported=(result.get("usage") if isinstance(result, dict) else None),
+                tool_calls_text=tool_calls_text_for_usage(result),
+            )
+            response_data["usage"] = usage
             log_proxy_request(
                 "/v1/chat/completions", "POST", body, response_data, 200,
                 worker.worker_id if worker else None, stream=stream,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                usage_estimated=usage_estimated)
             if stream:
                 return StreamingResponse(
                     fake_sse_stream(lambda: to_stream_chat_chunk(job.id, model, result)),
@@ -212,10 +224,18 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             }
             job, result = await run_job_and_wait(worker, "completions", payload, request, reg)
             response_data = format_text_completion(job.id, model, result)
+            # Never answer (or log) a successful generation with 0/0/0 tokens.
+            usage, usage_estimated = resolve_usage(
+                "completion", body, result_text_for_usage(result),
+                reported=(result.get("usage") if isinstance(result, dict) else None),
+                tool_calls_text=tool_calls_text_for_usage(result),
+            )
+            response_data["usage"] = usage
             log_proxy_request(
                 "/v1/completions", "POST", body, response_data, 200,
                 worker.worker_id if worker else None, stream=stream,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                usage_estimated=usage_estimated)
             if stream:
                 return StreamingResponse(
                     fake_sse_stream(lambda: to_stream_text_chunk(job.id, model, result)),
@@ -576,17 +596,20 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                         job_id = msg.get("job_id")
                         job = worker.jobs.get(job_id)
                         result = msg.get("result", {}) or {}
-                        # Record the worker-measured TTFT *before* waking the
+                        # Record both worker-reported values *before* waking the
                         # stream generator (put(None)), so the generator's final
-                        # log entry is race-free and always sees it. Reuse the
+                        # log entry is race-free and always sees them. Reuse the
                         # log store's own sanitiser so a bogus (NaN/Inf/negative/
-                        # non-numeric) reported value can never reach either the
+                        # non-numeric) reported TTFT can never reach either the
                         # in-memory Job diagnostics or the persisted entry.
                         if job is not None and isinstance(result, dict):
                             job.client_ttft_ms = _coerce_ms(result.get("ttft_ms"))
+                        # Complete FIRST: the generator's final log entry reads
+                        # job.result (e.g. the worker's usage fallback), so it
+                        # must be assigned before the sentinel below wakes it.
+                        reg.complete(worker, job_id, result, None)
                         if job is not None and job.stream_queue is not None:
                             await job.stream_queue.put(None)
-                        reg.complete(worker, job_id, result, None)
                     elif mtype == "error":
                         worker.touch()
                         job_id = msg.get("job_id")
