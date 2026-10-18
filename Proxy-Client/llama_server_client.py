@@ -63,6 +63,41 @@ class BackendError(RuntimeError):
         return f"backend_error: HTTP {self.status_code}: {detail[:800]}"
 
 
+class BackendCancelled(RuntimeError):
+    """The in-flight backend request was aborted locally.
+
+    ``cancel()`` aborts a request by closing its socket, which makes the reader
+    thread fail with a low-level urllib3 error such as::
+
+        AttributeError: 'NoneType' object has no attribute 'read'
+
+    (the response object was released while its body was still being read).
+    Raising this instead lets callers treat that as an intentional cancellation
+    rather than a crash, and keeps the traceback out of the worker logs.
+    """
+
+
+class BackendConnectionLost(RuntimeError):
+    """The response body could not be read to the end without a cancellation.
+
+    Covers a llama-server crash/restart or a dropped loopback connection
+    mid-stream, replacing raw urllib3 internals with something actionable.
+    """
+
+
+class _ActiveRequest:
+    """Per-request flag shared between the reader thread and ``cancel()``.
+
+    Held per request (not as a client attribute) so a cancellation can never be
+    mis-attributed to a later request that reused the same client.
+    """
+
+    __slots__ = ("cancelled",)
+
+    def __init__(self) -> None:
+        self.cancelled = False
+
+
 # --------------------------------------------------------------------------- #
 # Job -> backend request translation
 # --------------------------------------------------------------------------- #
@@ -308,6 +343,9 @@ class LlamaServerClient:
         # it unprompted.
         self.stream_include_usage = bool(stream_include_usage)
         self._active_response = None
+        # Cancellation state for the request whose response is active; see
+        # _ActiveRequest. Cleared when that request finishes.
+        self._active_cancel_state: Optional[_ActiveRequest] = None
         self._session = requests.Session() if requests is not None else None
 
     # -- request plumbing --------------------------------------------------
@@ -328,10 +366,30 @@ class LlamaServerClient:
                 text = resp.text
             except Exception:
                 pass
+            # Do not leak the rejected response's socket.
+            try:
+                resp.close()
+            except Exception:
+                pass
             raise BackendError(resp.status_code, text, url)
         return resp
 
     def close(self) -> None:
+        """Close the session, aborting any in-flight request.
+
+        Teardown (kill-all, reload, shutdown) closes the session out from under a
+        streaming reader, so the active request is flagged as cancelled first —
+        otherwise that abort would be reported as a backend connection loss.
+        """
+        state = self._active_cancel_state
+        if state is not None:
+            state.cancelled = True
+        resp = self._active_response
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
         if self._session is not None:
             try:
                 self._session.close()
@@ -339,8 +397,34 @@ class LlamaServerClient:
                 pass
 
     # -- cancellation ------------------------------------------------------
+    def _classify_read_failure(self, state: _ActiveRequest,
+                               exc: BaseException) -> BaseException:
+        """Turn a low-level body-read failure into something meaningful.
+
+        A locally cancelled request has its socket closed underneath the reader,
+        so urllib3 fails with an unhelpful ``'NoneType' object has no attribute
+        'read'``. Anything else that interrupts the body is a genuine loss of the
+        backend connection.
+        """
+        if state.cancelled:
+            return BackendCancelled("backend request cancelled")
+        if isinstance(exc, BackendCancelled):
+            # Already a cancellation: never downgrade it to a connection loss.
+            return exc
+        return BackendConnectionLost(
+            f"backend connection lost before the response was fully read "
+            f"({self.base_url}): {type(exc).__name__}: {exc}")
+
     def cancel(self) -> bool:
-        """Abort the active HTTP response, if any. Returns True if aborted."""
+        """Abort the active HTTP response, if any. Returns True if aborted.
+
+        The in-flight request is flagged as cancelled *before* the socket is
+        closed, so its reader thread can tell an intentional abort apart from a
+        real backend failure instead of logging a confusing urllib3 traceback.
+        """
+        state = self._active_cancel_state
+        if state is not None:
+            state.cancelled = True
         resp = self._active_response
         if resp is None:
             return False
@@ -351,7 +435,8 @@ class LlamaServerClient:
             logger.warning("Error closing active backend response: %s", e)
             return False
         finally:
-            self._active_response = None
+            if self._active_response is resp:
+                self._active_response = None
 
     # -- non-streaming -----------------------------------------------------
     def run_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -368,11 +453,18 @@ class LlamaServerClient:
         if kind != "embeddings":
             body["stream"] = False
         resp = self._post(path, body, stream=False)
+        state = _ActiveRequest()
         self._active_response = resp
+        self._active_cancel_state = state
         try:
             data = resp.json()
+        except Exception as exc:
+            raise self._classify_read_failure(state, exc) from exc
         finally:
-            self._active_response = None
+            if self._active_response is resp:
+                self._active_response = None
+            if self._active_cancel_state is state:
+                self._active_cancel_state = None
             try:
                 resp.close()
             except Exception:
@@ -414,7 +506,9 @@ class LlamaServerClient:
 
         request_started_at = time.perf_counter()
         resp = self._post(path, body, stream=True)
+        state = _ActiveRequest()
         self._active_response = resp
+        self._active_cancel_state = state
 
         parser = SSEParser()
         accumulated_text: List[str] = []
@@ -503,8 +597,16 @@ class LlamaServerClient:
                 except json.JSONDecodeError:
                     continue
                 _handle_event(event)
+        except Exception as exc:
+            # A cancelled request (or a backend that went away) closes/releases
+            # the socket underneath this read loop; report what actually
+            # happened instead of the raw urllib3 internals.
+            raise self._classify_read_failure(state, exc) from exc
         finally:
-            self._active_response = None
+            if self._active_response is resp:
+                self._active_response = None
+            if self._active_cancel_state is state:
+                self._active_cancel_state = None
             try:
                 resp.close()
             except Exception:

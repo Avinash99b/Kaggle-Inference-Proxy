@@ -53,7 +53,7 @@ from llama_server_binary import (
     build_binary_manager_from_config,
     sha256_file,
 )
-from llama_server_client import BackendError, LlamaServerClient
+from llama_server_client import BackendCancelled, BackendError, LlamaServerClient
 from llama_server_supervisor import (
     LlamaServerStartupError,
     LlamaServerSupervisor,
@@ -718,6 +718,16 @@ def _coerce_worker_error(e: Exception) -> str:
     return f"inference_error: {message}"
 
 
+def _is_cancellation_error(e: BaseException) -> bool:
+    """True when an exception is an intentional local cancellation.
+
+    Cancelling a job closes the loopback socket underneath the reader, so the
+    backend client surfaces a ``BackendCancelled`` (rendered as ``cancelled:``).
+    Those must never be logged as inference failures.
+    """
+    return isinstance(e, BackendCancelled) or str(e).startswith("cancelled:")
+
+
 def _classify_backend_error(e: BackendError) -> str:
     low = (e.body_text or "").lower()
     if e.status_code == 400 and any(k in low for k in ("context", "too long", "exceed")):
@@ -744,6 +754,11 @@ def run_job(payload: dict, job_id: str) -> dict:
         logger.info("Job %s (%s) completed in %.2fs (completion_tokens=%s).",
                     job_id, payload.get("kind"), elapsed, usage.get("completion_tokens"))
         return {"result": result}
+    except BackendCancelled as e:
+        # A local cancellation is not a failure: report it as such so the proxy
+        # (or a still-waiting caller) sees a clean cancel, not an inference bug.
+        logger.info("Job %s cancelled.", job_id)
+        return {"error": f"cancelled: {e}"}
     except BackendError as e:
         logger.error("Job %s backend error: %s", job_id, e)
         return {"error": _classify_backend_error(e)}
@@ -778,6 +793,8 @@ def run_job_streaming(payload: dict, job_id: str, on_chunk) -> dict:
                     time.time() - start,
                     f" (ttft={ttft:.0f}ms)" if isinstance(ttft, (int, float)) else "")
         return result
+    except BackendCancelled as e:
+        raise RuntimeError(f"cancelled: {e}") from e
     except BackendError as e:
         raise RuntimeError(_classify_backend_error(e)) from e
     finally:
@@ -927,8 +944,15 @@ class ProxyClient:
                 loop.call_soon_threadsafe(
                     queue.put_nowait, {"__done__": True, "final_result": final_result})
             except Exception as e:
-                logger.error("Streaming inference error for job %s: %s\n%s",
-                             job_id, e, traceback.format_exc())
+                if _is_cancellation_error(e):
+                    # Cancelling closes the socket underneath the reader, so it
+                    # surfaces as a low-level error. It is not a failure: report
+                    # it (so a still-waiting loop cannot hang until the stall
+                    # timeout) but never as an error traceback.
+                    logger.info("Streaming job %s cancelled: %s", job_id, e)
+                else:
+                    logger.error("Streaming inference error for job %s: %s\n%s",
+                                 job_id, e, traceback.format_exc())
                 loop.call_soon_threadsafe(
                     queue.put_nowait, {"__error__": _coerce_worker_error(e)})
 

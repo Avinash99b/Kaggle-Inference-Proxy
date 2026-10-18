@@ -23,6 +23,8 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "Proxy-Client"))
 
 from llama_server_client import (  # noqa: E402
+    BackendCancelled,
+    BackendConnectionLost,
     BackendError,
     LlamaServerClient,
     SSEParser,
@@ -33,6 +35,7 @@ from llama_server_client import (  # noqa: E402
     normalize_completion_response,
     usage_from_timings,
 )
+import llama_server_client  # noqa: E402
 
 
 class TestPathMapping(unittest.TestCase):
@@ -260,6 +263,20 @@ class _FakeStreamResponse:
 
     def close(self):
         self.closed = True
+
+
+class _FailingStreamResponse(_FakeStreamResponse):
+    """A streaming response whose body read fails the way urllib3 does when the
+    underlying response object is released (closed) in the middle of a read."""
+
+    def __init__(self, on_read=None, status=200):
+        super().__init__([], status=status)
+        self.on_read = on_read
+
+    def iter_lines(self, decode_unicode=False):
+        if self.on_read is not None:
+            self.on_read()
+        raise AttributeError("'NoneType' object has no attribute 'read'")
 
 
 def _sse(data_obj):
@@ -532,6 +549,114 @@ class TestStreaming(unittest.TestCase):
         client = LlamaServerClient("http://127.0.0.1:9")
         with self.assertRaises(RuntimeError):
             client.run_job_streaming({"kind": "embeddings"}, lambda *a: None)
+
+
+class TestCancellationDuringRead(unittest.TestCase):
+    """Cancelling closes the socket underneath the reader; that must surface as a
+    cancellation, not as the cryptic urllib3 "'NoneType' has no attribute
+    'read'" AttributeError the worker used to log with a full traceback."""
+
+    def _client_with_failing_stream(self, on_read=None):
+        client = LlamaServerClient("http://127.0.0.1:9")
+        resp = _FailingStreamResponse(on_read=on_read)
+        client._session = MagicMock()
+        client._post = MagicMock(return_value=resp)
+        return client, resp
+
+    def test_cancelled_stream_surfaces_as_cancellation(self):
+        client, resp = self._client_with_failing_stream()
+        # Reproduce the race: cancel() runs while iter_lines() is in flight.
+        resp.on_read = client.cancel
+        with self.assertRaises(BackendCancelled):
+            client.run_job_streaming({"kind": "chat", "messages": []},
+                                     lambda *a: None)
+
+    def test_teardown_close_during_read_is_a_cancellation(self):
+        """kill-all / reload / shutdown close the client out from under the
+        reader; that abort must not look like a lost backend connection."""
+        client, resp = self._client_with_failing_stream()
+        resp.on_read = client.close
+        with self.assertRaises(BackendCancelled):
+            client.run_job_streaming({"kind": "chat", "messages": []},
+                                     lambda *a: None)
+
+    def test_cancel_flag_does_not_leak_into_the_next_request(self):
+        """The flag lives on the per-request state, so a genuine failure on a
+        later request is still reported as a connection loss."""
+        client = LlamaServerClient("http://127.0.0.1:9")
+        first = _FailingStreamResponse(on_read=lambda: client.cancel())
+        client._session = MagicMock()
+        client._post = MagicMock(return_value=first)
+        with self.assertRaises(BackendCancelled):
+            client.run_job_streaming({"kind": "chat", "messages": []},
+                                     lambda *a: None)
+
+        second = _FailingStreamResponse()
+        client._post = MagicMock(return_value=second)
+        with self.assertRaises(BackendConnectionLost):
+            client.run_job_streaming({"kind": "chat", "messages": []},
+                                     lambda *a: None)
+        self.assertIsNone(client._active_cancel_state)
+
+    def test_lost_backend_connection_is_reported_distinctly(self):
+        client, _ = self._client_with_failing_stream()
+        with self.assertRaises(BackendConnectionLost) as ctx:
+            client.run_job_streaming({"kind": "chat", "messages": []},
+                                     lambda *a: None)
+        self.assertIn("connection lost", str(ctx.exception))
+
+    def test_nonstreaming_read_while_cancelled_is_a_cancellation(self):
+        client = LlamaServerClient("http://127.0.0.1:9")
+        resp = MagicMock(status_code=200)
+
+        def boom():
+            client.cancel()
+            raise AttributeError("'NoneType' object has no attribute 'read'")
+
+        resp.json.side_effect = boom
+        client._session = MagicMock()
+        client._session.post.return_value = resp
+        with self.assertRaises(BackendCancelled):
+            client.run_job({"kind": "chat", "messages": []})
+
+    def test_cancel_flags_the_in_flight_request(self):
+        client = LlamaServerClient("http://127.0.0.1:9")
+        resp = MagicMock()
+        state = llama_server_client._ActiveRequest()
+        client._active_response = resp
+        client._active_cancel_state = state
+        self.assertTrue(client.cancel())
+        self.assertTrue(state.cancelled)
+        resp.close.assert_called_once()
+        self.assertIsNone(client._active_response)
+        # Nothing active any more: a second cancel is a no-op.
+        self.assertFalse(client.cancel())
+
+    def test_close_flags_the_in_flight_request_as_cancelled(self):
+        """Teardown (kill-all / reload) must not look like a connection loss."""
+        client = LlamaServerClient("http://127.0.0.1:9")
+        resp = MagicMock()
+        state = llama_server_client._ActiveRequest()
+        client._active_response = resp
+        client._active_cancel_state = state
+        client._session = MagicMock()
+        client.close()
+        self.assertTrue(state.cancelled)
+        resp.close.assert_called_once()
+        client._session.close.assert_called_once()
+
+    def test_finish_clears_only_its_own_request_state(self):
+        """A late cancel of a previous request must not disturb the next one."""
+        client = LlamaServerClient("http://127.0.0.1:9")
+        old_state = llama_server_client._ActiveRequest()
+        new_state = llama_server_client._ActiveRequest()
+        new_resp = MagicMock()
+        client._active_cancel_state = new_state
+        client._active_response = new_resp
+        # cancel() flags whatever is currently active.
+        self.assertTrue(client.cancel())
+        self.assertTrue(new_state.cancelled)
+        self.assertFalse(old_state.cancelled)
 
 
 class TestErrorsAndCancellation(unittest.TestCase):

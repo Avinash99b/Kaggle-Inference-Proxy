@@ -405,6 +405,33 @@ class TestProxyClientDispatch(unittest.TestCase):
         done = [m for m in ws.sent if m["type"] == "stream_done"][0]
         self.assertEqual(done["result"]["usage"]["completion_tokens"], 2)
 
+    def test_stream_job_reports_cancellation_as_such(self):
+        """A cancelled stream must reach the proxy as a 'cancelled:' error (so a
+        still-waiting loop cannot hang) rather than a crash traceback."""
+        client = self._client()
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        def fake_stream(payload, job_id, on_chunk):
+            raise RuntimeError("cancelled: backend request cancelled")
+
+        with patch.object(w, "run_job_streaming", side_effect=fake_stream):
+            _run(client.process_stream_job(ws, "job-cancel",
+                                           {"kind": "chat", "stream": True}))
+        errors = [m for m in ws.sent if m["type"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0]["error"].startswith("cancelled:"))
+
+    def test_is_cancellation_error_discrimination(self):
+        from llama_server_client import BackendCancelled
+        self.assertTrue(w._is_cancellation_error(BackendCancelled("x")))
+        self.assertTrue(w._is_cancellation_error(
+            RuntimeError("cancelled: backend request cancelled")))
+        self.assertFalse(w._is_cancellation_error(RuntimeError("boom")))
+        self.assertFalse(w._is_cancellation_error(
+            RuntimeError("inference_error: nope")))
+
     def test_cancel_closes_active_backend_op(self):
         client = self._client()
         client._send_lock = asyncio.Lock()
