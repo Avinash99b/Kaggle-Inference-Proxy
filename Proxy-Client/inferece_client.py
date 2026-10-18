@@ -757,7 +757,11 @@ def run_job(payload: dict, job_id: str) -> dict:
 def run_job_streaming(payload: dict, job_id: str, on_chunk) -> dict:
     """Streaming job: forward to llama-server, emit chunks via ``on_chunk``.
 
-    ``on_chunk(delta_text, finish_reason, tool_calls, usage)``.
+    ``on_chunk(delta_text, finish_reason, tool_calls, usage, reasoning=None)``.
+
+    The returned result carries the client-measured prefill latency as
+    ``ttft_ms`` (when a token was produced); ``process_stream_job`` forwards it
+    to the proxy in the ``stream_done`` frame.
     """
     requested_model = str(payload.get("model", MODELS.target_model_id))
     allowed_models = {MODELS.target_model_id, MODELS.target_repo, MODELS.file_name}
@@ -769,7 +773,10 @@ def run_job_streaming(payload: dict, job_id: str, on_chunk) -> dict:
     start = time.time()
     try:
         result = BACKEND.get_client().run_job_streaming(payload, on_chunk)
-        logger.info("Streaming job %s completed in %.2fs.", job_id, time.time() - start)
+        ttft = result.get("ttft_ms")
+        logger.info("Streaming job %s completed in %.2fs%s.", job_id,
+                    time.time() - start,
+                    f" (ttft={ttft:.0f}ms)" if isinstance(ttft, (int, float)) else "")
         return result
     except BackendError as e:
         raise RuntimeError(_classify_backend_error(e)) from e
@@ -950,6 +957,10 @@ class ProxyClient:
                     done_result["text"] = final_result.get("text", "")
                     done_result["finish_reason"] = final_result.get(
                         "finish_reason", "stop")
+                    # Forward the client-measured prefill latency so the proxy can
+                    # log it alongside its own proxy-observed TTFT.
+                    if final_result.get("ttft_ms") is not None:
+                        done_result["ttft_ms"] = final_result["ttft_ms"]
                     if final_result.get("reasoning_content"):
                         done_result["reasoning_content"] = final_result["reasoning_content"]
                     if final_result.get("tool_calls"):

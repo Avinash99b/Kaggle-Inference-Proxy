@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 try:
@@ -353,6 +354,11 @@ class LlamaServerClient:
         result dict in the worker shape (``text``, ``tool_calls``,
         ``finish_reason``, ``usage``, and ``reasoning_content`` when the backend
         emitted reasoning).
+
+        The returned result also carries ``ttft_ms``: the time from issuing the
+        backend request to the first generated token (content, reasoning, or
+        tool calls). This is the inference client's own prefill measurement; the
+        worker reports it to the proxy so the proxy can log it next to its own.
         """
         kind = payload.get("kind", "chat")
         if kind == "embeddings":
@@ -366,6 +372,7 @@ class LlamaServerClient:
         if self.stream_include_usage and "stream_options" not in body:
             body["stream_options"] = {"include_usage": True}
 
+        request_started_at = time.perf_counter()
         resp = self._post(path, body, stream=True)
         self._active_response = resp
 
@@ -375,10 +382,11 @@ class LlamaServerClient:
         accumulated_tool_calls: List[dict] = []
         finish_reason: Optional[str] = None
         usage: Optional[dict] = None
+        ttft_ms: Optional[float] = None
         got_done = False
 
         def _handle_event(event: dict) -> None:
-            nonlocal usage, finish_reason
+            nonlocal usage, finish_reason, ttft_ms
             if isinstance(event.get("usage"), dict):
                 usage = event["usage"]
 
@@ -404,6 +412,12 @@ class LlamaServerClient:
                 delta_text = delta.get("content")
                 reasoning_delta = extract_reasoning_delta(delta)
                 tool_calls = delta.get("tool_calls")
+
+            # First generated token ends prefill: record the client-side TTFT
+            # once (metadata-only frames such as the initial role delta do not
+            # count as a token).
+            if ttft_ms is None and (delta_text or reasoning_delta or tool_calls):
+                ttft_ms = (time.perf_counter() - request_started_at) * 1000.0
 
             if delta_text:
                 accumulated_text.append(delta_text)
@@ -455,6 +469,8 @@ class LlamaServerClient:
             "text": "".join(accumulated_text),
             "finish_reason": finish_reason or ("tool_calls" if accumulated_tool_calls else "stop"),
         }
+        if ttft_ms is not None:
+            result["ttft_ms"] = round(ttft_ms, 3)
         if accumulated_reasoning:
             result["reasoning_content"] = "".join(accumulated_reasoning)
         if accumulated_tool_calls:

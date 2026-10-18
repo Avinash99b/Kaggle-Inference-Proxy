@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Request
 
-from proxy_config import CONFIG, logger, log_proxy_request, openai_error
+from proxy_config import CONFIG, _coerce_ms, logger, log_proxy_request, openai_error
 
 
 # --------------------------------------------------------------------------- #
@@ -40,6 +40,14 @@ class Job:
     stream: bool = False
     stream_queue: Optional[asyncio.Queue] = None  # only set for true (WS) streaming jobs
     cancel_requested: bool = False             # True once we've asked the worker to abort this job
+    # Time-to-first-token (ms) as measured by the inference worker and reported
+    # back to the proxy. Stashed here the moment the worker's final frame
+    # arrives so the streaming generator can log it even if the generator is
+    # resumed before job.result is assigned.
+    client_ttft_ms: Optional[float] = None
+    # Time-to-first-token (ms) as measured by the proxy, recorded once the first
+    # token has been streamed (for the live per-worker diagnostics view).
+    proxy_ttft_ms: Optional[float] = None
 
     # -- Return-path liveness -------------------------------------------- #
     abandoned: bool = False
@@ -78,6 +86,8 @@ class Job:
             "delivered_age_seconds": age(self.delivered_at),
             "last_activity_at": self.last_activity_at,
             "last_activity_age_seconds": age(self.last_activity_at),
+            "client_ttft_ms": self.client_ttft_ms,
+            "proxy_ttft_ms": self.proxy_ttft_ms,
             "done": self.done_event.is_set(),
             "abandoned": self.abandoned,
             "cancel_requested": self.cancel_requested,
@@ -224,10 +234,33 @@ def to_stream_text_chunk(job_id: str, model: str, result: dict) -> dict:
 # True token streaming generator
 # --------------------------------------------------------------------------- #
 
+def _worker_ttft_ms(job: Job) -> Optional[float]:
+    """Worker-reported time-to-first-token (ms) for a job, or ``None``.
+
+    Prefers the dedicated ``client_ttft_ms`` field (assigned the instant the
+    worker's terminal frame is handled, before the stream generator resumes) and
+    falls back to the ``ttft_ms`` key of the worker's returned result, so the
+    measurement survives whichever path stored it first. The value is run
+    through the same sanitiser as the log store, so a bogus (negative/NaN/Inf/
+    non-numeric) reported value can never be returned here.
+    """
+    value = job.client_ttft_ms
+    if value is None and isinstance(job.result, dict):
+        value = job.result.get("ttft_ms")
+    return _coerce_ms(value)
+
+
 async def real_stream_generator(job: Job, model: str, kind: str, request: Request,
                                  worker: Any, registry: Optional[Any] = None,
-                                 request_body: Optional[dict] = None):
-    """True token-by-token SSE stream for jobs delivered over a worker's WebSocket."""
+                                 request_body: Optional[dict] = None,
+                                 request_t0: Optional[float] = None):
+    """True token-by-token SSE stream for jobs delivered over a worker's WebSocket.
+
+    ``request_t0`` is the ``time.perf_counter()`` captured when the client
+    request first arrived; when supplied, the proxy-observed time-to-first-token
+    (``ttft_ms``) is measured from there so it includes routing/queue/transport
+    overhead instead of only the time spent reading the worker's stream.
+    """
     role_sent = False
     last_finish_reason = None
     exiting_via_generator_exit = False
@@ -238,6 +271,15 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     # Accumulators used to emit exactly one inference-log entry when the stream
     # ends (streaming requests would otherwise be invisible to the log store).
     t0 = time.perf_counter()
+    # Single clock origin for this request: the moment the client request
+    # arrived at the proxy when known, else the moment this generator started.
+    # BOTH ttft_ms and duration_ms are measured from here, so duration can never
+    # be logged as smaller than ttft (routing/queue/parse time is included in
+    # both).
+    origin_t0 = request_t0 if request_t0 is not None else t0
+    # Proxy-observed prefill: set once, on the first real generated token
+    # (content / reasoning / tool calls) that this stream carries.
+    proxy_ttft_ms: Optional[float] = None
     content_parts: List[str] = []
     reasoning_parts: List[str] = []
     tool_calls_accum: List[Any] = []
@@ -322,6 +364,12 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
             finish_reason = item.get("finish_reason")
             reasoning = item.get("reasoning_content")
             item_usage = item.get("usage")
+            # First generated token (content, reasoning, or tool calls) marks the
+            # end of prefill. Metadata-only frames (role, usage, finish) and empty
+            # tool-call lists do not.
+            if proxy_ttft_ms is None and (delta_text or reasoning or item.get("tool_calls")):
+                proxy_ttft_ms = (time.perf_counter() - origin_t0) * 1000.0
+                job.proxy_ttft_ms = proxy_ttft_ms
             if finish_reason is not None:
                 last_finish_reason = finish_reason
             if item_usage is not None:
@@ -342,14 +390,16 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                     }
                     pending_chunks.append(role_chunk)
                 delta_obj = {"content": delta_text} if delta_text else {}
-                if "tool_calls" in item:
-                    delta_obj["tool_calls"] = item["tool_calls"]
+                item_tool_calls = item.get("tool_calls")
+                # Presence with an empty list/None is NOT a tool call; only
+                # actual tool-call payloads count as generated output.
+                if item_tool_calls:
+                    delta_obj["tool_calls"] = item_tool_calls
                     saw_tool_calls = True
-                    _tcs = item["tool_calls"]
-                    if isinstance(_tcs, list):
-                        tool_calls_accum.extend(_tcs)
-                    elif _tcs is not None:
-                        tool_calls_accum.append(_tcs)
+                    if isinstance(item_tool_calls, list):
+                        tool_calls_accum.extend(item_tool_calls)
+                    elif item_tool_calls is not None:
+                        tool_calls_accum.append(item_tool_calls)
                 if reasoning:
                     delta_obj["reasoning_content"] = reasoning
 
@@ -522,7 +572,9 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 500 if error_emitted else 200,
                 getattr(worker, "worker_id", None),
                 stream=True,
-                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                duration_ms=(time.perf_counter() - origin_t0) * 1000.0,
+                ttft_ms=proxy_ttft_ms,
+                client_ttft_ms=_worker_ttft_ms(job),
             )
         except Exception as e:
             logger.warning(

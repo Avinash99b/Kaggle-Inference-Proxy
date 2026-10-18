@@ -72,6 +72,11 @@ interface InferenceLogEntry {
   status_code: number;
   stream: boolean;
   duration_ms: number | null;
+  /** Time-to-first-token measured by the proxy (ms); null for batch requests. */
+  ttft_ms: number | null;
+  /** Time-to-first-token measured by the inference worker and reported to the
+   * proxy (ms); null for batch requests. */
+  client_ttft_ms: number | null;
   usage: InferenceLogUsage;
   request: Record<string, any>;
   response: Record<string, any>;
@@ -86,6 +91,35 @@ interface InferenceLogsResponse {
 
 /** Page-size options exposed by the client-side paging selector. */
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100] as const;
+
+/**
+ * Render a time-to-first-token measurement for display.
+ *
+ * TTFT only exists for streamed requests — a batch response arrives in one
+ * piece, so there is no separate first token to time. Both the table and the
+ * detail dialog use this so the wording never drifts between views.
+ */
+function ttftDisplay(
+  ms: number | null | undefined,
+  stream: boolean,
+  who: 'proxy' | 'client',
+): { text: string; missing: boolean; title?: string } {
+  if (ms != null) return { text: String(Math.round(ms)), missing: false };
+  if (!stream) {
+    return {
+      text: 'n/a (batch)',
+      missing: true,
+      title: 'Not applicable: a non-streaming response arrives in one piece.',
+    };
+  }
+  return {
+    text: '—',
+    missing: true,
+    title: who === 'proxy'
+      ? 'No token was streamed, so no first-token time was captured.'
+      : 'The worker did not report a first-token time for this stream.',
+  };
+}
 
 export function LogsTab() {
   const { secret, orchestratorUrl } = useAuth();
@@ -344,7 +378,7 @@ export function LogsTab() {
           </CardHeader>
           <CardContent className="p-0">
             <div className="w-full overflow-x-auto scrollbar-thin">
-              <Table className="w-full min-w-[1100px] whitespace-nowrap">
+              <Table className="w-full min-w-[1300px] whitespace-nowrap">
                 <TableHeader className="bg-muted/30">
                   <TableRow className="hover:bg-transparent border-border/60">
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Time</TableHead>
@@ -355,6 +389,18 @@ export function LogsTab() {
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Stream</TableHead>
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Worker</TableHead>
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Tokens (P/C/T)</TableHead>
+                    <TableHead
+                      className="font-medium whitespace-nowrap px-4 py-3"
+                      title="Time to first token measured by the proxy (client request → first streamed token)"
+                    >
+                      TTFT Proxy (ms)
+                    </TableHead>
+                    <TableHead
+                      className="font-medium whitespace-nowrap px-4 py-3"
+                      title="Time to first token measured by the inference worker and reported to the proxy"
+                    >
+                      TTFT Client (ms)
+                    </TableHead>
                     <TableHead className="font-medium whitespace-nowrap px-4 py-3">Duration (ms)</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -362,7 +408,7 @@ export function LogsTab() {
                   {isLoading ? (
                     Array.from({ length: Math.min(pageSize, 10) }).map((_, i) => (
                       <TableRow key={i} className="border-border/60">
-                        {Array.from({ length: 9 }).map((__, j) => (
+                        {Array.from({ length: 11 }).map((__, j) => (
                           <TableCell key={j} className="px-4 py-3">
                             <Skeleton className="h-5 w-20" />
                           </TableCell>
@@ -371,7 +417,7 @@ export function LogsTab() {
                     ))
                   ) : logs.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={9} className="h-32 text-center text-muted-foreground font-mono">
+                      <TableCell colSpan={11} className="h-32 text-center text-muted-foreground font-mono">
                         <div className="flex flex-col items-center gap-1">
                           <ScrollText className="w-6 h-6 text-muted-foreground/60" />
                           <span>No inference requests logged yet.</span>
@@ -384,6 +430,8 @@ export function LogsTab() {
                       const c = log.usage?.completion_tokens ?? 0;
                       const t = log.usage?.total_tokens ?? p + c;
                       const ok = log.status_code >= 200 && log.status_code < 300;
+                      const proxyTtft = ttftDisplay(log.ttft_ms, log.stream, 'proxy');
+                      const clientTtft = ttftDisplay(log.client_ttft_ms, log.stream, 'client');
                       return (
                         <TableRow
                           key={log.id}
@@ -437,6 +485,28 @@ export function LogsTab() {
                           </TableCell>
                           <TableCell className="font-mono text-xs text-foreground whitespace-nowrap px-4 py-3">
                             {p} / {c} / <span className="text-primary font-semibold">{t}</span>
+                          </TableCell>
+                          <TableCell
+                            className="font-mono text-xs whitespace-nowrap px-4 py-3"
+                            data-testid={`log-ttft-proxy-${log.id}`}
+                          >
+                            <span
+                              className={proxyTtft.missing ? 'text-muted-foreground' : 'text-foreground'}
+                              title={proxyTtft.title}
+                            >
+                              {proxyTtft.text}
+                            </span>
+                          </TableCell>
+                          <TableCell
+                            className="font-mono text-xs whitespace-nowrap px-4 py-3"
+                            data-testid={`log-ttft-client-${log.id}`}
+                          >
+                            <span
+                              className={clientTtft.missing ? 'text-muted-foreground' : 'text-foreground'}
+                              title={clientTtft.title}
+                            >
+                              {clientTtft.text}
+                            </span>
                           </TableCell>
                           <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap px-4 py-3">
                             {log.duration_ms != null ? `${Math.round(log.duration_ms)}` : '—'}
@@ -525,6 +595,10 @@ export function LogsTab() {
             const p = selectedLog.usage?.prompt_tokens ?? 0;
             const c = selectedLog.usage?.completion_tokens ?? 0;
             const t = selectedLog.usage?.total_tokens ?? p + c;
+            const detailTtft = (ms: number | null | undefined, who: 'proxy' | 'client') => {
+              const display = ttftDisplay(ms, selectedLog.stream, who);
+              return display.missing ? display.text : `${display.text} ms`;
+            };
 
             return (
               <div className="flex-1 min-h-0 flex flex-col gap-3 sm:gap-4 p-4 pt-3 sm:p-6 sm:pt-4">
@@ -551,6 +625,8 @@ export function LogsTab() {
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Worker:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.worker_id || 'N/A'}</span></div>
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Streaming:</span> <span className="font-semibold text-foreground font-mono">{String(selectedLog.stream)}</span></div>
                     <div className="min-w-0"><span className="text-muted-foreground font-sans">Duration:</span> <span className="font-semibold text-foreground font-mono">{selectedLog.duration_ms != null ? `${Math.round(selectedLog.duration_ms)} ms` : 'N/A'}</span></div>
+                    <div className="min-w-0"><span className="text-muted-foreground font-sans">TTFT (Proxy):</span> <span className="font-semibold text-foreground font-mono" data-testid="detail-ttft-proxy">{detailTtft(selectedLog.ttft_ms, 'proxy')}</span></div>
+                    <div className="min-w-0"><span className="text-muted-foreground font-sans">TTFT (Client):</span> <span className="font-semibold text-foreground font-mono" data-testid="detail-ttft-client">{detailTtft(selectedLog.client_ttft_ms, 'client')}</span></div>
                     <div className="min-w-0 col-span-2"><span className="text-muted-foreground font-sans">Log ID:</span> <span className="font-semibold text-foreground font-mono break-all">{selectedLog.id}</span></div>
                   </div>
 

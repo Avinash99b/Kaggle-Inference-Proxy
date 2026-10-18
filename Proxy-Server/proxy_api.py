@@ -18,6 +18,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from proxy_config import (
     CONFIG,
+    _coerce_ms,
     _validate_context_fits_or_400,
     check_client_key,
     clear_inference_logs,
@@ -111,7 +112,7 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 # The streaming generator logs exactly one entry when it ends.
                 return StreamingResponse(
                     real_stream_generator(job, model, "chat", request, worker, reg,
-                                          request_body=body),
+                                          request_body=body, request_t0=t0),
                     media_type="text/event-stream",
                     headers={
                         "Cache-Control": "no-cache",
@@ -195,7 +196,7 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 # The streaming generator logs exactly one entry when it ends.
                 return StreamingResponse(
                     real_stream_generator(job, model, "completion", request, worker, reg,
-                                          request_body=body),
+                                          request_body=body, request_t0=t0),
                     media_type="text/event-stream",
                     headers={
                         "Cache-Control": "no-cache",
@@ -574,9 +575,18 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                         worker.touch()
                         job_id = msg.get("job_id")
                         job = worker.jobs.get(job_id)
+                        result = msg.get("result", {}) or {}
+                        # Record the worker-measured TTFT *before* waking the
+                        # stream generator (put(None)), so the generator's final
+                        # log entry is race-free and always sees it. Reuse the
+                        # log store's own sanitiser so a bogus (NaN/Inf/negative/
+                        # non-numeric) reported value can never reach either the
+                        # in-memory Job diagnostics or the persisted entry.
+                        if job is not None and isinstance(result, dict):
+                            job.client_ttft_ms = _coerce_ms(result.get("ttft_ms"))
                         if job is not None and job.stream_queue is not None:
                             await job.stream_queue.put(None)
-                        reg.complete(worker, job_id, msg.get("result", {}), None)
+                        reg.complete(worker, job_id, result, None)
                     elif mtype == "error":
                         worker.touch()
                         job_id = msg.get("job_id")

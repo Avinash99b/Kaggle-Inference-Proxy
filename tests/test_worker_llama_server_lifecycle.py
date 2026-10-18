@@ -364,6 +364,26 @@ class TestProxyClientDispatch(unittest.TestCase):
         done = [m for m in ws.sent if m["type"] == "stream_done"][0]
         self.assertEqual(done["result"]["tool_calls"], calls)
 
+    def test_stream_job_forwards_client_ttft_in_done(self):
+        """The worker-measured prefill latency must ride the stream_done frame
+        so the proxy can log it next to its own proxy-observed TTFT."""
+        client = self._client()
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        def fake_stream(payload, job_id, on_chunk):
+            on_chunk("hi", None, None, None)
+            on_chunk("", "stop", None, None)
+            return {"text": "hi", "finish_reason": "stop",
+                    "usage": {"completion_tokens": 1}, "ttft_ms": 61.5}
+
+        with patch.object(w, "run_job_streaming", side_effect=fake_stream):
+            _run(client.process_stream_job(ws, "job-ttft",
+                                           {"kind": "chat", "stream": True}))
+        done = [m for m in ws.sent if m["type"] == "stream_done"][0]
+        self.assertEqual(done["result"]["ttft_ms"], 61.5)
+
     def test_cancel_closes_active_backend_op(self):
         client = self._client()
         client._send_lock = asyncio.Lock()

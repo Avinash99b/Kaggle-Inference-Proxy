@@ -31,7 +31,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import proxy_config  # noqa: E402
 import proxy_jobs  # noqa: E402
-from proxy_jobs import Job, real_stream_generator  # noqa: E402
+from proxy_jobs import Job, real_stream_generator, _worker_ttft_ms  # noqa: E402
 
 
 class _FakeWorker:
@@ -562,6 +562,206 @@ class TestInferenceLogEndpoints(unittest.TestCase):
         data = res.json()
         self.assertEqual(data["total"], 1)
         self.assertEqual(data["logs"][0]["endpoint"], "/v1/chat/completions")
+
+
+class TestTtftLogStore(_LogStoreTestBase):
+    """Prefill latency (TTFT) must be persisted for every entry, from both
+    measurements: the proxy's own and the inference worker's reported value."""
+
+    def test_records_both_ttft_values_rounded(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"},
+            {"usage": {}}, 200, "worker-1", stream=True,
+            duration_ms=1500.0, ttft_ms=123.45678, client_ttft_ms=98.4)
+        entry = proxy_config.get_inference_logs(0, 10)["logs"][0]
+        self.assertEqual(entry["ttft_ms"], 123.457)
+        self.assertEqual(entry["client_ttft_ms"], 98.4)
+
+    def test_keys_present_and_null_when_not_measured(self):
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+        entry = proxy_config.get_inference_logs(0, 10)["logs"][0]
+        # Schema stability: the keys always exist so exports/UI never have to
+        # special-case their absence.
+        self.assertIn("ttft_ms", entry)
+        self.assertIn("client_ttft_ms", entry)
+        self.assertIsNone(entry["ttft_ms"])
+        self.assertIsNone(entry["client_ttft_ms"])
+
+    def test_coerce_ms_rejects_bogus_values(self):
+        self.assertIsNone(proxy_config._coerce_ms(None))
+        self.assertIsNone(proxy_config._coerce_ms("123"))
+        self.assertIsNone(proxy_config._coerce_ms(True))
+        self.assertIsNone(proxy_config._coerce_ms(float("nan")))
+        self.assertIsNone(proxy_config._coerce_ms(float("inf")))
+        # A latency can never be negative.
+        self.assertIsNone(proxy_config._coerce_ms(-0.001))
+        self.assertIsNone(proxy_config._coerce_ms(-45.6))
+        self.assertEqual(proxy_config._coerce_ms(0), 0.0)
+        self.assertEqual(proxy_config._coerce_ms(1), 1.0)
+        self.assertEqual(proxy_config._coerce_ms(12.3456), 12.346)
+
+    def test_batch_requests_never_persist_ttft(self):
+        """TTFT is undefined for a batch response: even a (hypothetical) value
+        passed in must be dropped so the stored contract holds."""
+        proxy_config.CONFIG["logging"]["inference_log_retention_days"] = 3.0
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200,
+            None, stream=False, ttft_ms=99.0, client_ttft_ms=55.0)
+        entry = proxy_config.get_inference_logs(0, 10)["logs"][0]
+        self.assertIsNone(entry["ttft_ms"])
+        self.assertIsNone(entry["client_ttft_ms"])
+
+
+class TestStreamingTtftLogging(unittest.TestCase):
+    """The streaming generator measures the proxy TTFT and forwards the
+    worker-reported TTFT into the single log entry it emits."""
+
+    def _run(self, items, client_ttft=None, request_t0=None, kind="chat",
+             result=None):
+        job = Job(id="job-1", kind=kind, payload={}, stream=True,
+                  stream_queue=asyncio.Queue())
+        job.client_ttft_ms = client_ttft
+        job.result = result
+
+        async def scenario():
+            for item in items:
+                await job.stream_queue.put(item)
+            await job.stream_queue.put(None)
+            async for _raw in real_stream_generator(
+                job, "m", kind, request=None, worker=_FakeWorker(),
+                registry=None, request_body={"model": "m"}, request_t0=request_t0,
+            ):
+                pass
+
+        asyncio.run(scenario())
+        return job
+
+    def test_proxy_ttft_measured_and_client_ttft_forwarded(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "hi", "finish_reason": None},
+                {"delta": "", "finish_reason": "stop"},
+            ], client_ttft=42.0)
+        self.assertEqual(len(calls), 1)
+        kwargs = calls[0][1]
+        self.assertIsNotNone(kwargs.get("ttft_ms"))
+        self.assertGreaterEqual(kwargs["ttft_ms"], 0.0)
+        self.assertEqual(kwargs.get("client_ttft_ms"), 42.0)
+
+    def test_request_t0_is_used_as_the_ttft_origin(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"delta": "a", "finish_reason": "stop"}],
+                      request_t0=time.perf_counter() - 0.25)
+        self.assertEqual(len(calls), 1)
+        kwargs = calls[0][1]
+        # The origin predates the stream by ~250ms; TTFT must reflect that.
+        self.assertGreaterEqual(kwargs["ttft_ms"], 200.0)
+        # duration_ms must share the SAME origin: a total duration can never be
+        # smaller than the time taken to emit the first token.
+        self.assertGreaterEqual(kwargs["duration_ms"], kwargs["ttft_ms"])
+
+    def test_proxy_ttft_also_recorded_on_the_job(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            job = self._run([{"delta": "hi", "finish_reason": "stop"}])
+        self.assertIsNotNone(job.proxy_ttft_ms)
+        self.assertEqual(job.proxy_ttft_ms, calls[0][1]["ttft_ms"])
+
+    def test_reasoning_first_token_sets_proxy_ttft(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "", "finish_reason": None, "reasoning_content": "hmm"},
+                {"delta": "answer", "finish_reason": "stop"},
+            ])
+        self.assertIsNotNone(calls[0][1]["ttft_ms"])
+
+    def test_tool_call_first_token_sets_proxy_ttft(self):
+        calls = []
+        calls_payload = [{"index": 0, "id": "c1", "type": "function",
+                          "function": {"name": "f", "arguments": "{}"}}]
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "", "finish_reason": None, "tool_calls": calls_payload},
+                {"delta": "", "finish_reason": "tool_calls"},
+            ])
+        self.assertIsNotNone(calls[0][1]["ttft_ms"])
+
+    def test_empty_tool_call_list_is_not_a_token(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "", "finish_reason": None, "tool_calls": []},
+                {"delta": "late", "finish_reason": "stop"},
+            ])
+        assembled = calls[0][0][3]
+        message = assembled["choices"][0]["message"]
+        # An empty tool_calls frame is not generated output.
+        self.assertNotIn("tool_calls", message)
+        self.assertEqual(message["content"], "late")
+        self.assertEqual(calls[0][0][4], 200)
+
+    def test_tool_call_only_empty_stream_is_empty_output_error(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([
+                {"delta": "", "finish_reason": None, "tool_calls": []},
+                {"delta": "", "finish_reason": "stop"},
+            ])
+        # Nothing was actually generated, so this is an empty backend output.
+        self.assertEqual(calls[0][0][4], 500)
+        self.assertIsNone(calls[0][1]["ttft_ms"])
+
+    def test_completion_stream_measures_ttft(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"delta": "wor", "finish_reason": "stop"}],
+                      kind="completion")
+        self.assertEqual(calls[0][0][0], "/v1/completions")
+        self.assertIsNotNone(calls[0][1]["ttft_ms"])
+
+    def test_metadata_only_stream_has_no_proxy_ttft(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"delta": "", "finish_reason": "stop"}])
+        self.assertIsNone(calls[0][1].get("ttft_ms"))
+
+    def test_worker_ttft_prefers_field_over_result_key(self):
+        job = Job(id="j", kind="chat", payload={}, stream=True,
+                  stream_queue=asyncio.Queue())
+        self.assertIsNone(_worker_ttft_ms(job))
+        job.client_ttft_ms = 12.5
+        self.assertEqual(_worker_ttft_ms(job), 12.5)
+        # Fall back to the result payload when only that was populated.
+        job2 = Job(id="j2", kind="chat", payload={}, stream=True,
+                   stream_queue=asyncio.Queue())
+        job2.result = {"ttft_ms": 9.25}
+        self.assertEqual(_worker_ttft_ms(job2), 9.25)
+        # A bogus reported value is ignored rather than logged verbatim.
+        job2.result = {"ttft_ms": "fast"}
+        self.assertIsNone(_worker_ttft_ms(job2))
+
+    def test_client_ttft_from_result_payload_is_logged(self):
+        calls = []
+        with patch.object(proxy_jobs, "log_proxy_request",
+                          side_effect=lambda *a, **k: calls.append((a, k))):
+            self._run([{"delta": "hi", "finish_reason": "stop"}],
+                      result={"ttft_ms": 33.0, "text": "hi"})
+        self.assertEqual(calls[0][1].get("client_ttft_ms"), 33.0)
 
 
 if __name__ == "__main__":

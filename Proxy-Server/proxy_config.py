@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -258,6 +259,15 @@ logger = logging.getLogger("proxy_server_multi")
 # retention window (CONFIG["logging"]["inference_log_retention_days"], default
 # 3 days) plus a hard entry cap (MAX_INFERENCE_LOG_ENTRIES). Image payloads in
 # logged requests/responses are redacted to the literal string "<Image>".
+#
+# Each entry also records prefill latency (time-to-first-token) twice:
+#   * ``ttft_ms``        -- measured by THIS proxy: from the client request
+#                           arriving to the first generated token being sent.
+#   * ``client_ttft_ms`` -- measured by the inference worker (the "inference
+#                           client") and reported back over the worker channel.
+# The two together separate backend prefill cost from transport/queue overhead.
+# Both are ``None`` for non-streaming requests, where no separate first-token
+# event exists (the whole response arrives at once). See _coerce_ms.
 # --------------------------------------------------------------------------- #
 
 PROXY_LOGS_FILE = Path(os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json"))
@@ -687,18 +697,49 @@ def _save_proxy_logs(logs: List[dict]) -> None:
         logger.warning(f"Failed to save proxy logs: {e}")
 
 
+def _coerce_ms(value: Any) -> Optional[float]:
+    """Normalise a millisecond measurement for logging.
+
+    Returns the value rounded to 3 decimals, or ``None`` when it is not a real,
+    finite number (so a bogus client-reported TTFT can never corrupt the store).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    # A latency cannot be negative; NaN/Inf are unserialisable (and NaN would
+    # emit non-standard JSON), so none of them may reach the log store.
+    if math.isnan(number) or math.isinf(number) or number < 0.0:
+        return None
+    return round(number, 3)
+
+
 def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
                             response_body: dict, status_code: int,
                             worker_id: Optional[str] = None,
                             stream: bool = False,
-                            duration_ms: Optional[float] = None) -> None:
-    """Build, redact, persist and prune a single inference log entry."""
+                            duration_ms: Optional[float] = None,
+                            ttft_ms: Optional[float] = None,
+                            client_ttft_ms: Optional[float] = None) -> None:
+    """Build, redact, persist and prune a single inference log entry.
+
+    ``ttft_ms`` is the proxy-observed time-to-first-token and ``client_ttft_ms``
+    is the time-to-first-token measured by the inference worker and reported
+    back; both are millisecond floats (or ``None`` when not applicable).
+    """
     now = datetime.now(timezone.utc)
 
     if not isinstance(request_body, dict):
         request_body = {}
     if not isinstance(response_body, dict):
         response_body = {}
+    if not stream:
+        # A batch response arrives as one piece, so there is no separate
+        # first-token event: TTFT is undefined and must never be persisted.
+        ttft_ms = None
+        client_ttft_ms = None
 
     model = request_body.get("model")
     if not model:
@@ -724,6 +765,8 @@ def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
         "status_code": status_code,
         "stream": bool(stream),
         "duration_ms": duration_ms,
+        "ttft_ms": _coerce_ms(ttft_ms),
+        "client_ttft_ms": _coerce_ms(client_ttft_ms),
         "usage": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -748,16 +791,19 @@ def log_proxy_request(endpoint: str, method: str, request_body: dict,
                       response_body: dict, status_code: int,
                       worker_id: Optional[str] = None,
                       stream: bool = False,
-                      duration_ms: Optional[float] = None) -> None:
+                      duration_ms: Optional[float] = None,
+                      ttft_ms: Optional[float] = None,
+                      client_ttft_ms: Optional[float] = None) -> None:
     """Non-blocking wrapper around _sync_log_proxy_request to avoid event-loop disk I/O."""
     try:
         loop = asyncio.get_running_loop()
         loop.run_in_executor(None, _sync_log_proxy_request, endpoint, method,
                              request_body, response_body, status_code, worker_id,
-                             stream, duration_ms)
+                             stream, duration_ms, ttft_ms, client_ttft_ms)
     except RuntimeError:
         _sync_log_proxy_request(endpoint, method, request_body, response_body,
-                                status_code, worker_id, stream, duration_ms)
+                                status_code, worker_id, stream, duration_ms,
+                                ttft_ms, client_ttft_ms)
 
 
 def get_proxy_logs() -> List[dict]:

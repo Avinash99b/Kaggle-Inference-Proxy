@@ -387,6 +387,64 @@ class TestStreaming(unittest.TestCase):
         self.assertEqual(len(accumulated), 1)
         self.assertEqual(accumulated[0]["function"]["name"], "f")
 
+    def test_stream_reports_client_ttft(self):
+        """The client must measure its own prefill latency (time from issuing the
+        backend request to the first generated token) and return it as ttft_ms."""
+        lines = (
+            _sse({"choices": [{"delta": {"role": "assistant"},
+                               "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {"content": "hi"},
+                                 "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertIn("ttft_ms", result)
+        self.assertIsInstance(result["ttft_ms"], float)
+        self.assertGreaterEqual(result["ttft_ms"], 0.0)
+
+    def test_stream_without_generated_token_has_no_ttft(self):
+        """A role-only / finish-only stream (no tokens) must not fabricate a
+        TTFT measurement."""
+        lines = (
+            _sse({"choices": [{"delta": {"role": "assistant"},
+                               "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertNotIn("ttft_ms", result)
+
+    def test_stream_reasoning_first_token_counts_as_ttft(self):
+        lines = (
+            _sse({"choices": [{"delta": {"reasoning_content": "hmm"},
+                               "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertIn("ttft_ms", result)
+
+    def test_stream_tool_call_first_token_counts_as_ttft(self):
+        lines = (
+            _sse({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "type": "function",
+                 "function": {"name": "f", "arguments": "{}"}}]},
+                "finish_reason": None}]})
+            + _sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]})
+            + [b"data: [DONE]", b""]
+        )
+        client, _ = self._client_with_lines(lines)
+        result = client.run_job_streaming({"kind": "chat", "messages": []},
+                                          lambda *a: None)
+        self.assertIn("ttft_ms", result)
+
     def test_embeddings_streaming_rejected(self):
         client = LlamaServerClient("http://127.0.0.1:9")
         with self.assertRaises(RuntimeError):
