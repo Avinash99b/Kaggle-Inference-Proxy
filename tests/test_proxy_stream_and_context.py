@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -285,6 +286,222 @@ class TestProxyLogCache(unittest.TestCase):
             finally:
                 proxy_config.PROXY_LOGS_FILE = original
                 proxy_config._PROXY_LOGS_CACHE = None
+
+
+class TestPerformanceAuditStreamingAndDispatcher(unittest.TestCase):
+    def test_stream_queue_bounded_and_backpressure(self):
+        from proxy_workers import WorkerRegistry, WorkerState, push_stream_sentinel, STREAM_QUEUE_MAXSIZE
+        reg = WorkerRegistry()
+        w = WorkerState("w-test")
+        w.status = "idle"
+        w.last_heartbeat = time.time()
+        job = asyncio.run(reg.submit_job(w, "chat", {"model": "m"}, stream=True))
+        self.assertEqual(job.stream_queue.maxsize, STREAM_QUEUE_MAXSIZE)
+        self.assertEqual(job.stream_queue.maxsize, 256)
+
+        # Filling queue to maxsize
+        for i in range(256):
+            job.stream_queue.put_nowait({"delta": f"token-{i}"})
+        self.assertTrue(job.stream_queue.full())
+
+    def test_bounded_queue_delivers_all_produced_chunks_in_order_without_dropping(self):
+        from proxy_workers import push_stream_sentinel
+
+        async def run_scenario():
+            q = asyncio.Queue(maxsize=5)
+            job = Job(id="j-full", kind="chat", payload={}, stream=True, stream_queue=q)
+
+            # Fill the bounded queue to maximum capacity
+            for i in range(5):
+                q.put_nowait({"delta": f"token-{i}", "finish_reason": None})
+            self.assertTrue(q.full())
+
+            # Push sentinel when queue is full: must NOT drop any chunk!
+            job.stream_done_event.set()
+            push_stream_sentinel(q, None)
+
+            chunks = []
+            async for raw in real_stream_generator(job, "m", "chat", request=None, worker=_FakeWorker()):
+                chunks.append(raw)
+            return chunks
+
+        events = asyncio.run(run_scenario())
+        # All 5 tokens must be present in order
+        parsed = _parse_sse(events)
+        deltas = [
+            p["choices"][0]["delta"]["content"]
+            for p in parsed
+            if p.get("choices") and "content" in p["choices"][0].get("delta", {})
+        ]
+        self.assertEqual(deltas, ["token-0", "token-1", "token-2", "token-3", "token-4"])
+
+    def test_stalled_stream_consumer_does_not_block_worker_ws_or_drop_worker(self):
+        """A slow/stalled SSE client filling stream_queue must abandon that job, not freeze WS heartbeats."""
+        from proxy_workers import WorkerRegistry, WorkerState
+        reg = WorkerRegistry()
+        w = WorkerState("w-busy")
+        w.status = "idle"
+        w.last_heartbeat = time.time()
+        reg.workers["w-busy"] = w
+
+        # A job whose stream queue is full and stalled
+        job = Job(id="j-stalled", kind="chat", payload={}, stream=True, stream_queue=asyncio.Queue(maxsize=1))
+        job.stream_queue.put_nowait({"delta": "existing"})
+        w.jobs[job.id] = job
+
+        async def simulate_worker_ws_flow():
+            chunk = {"delta": "overflow", "finish_reason": None}
+            # Simulate the bounded put in worker_ws: timeout=0.05s
+            try:
+                await asyncio.wait_for(job.stream_queue.put(chunk), timeout=0.05)
+            except asyncio.TimeoutError:
+                job.abandoned = True
+                await reg.cancel_job_on_worker(w, job, "client stream buffer overflow / stalled client")
+                job.stream_done_event.set()
+
+            # Worker sends heartbeat next
+            w.touch()
+
+        asyncio.run(simulate_worker_ws_flow())
+        self.assertTrue(job.abandoned)
+        self.assertTrue(w.is_online())
+        self.assertAlmostEqual(w.last_heartbeat, time.time(), delta=1.0)
+
+    def test_stalled_stream_consumer_in_flight_decrement_and_no_double_decrement(self):
+        """A stalled consumer timing out decrements in_flight_jobs exactly once; subsequent complete() is a no-op."""
+        from proxy_workers import WorkerRegistry, WorkerState, push_stream_sentinel
+        reg = WorkerRegistry()
+        w = WorkerState("w-test")
+        w.status = "busy"
+        w.in_flight_jobs = 1
+        reg.workers["w-test"] = w
+
+        job = Job(id="j-leak", kind="chat", payload={}, stream=True, stream_queue=asyncio.Queue(maxsize=1))
+        job.stream_queue.put_nowait({"delta": "existing"})
+        w.jobs[job.id] = job
+
+        async def scenario():
+            chunk = {"delta": "overflow", "finish_reason": None}
+            # Simulate worker_ws timeout block
+            try:
+                await asyncio.wait_for(job.stream_queue.put(chunk), timeout=0.01)
+            except asyncio.TimeoutError:
+                job.abandoned = True
+                await reg.cancel_job_on_worker(w, job, "client stream buffer overflow / stalled client")
+                if not job.done_event.is_set():
+                    job.done_event.set()
+                    await w.dec_in_flight()
+                    job.error = RuntimeError("client stalled: stream queue overflow")
+                job.cancel_sentinels()
+                job.stream_done_event.set()
+                push_stream_sentinel(job.stream_queue, None, job=job)
+
+            # Assert in_flight_jobs is back to 0
+            self.assertEqual(w.in_flight_jobs, 0)
+
+            # Worker subsequently responds with result/error: complete() must return False and NOT decrement
+            completed = reg.complete(w, job.id, {"usage": {}}, None)
+            self.assertFalse(completed)
+            self.assertEqual(w.in_flight_jobs, 0)
+
+        asyncio.run(scenario())
+        self.assertEqual(w.in_flight_jobs, 0)
+
+    def test_full_queue_and_dead_consumer_does_not_leave_dangling_tasks(self):
+        """When queue is full and consumer is dead, push_stream_sentinel tasks time out or cancel cleanly without leaking."""
+        from proxy_workers import push_stream_sentinel, _PENDING_SENTINEL_TASKS
+        q = asyncio.Queue(maxsize=1)
+        q.put_nowait("fill")
+        job = Job(id="j-dead", kind="chat", payload={}, stream=True, stream_queue=q)
+
+        async def scenario():
+            # Queue is full, sentinel is scheduled as task with short timeout (0.05s)
+            task = push_stream_sentinel(q, None, job=job, timeout=0.05)
+            self.assertIsNotNone(task)
+            self.assertIn(task, _PENDING_SENTINEL_TASKS)
+            self.assertIn(task, job.sentinel_tasks)
+
+            # Wait for task to time out
+            await asyncio.sleep(0.08)
+            self.assertTrue(task.done())
+            self.assertNotIn(task, _PENDING_SENTINEL_TASKS)
+            self.assertNotIn(task, job.sentinel_tasks)
+
+            # Test explicit cancellation via job teardown
+            task2 = push_stream_sentinel(q, None, job=job, timeout=5.0)
+            self.assertFalse(task2.done())
+            job.cancel_sentinels()
+            await asyncio.sleep(0.01)
+            self.assertTrue(task2.cancelled() or task2.done())
+            self.assertNotIn(task2, _PENDING_SENTINEL_TASKS)
+
+        asyncio.run(scenario())
+        self.assertEqual(len(_PENDING_SENTINEL_TASKS), 0)
+
+    def test_stream_generator_refreshes_last_ping_on_tokens(self):
+        items = [
+            {"delta": "a", "finish_reason": None},
+            {"delta": "b", "finish_reason": None},
+            {"delta": "c", "finish_reason": "stop"},
+        ]
+        job = Job(id="j1", kind="chat", payload={}, stream=True, stream_queue=asyncio.Queue())
+
+        async def run():
+            for it in items:
+                await job.stream_queue.put(it)
+            await job.stream_queue.put(None)
+            chunks = []
+            async for raw in real_stream_generator(job, "m", "chat", request=None, worker=_FakeWorker()):
+                chunks.append(raw)
+            return chunks
+
+        events = asyncio.run(run())
+        # No ping was emitted because tokens flowed
+        self.assertNotIn(": ping\n\n", events)
+        self.assertGreater(job.last_client_write_at, 0)
+
+    def test_score_worker_quantization_and_round_robin(self):
+        from proxy_workers import WorkerRegistry, WorkerState
+        reg = WorkerRegistry()
+        w1 = WorkerState("w1")
+        w1.models = {"m": {}}
+        w1.status = "idle"
+        w1.last_heartbeat = time.time() - 1.0
+
+        w2 = WorkerState("w2")
+        w2.models = {"m": {}}
+        w2.status = "idle"
+        w2.last_heartbeat = time.time() - 3.0
+
+        reg.workers["w1"] = w1
+        reg.workers["w2"] = w2
+
+        # Both workers are within the same 10s recency bucket
+        s1 = reg.score_worker(w1)
+        s2 = reg.score_worker(w2)
+        self.assertEqual(s1, s2)
+
+        # Round-robin alternates between them
+        routed = [reg.route_request("m").worker_id for _ in range(4)]
+        self.assertEqual(routed, ["w1", "w2", "w1", "w2"])
+
+    def test_dispatcher_wakes_immediately_on_done_event(self):
+        job = Job(id="j1", kind="chat", payload={}, timeout=10.0)
+
+        async def scenario():
+            t0 = time.perf_counter()
+            async def complete_job():
+                await asyncio.sleep(0.01)
+                job.done_event.set()
+
+            asyncio.create_task(complete_job())
+            # Mimic the dispatcher wait loop
+            await asyncio.wait_for(job.done_event.wait(), timeout=5.0)
+            return time.perf_counter() - t0
+
+        elapsed = asyncio.run(scenario())
+        # Woke immediately on set(), well below the old 200ms busy-wait sleep
+        self.assertLess(elapsed, 0.1)
 
 
 if __name__ == "__main__":

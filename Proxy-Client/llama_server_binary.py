@@ -145,6 +145,21 @@ class LlamaServerBinaryManager:
         path = self.binary_path
         if not os.path.isfile(path):
             return False
+        if not _is_executable(path):
+            logger.warning("Cached llama-server at %s is not executable; will re-download.", path)
+            return False
+
+        stamp_path = f"{path}.sha256_verified"
+        try:
+            st = os.stat(path)
+            if os.path.isfile(stamp_path):
+                with open(stamp_path, "r") as f:
+                    content = f.read().strip()
+                if content == f"{self.sha256}:{st.st_size}:{st.st_mtime_ns}":
+                    return True
+        except OSError:
+            pass
+
         try:
             digest = sha256_file(path)
         except OSError as e:
@@ -155,9 +170,14 @@ class LlamaServerBinaryManager:
                 "Cached llama-server at %s is corrupt (sha256=%s != expected %s); "
                 "will re-download.", path, digest, self.sha256)
             return False
-        if not _is_executable(path):
-            logger.warning("Cached llama-server at %s is not executable; will re-download.", path)
-            return False
+
+        try:
+            st = os.stat(path)
+            with open(stamp_path, "w") as f:
+                f.write(f"{self.sha256}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            pass
+
         return True
 
     # -- download ----------------------------------------------------------
@@ -298,6 +318,12 @@ class LlamaServerBinaryManager:
 
             os.replace(tmp_path, self.binary_path)  # atomic on same fs
             tmp_path = None
+            try:
+                st = os.stat(self.binary_path)
+                with open(f"{self.binary_path}.sha256_verified", "w") as f:
+                    f.write(f"{self.sha256}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                pass
             logger.info("Installed verified llama-server at %s (sha256=%s)",
                         self.binary_path, digest)
             return self.binary_path

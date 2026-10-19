@@ -24,6 +24,43 @@ from proxy_jobs import Job
 # Per-worker State
 # --------------------------------------------------------------------------- #
 
+STREAM_QUEUE_MAXSIZE = 256
+
+_PENDING_SENTINEL_TASKS: Set[asyncio.Task] = set()
+
+
+def push_stream_sentinel(queue: Optional[asyncio.Queue], item: Any,
+                         job: Optional[Job] = None,
+                         timeout: float = 10.0) -> Optional[asyncio.Task]:
+    """Non-blocking injection of errors/sentinels without evicting token chunks."""
+    if queue is None:
+        return None
+    try:
+        queue.put_nowait(item)
+        return None
+    except asyncio.QueueFull:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        async def _bounded_put():
+            try:
+                await asyncio.wait_for(queue.put(item), timeout=timeout)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+            except Exception as e:
+                logger.debug("Sentinel put failed: %s", e)
+
+        task = loop.create_task(_bounded_put())
+        _PENDING_SENTINEL_TASKS.add(task)
+        task.add_done_callback(_PENDING_SENTINEL_TASKS.discard)
+        if job is not None:
+            job.sentinel_tasks.add(task)
+            task.add_done_callback(job.sentinel_tasks.discard)
+        return task
+
+
 class WorkerState:
     """Tracks one connected inference worker along with its private job queue."""
 
@@ -223,11 +260,14 @@ class WorkerRegistry:
         )
 
     def score_worker(self, worker: WorkerState) -> Tuple[float, float, float]:
-        """Lower score = better. (in_flight_jobs, gpu_utilization_percent, heartbeat_age)"""
+        """Lower score = better. (in_flight_jobs, gpu_utilization_percent, heartbeat_age_bucket)"""
         utilization = worker.gpu_stats.get("utilization_percent", 0) or 0
         in_flight = worker.in_flight_jobs
         recency = time.time() - worker.last_heartbeat if worker.last_heartbeat else float("inf")
-        return (in_flight, utilization, recency)
+        # Quantize recency into 10-second buckets so idle workers with equal load
+        # and GPU utilization tie and are evenly distributed via round-robin.
+        recency_bucket = int(recency // 10) if worker.last_heartbeat else float("inf")
+        return (in_flight, utilization, recency_bucket)
 
     def route_request(self, model: str,
                       affinity_worker_id: Optional[str] = None) -> Optional[WorkerState]:
@@ -266,7 +306,7 @@ class WorkerRegistry:
             stream=stream,
         )
         if stream:
-            job.stream_queue = asyncio.Queue()
+            job.stream_queue = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
         worker.jobs[job.id] = job
         await worker.inc_in_flight()
         await worker.queue.put(job.id)
@@ -290,7 +330,7 @@ class WorkerRegistry:
                 if job.done_event.is_set():
                     return
                 if job.stream_response_active:
-                    continue
+                    return
                 disconnected = False
                 try:
                     disconnected = await request.is_disconnected()
@@ -307,12 +347,14 @@ class WorkerRegistry:
                     await self.cancel_job_on_worker(
                         worker, job, "no return path: client disconnected")
                     if job.stream_queue is not None and not job.done_event.is_set():
-                        await job.stream_queue.put({"error": "client disconnected"})
-                        await job.stream_queue.put(None)
+                        job.stream_done_event.set()
+                        push_stream_sentinel(job.stream_queue, {"error": "client disconnected"}, job=job)
+                        push_stream_sentinel(job.stream_queue, None, job=job)
                     if not job.done_event.is_set():
-                        job.error = RuntimeError("client disconnected: no return path for job output")
                         job.done_event.set()
-                        worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
+                        job.cancel_sentinels()
+                        await worker.dec_in_flight()
+                        job.error = RuntimeError("client disconnected: no return path for job output")
                     return
         except asyncio.CancelledError:
             return
@@ -401,10 +443,12 @@ class WorkerRegistry:
         if job.stream_queue is not None:
             logger.error("Failing streaming job %s on worker '%s': %s",
                          job.id, worker.worker_id, reason)
-            await job.stream_queue.put({"error": reason})
-            await job.stream_queue.put(None)
+            job.stream_done_event.set()
+            push_stream_sentinel(job.stream_queue, {"error": reason}, job=job)
+            push_stream_sentinel(job.stream_queue, None, job=job)
             job.error = RuntimeError(reason)
             job.done_event.set()
+            job.cancel_sentinels()
             await worker.dec_in_flight()
             await self.cancel_job_on_worker(worker, job, reason)
             return
@@ -436,10 +480,12 @@ class WorkerRegistry:
                 continue
             job.abandoned = True
             if job.stream_queue is not None:
-                await job.stream_queue.put({"error": reason})
-                await job.stream_queue.put(None)
+                job.stream_done_event.set()
+                push_stream_sentinel(job.stream_queue, {"error": reason}, job=job)
+                push_stream_sentinel(job.stream_queue, None, job=job)
             job.error = RuntimeError(reason)
             job.done_event.set()
+            job.cancel_sentinels()
             if job.liveness_task is not None and not job.liveness_task.done():
                 job.liveness_task.cancel()
             cancelled += 1

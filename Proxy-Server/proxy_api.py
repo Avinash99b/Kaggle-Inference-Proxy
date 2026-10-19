@@ -57,6 +57,7 @@ from proxy_workers import (
     WorkerRegistry,
     WorkerState,
     apply_worker_hello,
+    push_stream_sentinel,
     replay_pending_worker_controls,
     route_or_503,
     run_job_and_wait,
@@ -324,19 +325,22 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 for alias, meta in reg.all_known_models().items()
             ]
             response = {"object": "list", "data": data}
-            log_proxy_request(
-                "/v1/models", "GET", {}, response, 200,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if CONFIG.get("logging", {}).get("log_models_endpoint", False):
+                log_proxy_request(
+                    "/v1/models", "GET", {}, response, 200,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0)
             return response
         except HTTPException as e:
-            log_proxy_request(
-                "/v1/models", "GET", {}, {"error": e.detail}, e.status_code,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if CONFIG.get("logging", {}).get("log_models_endpoint", False):
+                log_proxy_request(
+                    "/v1/models", "GET", {}, {"error": e.detail}, e.status_code,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0)
             raise
         except Exception as e:
-            log_proxy_request(
-                "/v1/models", "GET", {}, {"error": str(e)}, 500,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if CONFIG.get("logging", {}).get("log_models_endpoint", False):
+                log_proxy_request(
+                    "/v1/models", "GET", {}, {"error": str(e)}, 500,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0)
             raise
 
     @router.get("/v1/models/{model_id}")
@@ -359,19 +363,22 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 "file": meta.get("file"),
                 "supports_embeddings": meta.get("supports_embeddings", False),
             }
-            log_proxy_request(
-                "/v1/models/" + model_id, "GET", {}, response, 200,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if CONFIG.get("logging", {}).get("log_models_endpoint", False):
+                log_proxy_request(
+                    "/v1/models/" + model_id, "GET", {}, response, 200,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0)
             return response
         except HTTPException as e:
-            log_proxy_request(
-                "/v1/models/" + model_id, "GET", {}, {"error": e.detail},
-                e.status_code, duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if CONFIG.get("logging", {}).get("log_models_endpoint", False):
+                log_proxy_request(
+                    "/v1/models/" + model_id, "GET", {}, {"error": e.detail},
+                    e.status_code, duration_ms=(time.perf_counter() - t0) * 1000.0)
             raise
         except Exception as e:
-            log_proxy_request(
-                "/v1/models/" + model_id, "GET", {}, {"error": str(e)}, 500,
-                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            if CONFIG.get("logging", {}).get("log_models_endpoint", False):
+                log_proxy_request(
+                    "/v1/models/" + model_id, "GET", {}, {"error": str(e)}, 500,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0)
             raise
 
     # ----------------------------------------------------------------------- #
@@ -436,22 +443,27 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
 
     @router.get("/api/proxy-logs", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_get_proxy_logs():
-        return {"logs": get_proxy_logs()}
+        logs = await asyncio.to_thread(get_proxy_logs)
+        return {"logs": logs}
 
     @router.get("/api/inference-logs", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_get_inference_logs(offset: int = 0, limit: int = 50,
                                      exclude_endpoint: Optional[str] = None):
-        return get_inference_logs(offset=offset, limit=limit,
-                                  exclude_endpoint=exclude_endpoint)
+        return await asyncio.to_thread(
+            get_inference_logs,
+            offset=offset,
+            limit=limit,
+            exclude_endpoint=exclude_endpoint,
+        )
 
     @router.get("/api/inference-logs/export", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_export_inference_logs():
-        return export_inference_logs()
+        return await asyncio.to_thread(export_inference_logs)
 
     @router.post("/api/inference-logs/clear", dependencies=[Depends(require_proxy_shared_secret)])
     @router.delete("/api/inference-logs", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_clear_inference_logs():
-        return clear_inference_logs()
+        return await asyncio.to_thread(clear_inference_logs)
 
     @router.get("/api/settings", dependencies=[Depends(require_proxy_shared_secret)])
     async def api_get_proxy_settings():
@@ -538,12 +550,17 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                         return
 
                     while not job.done_event.is_set():
-                        await asyncio.sleep(0.2)
                         if not w.is_online() or w.ws is not websocket:
                             break
                         last_activity = job.last_activity_at or job.delivered_at or time.time()
-                        if time.time() - last_activity > job.timeout:
+                        elapsed = time.time() - last_activity
+                        remaining = job.timeout - elapsed
+                        if remaining <= 0:
                             break
+                        try:
+                            await asyncio.wait_for(job.done_event.wait(), timeout=min(remaining, 5.0))
+                        except asyncio.TimeoutError:
+                            pass
                     if not job.done_event.is_set():
                         await reg.requeue_or_fail(w, job, "worker did not respond in time")
                     w.status = "idle"
@@ -551,9 +568,27 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
             dispatcher_task = asyncio.create_task(dispatcher(worker))
             worker.dispatcher_task = dispatcher_task
 
+            ws_watchdog_task = None
+            async def ws_watchdog():
+                interval = max(1.0, heartbeat_timeout / 3.0)
+                try:
+                    while True:
+                        await asyncio.sleep(interval)
+                        if (time.time() - worker.last_heartbeat) > heartbeat_timeout:
+                            logger.warning("Heartbeat timeout for worker '%s', closing WS", worker_id)
+                            try:
+                                await websocket.close(code=4008, reason="heartbeat_timeout")
+                            except Exception:
+                                pass
+                            break
+                except asyncio.CancelledError:
+                    pass
+
+            ws_watchdog_task = asyncio.create_task(ws_watchdog())
+
             try:
                 while True:
-                    raw = await asyncio.wait_for(websocket.receive_text(), timeout=heartbeat_timeout)
+                    raw = await websocket.receive_text()
                     msg = json.loads(raw)
                     mtype = msg.get("type")
                     if mtype == "heartbeat":
@@ -580,17 +615,34 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                         reg.mark_activity(worker, job_id)
                         job = worker.jobs.get(job_id)
                         if job is not None and job.stream_queue is not None:
-                            chunk = {
-                                "delta": msg.get("delta", ""),
-                                "finish_reason": msg.get("finish_reason"),
-                            }
-                            if "tool_calls" in msg:
-                                chunk["tool_calls"] = msg["tool_calls"]
-                            if msg.get("reasoning_content"):
-                                chunk["reasoning_content"] = msg["reasoning_content"]
-                            if msg.get("usage") is not None:
-                                chunk["usage"] = msg["usage"]
-                            await job.stream_queue.put(chunk)
+                            if not (job.abandoned or job.done_event.is_set()):
+                                chunk = {
+                                    "delta": msg.get("delta", ""),
+                                    "finish_reason": msg.get("finish_reason"),
+                                }
+                                if "tool_calls" in msg:
+                                    chunk["tool_calls"] = msg["tool_calls"]
+                                if msg.get("reasoning_content"):
+                                    chunk["reasoning_content"] = msg["reasoning_content"]
+                                if msg.get("usage") is not None:
+                                    chunk["usage"] = msg["usage"]
+                                try:
+                                    # Bounded wait: never block the multiplexed WS receive loop
+                                    await asyncio.wait_for(job.stream_queue.put(chunk), timeout=5.0)
+                                except asyncio.TimeoutError:
+                                    logger.warning(
+                                        "Stream queue full for job %s on worker '%s'; slow client stalled. Abandoning job.",
+                                        job.id, worker.worker_id)
+                                    job.abandoned = True
+                                    await reg.cancel_job_on_worker(
+                                        worker, job, "client stream buffer overflow / stalled client")
+                                    if not job.done_event.is_set():
+                                        job.done_event.set()
+                                        await worker.dec_in_flight()
+                                        job.error = RuntimeError("client stalled: stream queue overflow")
+                                    job.cancel_sentinels()
+                                    job.stream_done_event.set()
+                                    push_stream_sentinel(job.stream_queue, None, job=job)
                     elif mtype == "stream_done":
                         worker.touch()
                         job_id = msg.get("job_id")
@@ -608,15 +660,19 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                         # job.result (e.g. the worker's usage fallback), so it
                         # must be assigned before the sentinel below wakes it.
                         reg.complete(worker, job_id, result, None)
-                        if job is not None and job.stream_queue is not None:
-                            await job.stream_queue.put(None)
+                        if job is not None:
+                            job.stream_done_event.set()
+                            if job.stream_queue is not None:
+                                push_stream_sentinel(job.stream_queue, None, job=job)
                     elif mtype == "error":
                         worker.touch()
                         job_id = msg.get("job_id")
                         job = worker.jobs.get(job_id)
-                        if job is not None and job.stream_queue is not None:
-                            await job.stream_queue.put({"error": msg.get("error", "unknown error")})
-                            await job.stream_queue.put(None)
+                        if job is not None:
+                            job.stream_done_event.set()
+                            if job.stream_queue is not None:
+                                push_stream_sentinel(job.stream_queue, {"error": msg.get("error", "unknown error")}, job=job)
+                                push_stream_sentinel(job.stream_queue, None, job=job)
                         reg.complete(worker, job_id, None, msg.get("error", "unknown error"))
                     elif mtype == "models_update":
                         worker.models = msg.get("models", worker.models)
@@ -624,6 +680,8 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                         logger.debug("Unknown WS message type from worker '%s': %s",
                                     worker_id, mtype)
             finally:
+                if ws_watchdog_task is not None and not ws_watchdog_task.done():
+                    ws_watchdog_task.cancel()
                 dispatcher_task.cancel()
 
         except (WebSocketDisconnect, asyncio.TimeoutError):

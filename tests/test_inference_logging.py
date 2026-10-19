@@ -191,6 +191,30 @@ class TestEmbeddingTruncation(unittest.TestCase):
                 with proxy_config._PROXY_LOGS_LOCK:
                     proxy_config._PROXY_LOGS_CACHE = None
 
+    def test_sanitizer_truncates_vectors_before_image_redaction(self):
+        vec = [float(i) for i in range(1000)]
+        payload = {
+            "embedding": vec,
+            "image": "data:image/png;base64," + "A" * 100,
+        }
+        # Spy on _redact_images to ensure it never receives the raw 1000-float list
+        original_redact = proxy_config._redact_images
+        redacted_lists = []
+
+        def spy_redact(val):
+            if isinstance(val, list):
+                redacted_lists.append(len(val))
+            return original_redact(val)
+
+        with patch.object(proxy_config, "_redact_images", side_effect=spy_redact):
+            sanitized = proxy_config.sanitize_log_payload(payload)
+
+        self.assertEqual(sanitized["image"], "<Image>")
+        self.assertEqual(sanitized["embedding"], [0.0, 1.0, "..", 998.0, 999.0])
+        # _redact_images was called only on the 5-element preview list, not the 1000-element list
+        self.assertNotIn(1000, redacted_lists)
+        self.assertIn(5, redacted_lists)
+
 
 class _LogStoreTestBase(unittest.TestCase):
     def setUp(self):
@@ -1043,6 +1067,121 @@ class TestStreamUsageLogging(unittest.TestCase):
         self.assertGreater(assembled["usage"]["completion_tokens"], 0)
         self.assertGreater(assembled["usage"]["prompt_tokens"], 0)
         self.assertEqual(assembled["choices"][0]["message"]["content"], None)
+
+
+class TestPerformanceAuditLogPath(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_path = os.path.join(self.tmp.name, "logs.json")
+        self._orig_file = proxy_config.PROXY_LOGS_FILE
+        self._orig_logging = json.loads(json.dumps(proxy_config.CONFIG.get("logging", {})))
+        proxy_config.PROXY_LOGS_FILE = type(self._orig_file)(self.log_path)
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
+
+    def tearDown(self):
+        proxy_config.PROXY_LOGS_FILE = self._orig_file
+        proxy_config.CONFIG["logging"] = self._orig_logging
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+        proxy_config._LOG_APPENDS_SINCE_COMPACT = 0
+        self.tmp.cleanup()
+
+    def test_log_append_keeps_cache_valid_and_serves_from_memory(self):
+        # First append writes to disk and populates cache.
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m1"}, {"usage": {}}, 200)
+        self.assertIsNotNone(proxy_config._PROXY_LOGS_CACHE)
+        self.assertEqual(len(proxy_config._PROXY_LOGS_CACHE[1]), 1)
+
+        # Second append prepends to cache without invalidating it.
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m2"}, {"usage": {}}, 200)
+        self.assertIsNotNone(proxy_config._PROXY_LOGS_CACHE)
+        self.assertEqual(len(proxy_config._PROXY_LOGS_CACHE[1]), 2)
+        self.assertEqual(proxy_config._PROXY_LOGS_CACHE[1][0]["model"], "m2")
+
+        # get_inference_logs serves directly from cache without reading disk.
+        with patch.object(proxy_config.Path, "read_text", side_effect=AssertionError("disk read called")):
+            res = proxy_config.get_inference_logs(offset=0, limit=10)
+            self.assertEqual(res["total"], 2)
+            self.assertEqual(res["logs"][0]["model"], "m2")
+            self.assertEqual(res["logs"][1]["model"], "m1")
+
+    def test_repeated_append_skips_looks_like_whole_document(self):
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+        with patch.object(proxy_config, "_looks_like_whole_document", side_effect=AssertionError("unnecessary check")):
+            proxy_config._sync_log_proxy_request(
+                "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+            proxy_config._sync_log_proxy_request(
+                "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+
+    def test_models_polling_does_not_write_to_inference_logs_by_default(self):
+        import proxy_api
+        from proxy_workers import REGISTRY
+        proxy_config.CONFIG.setdefault("logging", {})["log_models_endpoint"] = False
+        proxy_config.CONFIG["worker_shared_secret"] = "sec"
+        proxy_config.CONFIG["client_api_keys"] = ["sec"]
+
+        app = FastAPI()
+        app.include_router(proxy_api.create_router(REGISTRY))
+        client = TestClient(app)
+
+        res = client.get("/v1/models", headers={"Authorization": "Bearer sec"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(proxy_config.get_inference_logs()["total"], 0)
+
+        # Enabling the config flag logs models polling
+        proxy_config.CONFIG["logging"]["log_models_endpoint"] = True
+        res = client.get("/v1/models", headers={"Authorization": "Bearer sec"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(proxy_config.get_inference_logs()["total"], 1)
+
+    def test_secret_fallback_cached(self):
+        proxy_config._ORCH_API_SECRET_CACHED = None
+        proxy_config._ORCH_API_SECRET_CACHE_KEY = None
+        with patch.dict(os.environ, {"ORCHESTRATOR_CONFIG": ""}):
+            sec1 = proxy_config._get_orchestrator_api_secret_fallback()
+            with patch("os.path.exists", side_effect=AssertionError("unexpected filesystem probe")):
+                sec2 = proxy_config._get_orchestrator_api_secret_fallback()
+                self.assertEqual(sec1, sec2)
+
+    def test_concurrent_append_during_cold_cache_load_survives(self):
+        """If a request logs concurrently while a cold-cache load reads/parses, the appended entry is merged and never lost."""
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "initial-1"}, {"usage": {}}, 200)
+        # Invalidate cache to simulate cold read
+        with proxy_config._PROXY_LOGS_LOCK:
+            proxy_config._PROXY_LOGS_CACHE = None
+
+        original_sort_key = proxy_config._entry_sort_key
+        interleaved = False
+
+        def hook_sort_key(entry):
+            nonlocal interleaved
+            if not interleaved:
+                interleaved = True
+                # Simulate a concurrent append happening while parsing/sorting
+                proxy_config._sync_log_proxy_request(
+                    "/v1/chat/completions", "POST", {"model": "concurrent-2"}, {"usage": {}}, 200)
+            return original_sort_key(entry)
+
+        with patch.object(proxy_config, "_entry_sort_key", side_effect=hook_sort_key):
+            loaded = proxy_config._load_proxy_logs()
+
+        models = [e["model"] for e in loaded]
+        self.assertIn("concurrent-2", models)
+        self.assertIn("initial-1", models)
+        self.assertEqual(models[0], "concurrent-2")
+
+    def test_log_cache_is_deque_without_linear_scan(self):
+        from collections import deque
+        proxy_config._sync_log_proxy_request(
+            "/v1/chat/completions", "POST", {"model": "m"}, {"usage": {}}, 200)
+        self.assertIsInstance(proxy_config._PROXY_LOGS_CACHE[1], deque)
+        self.assertEqual(proxy_config._PROXY_LOGS_CACHE[1].maxlen, proxy_config.MAX_INFERENCE_LOG_ENTRIES)
 
 
 class TestResultTextForUsage(unittest.TestCase):

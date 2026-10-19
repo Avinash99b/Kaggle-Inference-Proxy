@@ -113,6 +113,14 @@ class TestBinaryManager(unittest.TestCase):
         mgr.ensure_binary()
         self.assertEqual(session.calls, 1)
 
+    def test_cached_binary_stamp_avoids_rehash(self):
+        mgr, session = _make_manager(self.tmp)
+        path = mgr.ensure_binary()
+        stamp_path = f"{path}.sha256_verified"
+        self.assertTrue(os.path.isfile(stamp_path))
+        with patch("llama_server_binary.sha256_file", side_effect=AssertionError("should use stamp")):
+            self.assertTrue(mgr.cached_binary_is_valid())
+
     def test_corrupt_cache_triggers_redownload(self):
         # Pre-place a corrupt (wrong-hash) file at the destination.
         dest = os.path.join(self.tmp, "llama-server")

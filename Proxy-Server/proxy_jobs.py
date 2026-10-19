@@ -47,6 +47,8 @@ class Job:
     retries: int = 0
     stream: bool = False
     stream_queue: Optional[asyncio.Queue] = None  # only set for true (WS) streaming jobs
+    stream_done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    sentinel_tasks: Set[asyncio.Task] = field(default_factory=set)
     cancel_requested: bool = False             # True once we've asked the worker to abort this job
     # Time-to-first-token (ms) as measured by the inference worker and reported
     # back to the proxy. Stashed here the moment the worker's final frame
@@ -73,6 +75,13 @@ class Job:
     last_is_disconnected_check_at: Optional[float] = None
     last_is_disconnected_result: Optional[bool] = None
     last_client_write_at: Optional[float] = None
+
+    def cancel_sentinels(self) -> None:
+        """Cancel any in-flight background sentinel enqueue tasks for this job."""
+        for t in list(self.sentinel_tasks):
+            if not t.done():
+                t.cancel()
+        self.sentinel_tasks.clear()
 
     def diagnostic_snapshot(self) -> dict:
         """Everything the dashboard's per-worker detail dialog shows about
@@ -460,6 +469,8 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     _PING_DUE = object()
 
     job.stream_response_active = True
+    if job.liveness_task is not None and not job.liveness_task.done():
+        job.liveness_task.cancel()
 
     async def abandon(reason: str) -> None:
         if job.done_event.is_set():
@@ -475,14 +486,22 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
         job.error = RuntimeError(f"client disconnected: {reason}")
         job.done_event.set()
+        job.cancel_sentinels()
 
     try:
         while True:
-            wait_budget = max(0.01, ping_interval - (time.time() - last_ping_at))
             try:
-                item = await asyncio.wait_for(job.stream_queue.get(), timeout=wait_budget)
-            except asyncio.TimeoutError:
-                item = _PING_DUE
+                item = job.stream_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                if job.stream_done_event.is_set():
+                    break
+                wait_budget = max(0.01, ping_interval - (time.time() - last_ping_at))
+                try:
+                    item = await asyncio.wait_for(job.stream_queue.get(), timeout=wait_budget)
+                except asyncio.TimeoutError:
+                    if job.stream_done_event.is_set() and job.stream_queue.empty():
+                        break
+                    item = _PING_DUE
 
             if item is _PING_DUE:
                 if job.last_activity_at is not None:
@@ -630,7 +649,9 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                     pending_chunks = []
                     role_sent = True
                 yield f"data: {json.dumps(chunk)}\n\n"
-                job.last_client_write_at = time.time()
+                now = time.time()
+                job.last_client_write_at = now
+                last_ping_at = now
             except Exception:
                 had_fatal_write_error = True
                 await abandon("content write failed")
@@ -645,6 +666,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     finally:
         if job.liveness_task is not None and not job.liveness_task.done():
             job.liveness_task.cancel()
+        job.cancel_sentinels()
         if not exiting_via_generator_exit and not had_fatal_write_error:
             if not saw_content and not saw_tool_calls and not saw_reasoning:
                 # A backend completion that produced nothing is a failure, not a

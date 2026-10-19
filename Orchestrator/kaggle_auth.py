@@ -514,7 +514,16 @@ class KaggleService:
 
     def __init__(self, session_manager: Optional[KaggleSessionManager] = None):
         self._kaggle_env_lock = threading.Lock()
+        self._account_locks: Dict[str, threading.Lock] = {}
+        self._account_locks_guard = threading.Lock()
+        self._client_cache: Dict[str, tuple[str, Any]] = {}
         self.session_manager = session_manager
+
+    def _get_account_lock(self, username: str) -> threading.Lock:
+        with self._account_locks_guard:
+            if username not in self._account_locks:
+                self._account_locks[username] = threading.Lock()
+            return self._account_locks[username]
 
     @staticmethod
     def _parse_seconds(s: Any) -> int:
@@ -539,18 +548,24 @@ class KaggleService:
             logger.error(f"{context}: {e!r} (no .response attribute)")
 
     def _purge_kaggle_modules(self):
-        """Drops cached kaggle/kagglesdk modules so the next import is fresh."""
-        for name in list(sys.modules):
-            if name.startswith(self._KAGGLE_MODULE_PREFIXES):
-                del sys.modules[name]
+        """Drops cached kaggle/kagglesdk modules and cached API clients."""
+        with self._kaggle_env_lock:
+            self._client_cache.clear()
+            for name in list(sys.modules):
+                if name.startswith(self._KAGGLE_MODULE_PREFIXES):
+                    del sys.modules[name]
 
     @contextmanager
     def _authenticated_api(self, account: AccountState):
         """Yields a KaggleApi authenticated as `account`.
 
+        Uses account-specific API client instances with per-account concurrency locking
+        and bounded lock timeouts so that operations across different accounts never
+        block each other, and SDK module purging is removed from the hot path.
+
         Failure taxonomy (typed, never message-string based):
 
-        - missing account credentials / Kaggle rejects ``authenticate()``:
+        - missing account credentials / Kaggle rejects operation:
           :class:`KaggleAccountOperationError` (account-scoped);
         - the shared ``kaggle`` client cannot be imported/constructed:
           :class:`KaggleClientSetupError` (systemic, orchestrator-wide).
@@ -568,61 +583,52 @@ class KaggleService:
                 f"'KGAT_' -- may not be a valid new-style token."
             )
 
-        with self._kaggle_env_lock:
-            previous_token = os.environ.get("KAGGLE_API_TOKEN")
-            previous_username = os.environ.get("KAGGLE_USERNAME")
-            previous_key = os.environ.get("KAGGLE_KEY")
+        acc_lock = self._get_account_lock(account.username)
+        if not acc_lock.acquire(timeout=30.0):
+            raise KaggleAccountOperationError(
+                f"Operation timed out waiting for account lock for {account.username}",
+                account_id=account.username,
+            )
 
-            os.environ["KAGGLE_API_TOKEN"] = account.kaggle_api_token
-            os.environ.pop("KAGGLE_USERNAME", None)
-            os.environ.pop("KAGGLE_KEY", None)
-
-            self._purge_kaggle_modules()
-
-            try:
-                try:
-                    import kaggle  # noqa: F401
-                    from kaggle.api.kaggle_api_extended import KaggleApi
-                except Exception as e:
-                    # Import/availability of the shared client is systemic: every
-                    # account fails identically, so callers must not treat this
-                    # as a single account's problem.
-                    raise KaggleClientSetupError(
-                        f"Failed to import the Kaggle client library: {e}"
-                    ) from e
-
-                try:
-                    api = KaggleApi()
-                except Exception as e:
-                    raise KaggleClientSetupError(
-                        f"Failed to construct the Kaggle API client: {e}"
-                    ) from e
-
-                try:
-                    api.authenticate()
-                except Exception as e:
-                    self._log_http_error_detail(
-                        e, f"Kaggle authentication failed for account {account.username}"
-                    )
+        try:
+            cached = self._client_cache.get(account.username)
+            if cached is not None and cached[0] == account.kaggle_api_token:
+                api = cached[1]
+            else:
+                if not self._kaggle_env_lock.acquire(timeout=5.0):
                     raise KaggleAccountOperationError(
-                        f"Kaggle authentication failed for account "
-                        f"{account.username}: {e}",
+                        f"Timed out acquiring Kaggle setup lock for account {account.username}",
                         account_id=account.username,
-                    ) from e
+                    )
+                try:
+                    try:
+                        import kaggle  # noqa: F401
+                        from kaggle.api.kaggle_api_extended import KaggleApi
+                    except Exception as e:
+                        raise KaggleClientSetupError(
+                            f"Failed to import the Kaggle client library: {e}"
+                        ) from e
 
-                yield api
-            finally:
-                def _restore(var, previous):
-                    if previous is not None:
-                        os.environ[var] = previous
-                    else:
-                        os.environ.pop(var, None)
+                    try:
+                        api = KaggleApi()
+                    except Exception as e:
+                        raise KaggleClientSetupError(
+                            f"Failed to construct the Kaggle API client: {e}"
+                        ) from e
 
-                _restore("KAGGLE_API_TOKEN", previous_token)
-                _restore("KAGGLE_USERNAME", previous_username)
-                _restore("KAGGLE_KEY", previous_key)
+                    api.config_values = {
+                        api.CONFIG_NAME_TOKEN: account.kaggle_api_token,
+                        api.CONFIG_NAME_USER: account.username,
+                        api.CONFIG_NAME_AUTH_METHOD: "access_token",
+                    }
+                    api._authenticated = True
+                    self._client_cache[account.username] = (account.kaggle_api_token, api)
+                finally:
+                    self._kaggle_env_lock.release()
 
-                self._purge_kaggle_modules()
+            yield api
+        finally:
+            acc_lock.release()
 
     async def refresh_quota(
         self,

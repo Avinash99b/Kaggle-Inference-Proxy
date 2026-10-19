@@ -14,11 +14,16 @@ These run without a GPU, a real binary, or a network.
 """
 
 import asyncio
+import collections
 import hashlib
 import hmac
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -630,6 +635,170 @@ class TestReconnectBackoff(unittest.TestCase):
         # initial 2s then doubling (config: initial 2, max 60)
         self.assertEqual(sleeps[:3], [2, 4, 8])
         self.assertIsNone(client.current_ws)
+
+
+class TestPerformanceOptimizations(unittest.TestCase):
+    def test_log_rotation_handler_configured(self):
+        self.assertIsInstance(w._rotating_handler, RotatingFileHandler)
+        self.assertEqual(w._rotating_handler.maxBytes, 20 * 1024 * 1024)
+        self.assertEqual(w._rotating_handler.backupCount, 2)
+
+    def test_cached_model_bypasses_hf_download(self):
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp.write(b"dummy gguf content")
+            tmp_path = tmp.name
+
+        try:
+            cache_key = f"{w.MODELS.target_repo}/model.gguf"
+            w.MODELS.disk_cache.entries[cache_key] = {"path": tmp_path, "size": 18}
+            with patch("inferece_client.hf_hub_download", side_effect=AssertionError("should bypass HF")):
+                resolved = w.MODELS._download_hf_file("model.gguf")
+                self.assertEqual(resolved, tmp_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            w.MODELS.disk_cache.entries.pop(cache_key, None)
+
+    def test_nvml_zero_subprocess_query(self):
+        fake_nvml = MagicMock()
+        fake_nvml.available = True
+        fake_nvml.query_stats.return_value = [{
+            "index": 0, "total_mb": 16000, "used_mb": 2000, "free_mb": 14000,
+            "utilization_percent": 15, "gpu_name": "Tesla T4"
+        }]
+        with patch.object(w, "_NVML", fake_nvml), \
+             patch("inferece_client.subprocess.run", side_effect=AssertionError("should not fork subprocess")):
+            stats = w.query_gpu_memory()
+            self.assertEqual(len(stats), 1)
+            self.assertEqual(stats[0]["gpu_name"], "Tesla T4")
+            self.assertEqual(stats[0]["used_mb"], 2000)
+
+    def test_seen_job_ids_bounded_pruning(self):
+        client = w.ProxyClient(w.CONFIG, "test/model/model.gguf", "test/model", "model.gguf")
+        self.assertIsInstance(client.seen_job_ids, collections.OrderedDict)
+        for i in range(10005):
+            client._check_and_mark_duplicate(f"job-{i}")
+        self.assertLessEqual(len(client.seen_job_ids), 10000)
+        self.assertNotIn("job-0", client.seen_job_ids)
+        self.assertIn("job-10004", client.seen_job_ids)
+
+    def test_token_coalescing_preserves_output_and_reduces_framing(self):
+        client = w.ProxyClient(w.CONFIG, "test/model/model.gguf", "test/model", "model.gguf")
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        def multi_token_stream(payload, job_id, on_chunk):
+            # Emit 4 chunks in rapid succession
+            on_chunk("Hello ", None, None, None)
+            on_chunk("world", None, None, None)
+            on_chunk(" from", None, None, None)
+            on_chunk(" kaggle!", "stop", None, None)
+            return {"text": "Hello world from kaggle!", "finish_reason": "stop"}
+
+        with patch.object(w, "run_job_streaming", side_effect=multi_token_stream):
+            _run(client.process_stream_job(ws, "job-coalesce", {"kind": "chat", "stream": True}))
+
+        chunks = [m for m in ws.sent if m["type"] == "stream_chunk"]
+        # Total text preserved
+        self.assertEqual("".join(c["delta"] for c in chunks), "Hello world from kaggle!")
+        done = [m for m in ws.sent if m["type"] == "stream_done"][0]
+        # Token count matches total tokens
+        self.assertEqual(done["result"]["usage"]["completion_tokens"], 4)
+        # Verify chunks coalesced when queued together (<= 4 chunks)
+        self.assertLessEqual(len(chunks), 4)
+
+    def test_coalescing_never_mixes_reasoning_and_content_frames(self):
+        """Coalescing must never combine a reasoning delta and a content delta
+        into the same stream_chunk frame."""
+        client = w.ProxyClient(w.CONFIG, "test/model/model.gguf", "test/model", "model.gguf")
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        def reasoning_and_content_stream(payload, job_id, on_chunk):
+            # 2 reasoning deltas
+            on_chunk("", None, None, None, "think ")
+            on_chunk("", None, None, None, "deeply")
+            # 2 content deltas
+            on_chunk("The ", None, None, None)
+            on_chunk("answer", "stop", None, None)
+            return {"text": "The answer", "reasoning_content": "think deeply", "finish_reason": "stop"}
+
+        with patch.object(w, "run_job_streaming", side_effect=reasoning_and_content_stream):
+            _run(client.process_stream_job(ws, "job-mix", {"kind": "chat", "stream": True}))
+
+        chunks = [m for m in ws.sent if m["type"] == "stream_chunk"]
+        # Ensure no frame contains both delta and reasoning_content
+        for c in chunks:
+            if c.get("reasoning_content"):
+                self.assertEqual(c.get("delta"), "", "Reasoning frame must not carry content delta")
+            if c.get("delta"):
+                self.assertNotIn("reasoning_content", c, "Content frame must not carry reasoning_content")
+
+        reasoning = "".join(c.get("reasoning_content", "") for c in chunks)
+        content = "".join(c.get("delta", "") for c in chunks)
+        self.assertEqual(reasoning, "think deeply")
+        self.assertEqual(content, "The answer")
+
+        done = [m for m in ws.sent if m["type"] == "stream_done"][0]
+        self.assertEqual(done["result"]["usage"]["completion_tokens"], 2)
+
+    def test_backpressure_throttles_when_queue_is_full(self):
+        """When the egress queue reaches capacity (>= 64), on_chunk must throttle
+        the producer thread until the queue is drained."""
+        client = w.ProxyClient(w.CONFIG, "test/model/model.gguf", "test/model", "model.gguf")
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        throttled = {"paused": False}
+
+        def fast_producer(payload, job_id, on_chunk):
+            # Slow down websocket sending by sleeping during send
+            orig_send = ws.send
+            async def slow_send(msg):
+                await asyncio.sleep(0.01)
+                return await orig_send(msg)
+            ws.send = slow_send
+
+            # Produce 80 tokens rapidly; once queue hits 64, backpressure must activate
+            for i in range(80):
+                on_chunk(f"t{i}", None, None, None)
+            on_chunk("", "stop", None, None)
+            return {"text": "done", "finish_reason": "stop"}
+
+        orig_sleep = time.sleep
+        def tracked_sleep(dur):
+            throttled["paused"] = True
+            orig_sleep(dur)
+
+        with patch.object(w, "run_job_streaming", side_effect=fast_producer), \
+             patch("inferece_client.time.sleep", side_effect=tracked_sleep):
+            _run(client.process_stream_job(ws, "job-bp", {"kind": "chat", "stream": True}))
+
+        self.assertTrue(throttled["paused"], "Backpressure sleep must be triggered when queue backs up")
+        done = [m for m in ws.sent if m["type"] == "stream_done"][0]
+        self.assertEqual(done["result"]["usage"]["completion_tokens"], 80)
+
+    def test_watchdog_detects_stall(self):
+        cfg = json.loads(json.dumps(w.CONFIG))
+        cfg["transport"]["stream_token_stall_timeout_seconds"] = 0.05
+        client = w.ProxyClient(cfg, "test/model/model.gguf", "test/model", "model.gguf")
+        ws = _FakeWS()
+        client._send_lock = asyncio.Lock()
+        client.current_ws = ws
+
+        def stalled_stream(payload, job_id, on_chunk):
+            time.sleep(0.3)  # Exceeds 0.05s stall timeout
+            return {"text": ""}
+
+        with patch.object(w, "run_job_streaming", side_effect=stalled_stream):
+            _run(client.process_stream_job(ws, "job-stall", {"kind": "chat", "stream": True}))
+
+        errors = [m for m in ws.sent if m["type"] == "error"]
+        self.assertTrue(errors, "Stalled job should emit an error frame")
+        self.assertIn("job stalled", errors[0]["error"])
 
 
 if __name__ == "__main__":

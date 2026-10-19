@@ -338,6 +338,19 @@ class TestReadiness(unittest.TestCase):
             self.assertFalse(sup._backend_ready())
             get.assert_not_called()
 
+    def test_http_get_uses_pooled_session_and_stop_closes_it(self):
+        sup = _sup()
+        sup.port = 8080
+        fake_session = MagicMock()
+        with patch("llama_server_supervisor.requests.Session", return_value=fake_session):
+            sup._http_get("/health")
+            sup._http_get("/v1/models")
+            self.assertIs(sup._session, fake_session)
+            self.assertEqual(fake_session.get.call_count, 2)
+            sup.stop()
+            fake_session.close.assert_called_once()
+            self.assertIsNone(sup._session)
+
     def test_crash_during_startup_classified(self):
         sup = _sup(startup_timeout=2.0)
         sup.port = 8080

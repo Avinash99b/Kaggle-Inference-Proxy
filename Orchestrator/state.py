@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 import threading
 import time
+import uuid
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -254,6 +256,33 @@ class RedisStore:
             ttl=ttl if ttl is not None else DEPLOYMENT_REDIS_TTL_SECONDS,
         )
 
+    def save_deployments_batch(
+        self, deployments: Dict[str, dict], ttl: Optional[int] = None
+    ) -> bool:
+        """Saves multiple deployments to Redis using pipelining in a single round-trip."""
+        if self._client is None or self._disabled:
+            return False
+        effective_ttl = ttl if ttl is not None else DEPLOYMENT_REDIS_TTL_SECONDS
+        try:
+            if hasattr(self._client, "pipeline"):
+                pipe = self._client.pipeline(transaction=False)
+                for dep_id, deployment in deployments.items():
+                    key = self.deployment_key(dep_id)
+                    val = json.dumps(deployment, default=_json_safe_default)
+                    if effective_ttl:
+                        pipe.set(key, val, ex=effective_ttl)
+                    else:
+                        pipe.set(key, val)
+                pipe.execute()
+                return True
+            else:
+                for dep_id, deployment in deployments.items():
+                    self.save_deployment(dep_id, deployment, ttl=effective_ttl)
+                return True
+        except Exception as e:
+            logger.warning(f"RedisStore: save_deployments_batch failed: {e}")
+            return False
+
     def load_deployment(self, deployment_id: str) -> Optional[dict]:
         return self.get_json(self.deployment_key(deployment_id))
 
@@ -261,24 +290,40 @@ class RedisStore:
         return self.delete(self.deployment_key(deployment_id))
 
     def load_all_deployments(self) -> Dict[str, dict]:
-        """Load all deployments from Redis by scanning the prefix."""
-        if self._client is None:
+        """Load all deployments from Redis using scan_iter and mget batch fetching."""
+        if self._client is None or self._disabled:
             return {}
         try:
             prefix = f"{DEPLOYMENT_REDIS_KEY_PREFIX}:*"
-            keys = self._client.keys(prefix)
+            if hasattr(self._client, "scan_iter"):
+                keys = list(self._client.scan_iter(match=prefix, count=100))
+            else:
+                keys = self._client.keys(prefix)
             if not keys:
                 return {}
             deployments = {}
-            for key in keys:
-                raw = self._client.get(key)
-                if raw:
-                    try:
-                        dep_data = json.loads(raw)
-                        dep_id = dep_data.get("deployment_id") or key.split(":")[-1]
-                        deployments[dep_id] = dep_data
-                    except Exception:
-                        pass
+            if hasattr(self._client, "mget"):
+                raw_list = self._client.mget(keys)
+                for key, raw in zip(keys, raw_list):
+                    if raw:
+                        try:
+                            key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                            dep_data = json.loads(raw)
+                            dep_id = dep_data.get("deployment_id") or key_str.split(":")[-1]
+                            deployments[dep_id] = dep_data
+                        except Exception:
+                            pass
+            else:
+                for key in keys:
+                    raw = self._client.get(key)
+                    if raw:
+                        try:
+                            key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+                            dep_data = json.loads(raw)
+                            dep_id = dep_data.get("deployment_id") or key_str.split(":")[-1]
+                            deployments[dep_id] = dep_data
+                        except Exception:
+                            pass
             return deployments
         except Exception as e:
             logger.warning(f"RedisStore: load_all_deployments failed: {e}")
@@ -299,6 +344,8 @@ class StateManager:
 
     def __init__(self, state_file: str = STATE_FILE):
         self.state_file = Path(state_file)
+        self._save_lock = threading.Lock()
+        self._last_written_revision: int = 0
 
     def load(self) -> Tuple[Dict[str, AccountState], Dict[str, DeploymentState], dict]:
         """Loads state; quota fields are always reset, never trusted from disk."""
@@ -377,30 +424,79 @@ class StateManager:
         self,
         accounts: Dict[str, AccountState],
         deployments: Dict[str, DeploymentState],
-        settings: Optional[dict] = None
-    ) -> None:
-        """Save state to file."""
+        settings: Optional[dict] = None,
+        indent: Optional[int] = None,
+        revision: Optional[int] = None,
+    ) -> bool:
+        """Save state to file atomically without indent serialization overhead."""
+        accounts_data = {}
+        for account_id, account in accounts.items():
+            account_dict = asdict(account)
+            if account.deployment:
+                account_dict["deployment"] = asdict(account.deployment)
+            accounts_data[account_id] = account_dict
+
+        deployments_data = {
+            dep_id: asdict(deployment)
+            for dep_id, deployment in deployments.items()
+        }
+        return self.save_data(accounts_data, deployments_data, settings=settings, indent=indent, revision=revision)
+
+    def save_data(
+        self,
+        accounts_data: Dict[str, dict],
+        deployments_data: Dict[str, dict],
+        settings: Optional[dict] = None,
+        indent: Optional[int] = None,
+        revision: Optional[int] = None,
+    ) -> bool:
+        """Saves pre-serialized data dictionaries to disk atomically with unique temp files.
+
+        Guards against out-of-order overwrites: drops any write whose revision is older
+        than the most recent revision written to disk.
+        """
         try:
-            data = {
-                "last_updated": time.time(),
-                "accounts": {},
-                "deployments": {},
-                "settings": settings or {},
-            }
+            with self._save_lock:
+                if revision is not None and revision < self._last_written_revision:
+                    logger.debug(
+                        f"Dropping stale state save (rev {revision} < last written {self._last_written_revision})"
+                    )
+                    return False
 
-            for account_id, account in accounts.items():
-                account_dict = asdict(account)
-                if account.deployment:
-                    account_dict["deployment"] = asdict(account.deployment)
-                data["accounts"][account_id] = account_dict
+                data = {
+                    "last_updated": time.time(),
+                    "revision": revision,
+                    "accounts": accounts_data,
+                    "deployments": deployments_data,
+                    "settings": settings or {},
+                }
 
-            for dep_id, deployment in deployments.items():
-                data["deployments"][dep_id] = asdict(deployment)
+                state_path = str(self.state_file)
+                state_dir = os.path.dirname(os.path.abspath(state_path))
+                os.makedirs(state_dir, exist_ok=True)
+                temp_file = os.path.join(state_dir, f".state_{uuid.uuid4().hex}.tmp")
+                try:
+                    with open(temp_file, 'w') as f:
+                        if indent is not None:
+                            json.dump(data, f, indent=indent, default=_json_safe_default)
+                        else:
+                            json.dump(data, f, separators=(',', ':'), default=_json_safe_default)
+                    os.replace(temp_file, state_path)
+                    if revision is not None:
+                        self._last_written_revision = max(self._last_written_revision, revision)
+                    else:
+                        self._last_written_revision += 1
+                except Exception:
+                    if os.path.exists(temp_file):
+                        try:
+                            os.remove(temp_file)
+                        except OSError:
+                            pass
+                    raise
 
-            with open(self.state_file, 'w') as f:
-                json.dump(data, f, indent=2, default=_json_safe_default)
-
-            logger.debug(f"State saved to {self.state_file}")
+            logger.debug(f"State saved to {self.state_file} (rev {revision})")
+            return True
 
         except Exception as e:
             logger.error(f"Failed to save state: {e}")
+            return False

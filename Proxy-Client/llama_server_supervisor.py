@@ -226,6 +226,7 @@ class LlamaServerSupervisor:
         self._stop_requested = False
 
         self._base_url: Optional[str] = None
+        self._session: Optional[Any] = None
 
     # -- argv --------------------------------------------------------------
     # Flags whose value is supplied by a structured supervisor field. For
@@ -476,7 +477,9 @@ class LlamaServerSupervisor:
     def _http_get(self, path: str, timeout: float = 2.0):
         if requests is None:
             raise LlamaServerError("requests is not available")
-        return requests.get(f"{self.base_url()}{path}", timeout=timeout)
+        if self._session is None:
+            self._session = requests.Session()
+        return self._session.get(f"{self.base_url()}{path}", timeout=timeout)
 
     def _backend_ready(self) -> bool:
         """Process alive AND /health (or root) answers AND /v1/models lists a model."""
@@ -579,23 +582,29 @@ class LlamaServerSupervisor:
     def stop(self) -> None:
         """Terminate the process group, escalating to SIGKILL. Idempotent."""
         self._stop_requested = True
-        proc = self.proc
-        if proc is None:
-            return
-        if proc.poll() is None:
-            logger.info("Stopping llama-server (pid=%s)", proc.pid)
-            self._signal_group(signal.SIGTERM)
-            try:
-                proc.wait(timeout=self.stop_timeout)
-            except subprocess.TimeoutExpired:
-                logger.warning("llama-server did not exit after SIGTERM; sending SIGKILL")
-                self._signal_group(signal.SIGKILL)
+        try:
+            proc = self.proc
+            if proc is not None and proc.poll() is None:
+                logger.info("Stopping llama-server (pid=%s)", proc.pid)
+                self._signal_group(signal.SIGTERM)
                 try:
                     proc.wait(timeout=self.stop_timeout)
                 except subprocess.TimeoutExpired:
-                    logger.error("llama-server pid=%s still alive after SIGKILL", proc.pid)
-        self._reap_proc()
-        self.port = None
+                    logger.warning("llama-server did not exit after SIGTERM; sending SIGKILL")
+                    self._signal_group(signal.SIGKILL)
+                    try:
+                        proc.wait(timeout=self.stop_timeout)
+                    except subprocess.TimeoutExpired:
+                        logger.error("llama-server pid=%s still alive after SIGKILL", proc.pid)
+            self._reap_proc()
+            self.port = None
+        finally:
+            if self._session is not None:
+                try:
+                    self._session.close()
+                except Exception:
+                    pass
+                self._session = None
 
     def restart(self, **overrides) -> None:
         """Stop the current backend and start a fresh one.

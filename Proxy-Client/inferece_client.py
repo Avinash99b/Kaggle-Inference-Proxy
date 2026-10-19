@@ -31,11 +31,14 @@ not download models or start a server. All that happens under ``main()`` /
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
+import ctypes
 import hashlib
 import hmac
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import signal
 import subprocess
@@ -228,13 +231,20 @@ if CONFIG["model_cache_dir"] != _DEFAULT_MODEL_CACHE_DIR:
     _hf_constants.HF_HUB_CACHE = _hf_cache
     _hf_constants.HUGGINGFACE_HUB_CACHE = _hf_cache
 
+_log_file = CONFIG["logging"].get("file", "/tmp/inference_server.log")
+_log_max_bytes = int(CONFIG["logging"].get("max_bytes", 20 * 1024 * 1024))
+_log_backup_count = int(CONFIG["logging"].get("backup_count", 2))
+_rotating_handler = RotatingFileHandler(
+    _log_file, maxBytes=_log_max_bytes, backupCount=_log_backup_count)
+
 logging.basicConfig(
     level=getattr(logging, CONFIG["logging"].get("level", "INFO").upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(),
-              logging.FileHandler(CONFIG["logging"].get("file", "/tmp/inference_server.log"))],
+    handlers=[logging.StreamHandler(), _rotating_handler],
 )
 logger = logging.getLogger("worker")
+if _rotating_handler not in logger.handlers and _rotating_handler not in logging.getLogger().handlers:
+    logger.addHandler(_rotating_handler)
 
 os.makedirs(CONFIG["model_cache_dir"], exist_ok=True)
 
@@ -247,7 +257,136 @@ logger.info("Starting inference worker '%s' -> proxy %s (model: %s, mmproj: %s)"
 # --------------------------------------------------------------------------- #
 
 
+class _NVMLMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+class _NVMLUtilization(ctypes.Structure):
+    _fields_ = [
+        ("gpu", ctypes.c_uint),
+        ("memory", ctypes.c_uint),
+    ]
+
+
+class _NVMLTracker:
+    """Zero-fork NVML C-FFI monitor for dynamic GPU memory and utilization.
+
+    Avoids subprocess.run(['nvidia-smi', ...]) forks on the heartbeat loop,
+    eliminating driver lock contention and inter-token latency spikes.
+    """
+
+    def __init__(self):
+        self.available = False
+        self.device_count = 0
+        self._lib = None
+        self._handles = []
+        self._static_info = []
+        self._init_nvml()
+
+    def _init_nvml(self) -> None:
+        try:
+            for lib_name in ("libnvidia-ml.so.1", "libnvidia-ml.so"):
+                try:
+                    self._lib = ctypes.CDLL(lib_name)
+                    break
+                except Exception:
+                    continue
+            if self._lib is None:
+                return
+
+            init_fn = getattr(self._lib, "nvmlInit_v2", getattr(self._lib, "nvmlInit", None))
+            if init_fn is None or init_fn() != 0:
+                return
+
+            count = ctypes.c_uint()
+            count_fn = getattr(self._lib, "nvmlDeviceGetCount_v2",
+                               getattr(self._lib, "nvmlDeviceGetCount", None))
+            if count_fn is None or count_fn(ctypes.byref(count)) != 0:
+                return
+
+            self.device_count = count.value
+            get_handle = getattr(self._lib, "nvmlDeviceGetHandleByIndex_v2",
+                                 getattr(self._lib, "nvmlDeviceGetHandleByIndex", None))
+            get_name = getattr(self._lib, "nvmlDeviceGetName", None)
+            get_mem = getattr(self._lib, "nvmlDeviceGetMemoryInfo", None)
+
+            if not (get_handle and get_mem):
+                return
+
+            for i in range(self.device_count):
+                h = ctypes.c_void_p()
+                if get_handle(i, ctypes.byref(h)) != 0:
+                    return
+                self._handles.append(h)
+
+                gpu_name = f"GPU {i}"
+                if get_name:
+                    buf = ctypes.create_string_buffer(96)
+                    if get_name(h, buf, 96) == 0:
+                        gpu_name = buf.value.decode("utf-8", "replace").strip()
+
+                total_mb = 0
+                mem = _NVMLMemory()
+                if get_mem(h, ctypes.byref(mem)) == 0:
+                    total_mb = int(mem.total // (1024 * 1024))
+
+                self._static_info.append({"index": i, "gpu_name": gpu_name, "total_mb": total_mb})
+
+            self.available = True
+        except Exception as e:
+            logger.debug("NVML initialization failed: %s", e)
+            self.available = False
+
+    def query_stats(self) -> list:
+        if not self.available:
+            return []
+        try:
+            stats = []
+            get_mem = getattr(self._lib, "nvmlDeviceGetMemoryInfo", None)
+            get_util = getattr(self._lib, "nvmlDeviceGetUtilizationRates", None)
+
+            for i, h in enumerate(self._handles):
+                static = self._static_info[i]
+                mem = _NVMLMemory()
+                used_mb = 0
+                free_mb = 0
+                total_mb = static["total_mb"]
+                if get_mem and get_mem(h, ctypes.byref(mem)) == 0:
+                    used_mb = int(mem.used // (1024 * 1024))
+                    free_mb = int(mem.free // (1024 * 1024))
+                    if not total_mb:
+                        total_mb = int(mem.total // (1024 * 1024))
+
+                util_percent = 0
+                if get_util:
+                    util = _NVMLUtilization()
+                    if get_util(h, ctypes.byref(util)) == 0:
+                        util_percent = int(util.gpu)
+
+                stats.append({
+                    "index": i,
+                    "total_mb": total_mb,
+                    "used_mb": used_mb,
+                    "free_mb": free_mb,
+                    "utilization_percent": util_percent,
+                    "gpu_name": static["gpu_name"],
+                })
+            return stats
+        except Exception as e:
+            logger.debug("NVML query failed: %s", e)
+            return []
+
+
+_NVML = _NVMLTracker()
+
+
 def detect_gpus() -> int:
+    if _NVML is not None and _NVML.available:
+        return _NVML.device_count
     try:
         out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10)
         if out.returncode == 0:
@@ -264,6 +403,10 @@ logger.info("Detected %d GPU(s).", GPU_COUNT)
 
 
 def query_gpu_memory() -> list:
+    if _NVML is not None and _NVML.available:
+        stats = _NVML.query_stats()
+        if stats:
+            return stats
     try:
         out = subprocess.run(
             ["nvidia-smi",
@@ -421,17 +564,24 @@ class ModelManager:
 
         already_cached = cache_key in self.disk_cache.entries and \
             os.path.exists(self.disk_cache.entries[cache_key]["path"])
-        if not already_cached:
-            disk_cfg = self.config.get("disk_management", {})
-            if disk_cfg.get("enabled", True):
-                remote_size = self._remote_file_size(repo, filename, token)
-                if remote_size:
-                    if not self.disk_cache.ensure_space_for(remote_size):
-                        raise RuntimeError(
-                            f"Not enough disk space to download {desc} '{repo}/{filename}'.")
-                else:
-                    logger.info("Proceeding without a pre-download space check for %s '%s/%s'.",
-                                desc, repo, filename)
+        if already_cached:
+            cached_path = self.disk_cache.entries[cache_key]["path"]
+            if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+                logger.info("%s '%s' already cached at %s, bypassing remote check.",
+                            desc.capitalize(), filename, cached_path)
+                self.disk_cache.touch(cache_key, cached_path, os.path.getsize(cached_path))
+                return cached_path
+
+        disk_cfg = self.config.get("disk_management", {})
+        if disk_cfg.get("enabled", True):
+            remote_size = self._remote_file_size(repo, filename, token)
+            if remote_size:
+                if not self.disk_cache.ensure_space_for(remote_size):
+                    raise RuntimeError(
+                        f"Not enough disk space to download {desc} '{repo}/{filename}'.")
+            else:
+                logger.info("Proceeding without a pre-download space check for %s '%s/%s'.",
+                            desc, repo, filename)
 
         last_err = None
         for attempt in range(1, max_retries + 1):
@@ -805,6 +955,9 @@ def run_job_streaming(payload: dict, job_id: str, on_chunk) -> dict:
 # Step 7: transport -- outbound WebSocket
 # --------------------------------------------------------------------------- #
 
+_STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="inference_stream")
+
 
 class ProxyClient:
     def __init__(self, config: dict, target_model_id: str, target_repo: str,
@@ -819,7 +972,7 @@ class ProxyClient:
             "https://", "wss://") + config["transport"]["ws_path"]
         self.worker_id = config["worker_id"]
         self.secret = config["worker_shared_secret"]
-        self.seen_job_ids: dict = {}
+        self.seen_job_ids = collections.OrderedDict()
         self.ws_failures = 0
         # The event loop is resolved lazily from the running loop when
         # coroutines execute; constructing ProxyClient must not require an
@@ -898,9 +1051,8 @@ class ProxyClient:
             logger.info("Duplicate delivery of job %s ignored.", job_id)
             return True
         self.seen_job_ids[job_id] = True
-        if len(self.seen_job_ids) > 10000:
-            for k in list(self.seen_job_ids.keys())[:-2000]:
-                del self.seen_job_ids[k]
+        while len(self.seen_job_ids) > 10000:
+            self.seen_job_ids.popitem(last=False)
         return False
 
     async def process_job(self, job_id: str, payload: dict) -> dict:
@@ -926,9 +1078,40 @@ class ProxyClient:
         loop = self.loop
         stall_timeout = self.config["transport"].get("stream_token_stall_timeout_seconds", 300)
 
+        chunk_buffer = collections.deque()
+        buffer_lock = threading.Lock()
+        flush_scheduled = False
+        stop_watchdog = asyncio.Event()
+
+        def _flush_buffer() -> None:
+            nonlocal flush_scheduled
+            with buffer_lock:
+                items = list(chunk_buffer)
+                chunk_buffer.clear()
+                flush_scheduled = False
+            for it in items:
+                queue.put_nowait(it)
+
+        def _schedule_flush() -> None:
+            nonlocal flush_scheduled
+            if not flush_scheduled:
+                flush_scheduled = True
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(_flush_buffer)
+                    except RuntimeError:
+                        flush_scheduled = False
+
         def on_chunk(delta: Optional[str], finish_reason: Optional[str],
                      tool_calls: Optional[list], usage: Optional[dict],
                      reasoning: Optional[str] = None) -> None:
+            # Real backpressure: if total pending items (queue + buffer) back up,
+            # throttle the worker thread to pause reading from llama-server.
+            while (queue.qsize() + len(chunk_buffer)) >= 64:
+                if loop.is_closed() or stop_watchdog.is_set():
+                    break
+                time.sleep(0.005)
+
             item = {"delta": delta or "", "finish_reason": finish_reason}
             if tool_calls is not None:
                 item["tool_calls"] = tool_calls
@@ -936,13 +1119,17 @@ class ProxyClient:
                 item["usage"] = usage
             if reasoning:
                 item["reasoning_content"] = reasoning
-            loop.call_soon_threadsafe(queue.put_nowait, item)
+
+            with buffer_lock:
+                chunk_buffer.append(item)
+                _schedule_flush()
 
         def worker_thread() -> None:
             try:
                 final_result = run_job_streaming(payload, job_id, on_chunk)
-                loop.call_soon_threadsafe(
-                    queue.put_nowait, {"__done__": True, "final_result": final_result})
+                with buffer_lock:
+                    chunk_buffer.append({"__done__": True, "final_result": final_result})
+                    _schedule_flush()
             except Exception as e:
                 if _is_cancellation_error(e):
                     # Cancelling closes the socket underneath the reader, so it
@@ -953,24 +1140,45 @@ class ProxyClient:
                 else:
                     logger.error("Streaming inference error for job %s: %s\n%s",
                                  job_id, e, traceback.format_exc())
-                loop.call_soon_threadsafe(
-                    queue.put_nowait, {"__error__": _coerce_worker_error(e)})
+                with buffer_lock:
+                    chunk_buffer.append({"__error__": _coerce_worker_error(e)})
+                    _schedule_flush()
 
-        threading.Thread(target=worker_thread, daemon=True).start()
+        _STREAM_EXECUTOR.submit(worker_thread)
 
-        completion_tokens = 0
-        try:
-            while True:
+        last_activity = time.monotonic()
+
+        async def watchdog():
+            check_interval = max(0.01, min(1.0, stall_timeout / 4.0)) if stall_timeout > 0 else 1.0
+            while not stop_watchdog.is_set():
                 try:
-                    item = await asyncio.wait_for(queue.get(), timeout=stall_timeout)
-                except asyncio.TimeoutError:
+                    await asyncio.sleep(check_interval)
+                except asyncio.CancelledError:
+                    break
+                if stop_watchdog.is_set():
+                    break
+                if time.monotonic() - last_activity > stall_timeout:
                     logger.warning("Streaming job %s produced no output for %ss; treating as stalled.",
                                    job_id, stall_timeout)
                     await self._cancel_active()
-                    await self._ws_send(ws, {
-                        "type": "error", "job_id": job_id,
-                        "error": f"inference_error: no output for {stall_timeout}s, job stalled"})
-                    return
+                    queue.put_nowait({
+                        "__error__": f"inference_error: no output for {stall_timeout}s, job stalled"
+                    })
+                    break
+
+        watchdog_task = asyncio.create_task(watchdog())
+
+        completion_tokens = 0
+        pending_item = None
+        try:
+            while True:
+                if pending_item is not None:
+                    item = pending_item
+                    pending_item = None
+                else:
+                    item = await queue.get()
+                last_activity = time.monotonic()
+
                 if item.get("__done__"):
                     final_result = item.get("final_result") or {}
                     done_result: Dict[str, Any] = {"usage": final_result.get(
@@ -992,30 +1200,89 @@ class ProxyClient:
                     await self._ws_send(ws, {"type": "stream_done", "job_id": job_id,
                                              "result": done_result})
                     return
+
                 if "__error__" in item:
                     await self._ws_send(ws, {"type": "error", "job_id": job_id,
                                              "error": item["__error__"]})
                     return
-                has_delta = bool(item.get("delta"))
-                has_tool_calls = "tool_calls" in item
-                has_finish_reason = bool(item.get("finish_reason"))
-                has_reasoning = bool(item.get("reasoning_content"))
-                has_usage = item.get("usage") is not None
-                if has_delta:
-                    completion_tokens += 1
+
+                is_content = bool(item.get("delta")) and not bool(item.get("reasoning_content"))
+                is_reasoning = bool(item.get("reasoning_content")) and not bool(item.get("delta"))
+
+                deltas = [item.get("delta", "")]
+                reasonings = [item["reasoning_content"]] if "reasoning_content" in item else []
+                tool_calls = item.get("tool_calls")
+                finish_reason = item.get("finish_reason")
+                usage = item.get("usage")
+                chunk_tokens = 1 if item.get("delta") else 0
+
+                # Coalesce additional pending chunk items from the queue if safe:
+                # strictly coalesce content-with-content or reasoning-with-reasoning,
+                # never mixing content and reasoning in a single frame.
+                can_coalesce = (is_content or is_reasoning) and finish_reason is None and tool_calls is None and usage is None
+                while can_coalesce and not queue.empty():
+                    try:
+                        next_item = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if (next_item.get("__done__")
+                            or "__error__" in next_item
+                            or next_item.get("tool_calls") is not None
+                            or next_item.get("usage") is not None):
+                        pending_item = next_item
+                        break
+
+                    next_is_content = bool(next_item.get("delta")) and not bool(next_item.get("reasoning_content"))
+                    next_is_reasoning = bool(next_item.get("reasoning_content")) and not bool(next_item.get("delta"))
+
+                    # Stop coalescing when the next queued item switches between reasoning and content
+                    if is_content and not next_is_content:
+                        pending_item = next_item
+                        break
+                    if is_reasoning and not next_is_reasoning:
+                        pending_item = next_item
+                        break
+
+                    if next_is_content:
+                        deltas.append(next_item["delta"])
+                        chunk_tokens += 1
+                    elif next_is_reasoning:
+                        reasonings.append(next_item["reasoning_content"])
+
+                    if next_item.get("finish_reason"):
+                        finish_reason = next_item["finish_reason"]
+                        break
+
+                completion_tokens += chunk_tokens
+                combined_delta = "".join(deltas)
+                combined_reasoning = "".join(reasonings) if reasonings else None
+
+                has_delta = bool(combined_delta)
+                has_tool_calls = tool_calls is not None
+                has_finish_reason = bool(finish_reason)
+                has_reasoning = combined_reasoning is not None
+                has_usage = usage is not None
+
                 if has_delta or has_tool_calls or has_finish_reason or has_reasoning or has_usage:
                     chunk = {"type": "stream_chunk", "job_id": job_id,
-                             "delta": item.get("delta", ""),
-                             "finish_reason": item.get("finish_reason")}
+                             "delta": combined_delta,
+                             "finish_reason": finish_reason}
                     if has_tool_calls:
-                        chunk["tool_calls"] = item["tool_calls"]
+                        chunk["tool_calls"] = tool_calls
                     if has_reasoning:
-                        chunk["reasoning_content"] = item["reasoning_content"]
+                        chunk["reasoning_content"] = combined_reasoning
                     if has_usage:
-                        chunk["usage"] = item["usage"]
+                        chunk["usage"] = usage
                     await self._ws_send(ws, chunk)
         except Exception as e:
             logger.warning("Lost connection while streaming job %s: %s", job_id, e)
+        finally:
+            stop_watchdog.set()
+            watchdog_task.cancel()
+            try:
+                await watchdog_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     async def _cancel_active(self) -> None:
         await self.loop.run_in_executor(None, BACKEND.cancel)

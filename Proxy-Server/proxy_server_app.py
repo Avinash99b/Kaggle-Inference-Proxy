@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from proxy_api import create_router
 from proxy_config import CONFIG, logger
-from proxy_workers import REGISTRY, WorkerRegistry
+from proxy_workers import REGISTRY, WorkerRegistry, push_stream_sentinel
 
 
 async def watchdog_loop(registry: Optional[WorkerRegistry] = None):
@@ -52,14 +52,18 @@ async def watchdog_loop(registry: Optional[WorkerRegistry] = None):
                                 "job directly instead of waiting on it.",
                                 job.id, worker.worker_id, stale_for, stale_for)
                             if job.stream_queue is not None:
-                                await job.stream_queue.put(
-                                    {"error": "stream generator stalled (no activity)"})
-                                await job.stream_queue.put(None)
+                                job.stream_done_event.set()
+                                push_stream_sentinel(
+                                    job.stream_queue,
+                                    {"error": "stream generator stalled (no activity)"},
+                                    job=job)
+                                push_stream_sentinel(job.stream_queue, None, job=job)
                             try:
                                 job.error = RuntimeError("stream generator stalled: no ping or "
                                                  "token activity for "
                                                  f"{stale_for:.0f}s")
                                 job.done_event.set()
+                                job.cancel_sentinels()
                             except asyncio.InvalidStateError:
                                 pass
                             worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
@@ -67,10 +71,12 @@ async def watchdog_loop(registry: Optional[WorkerRegistry] = None):
                                 worker, job, "stalled stream generator")
                 elif (now - job.created_at) > job.timeout:
                     if job.stream_queue is not None:
-                        await job.stream_queue.put({"error": "timed out waiting in queue"})
-                        await job.stream_queue.put(None)
+                        job.stream_done_event.set()
+                        push_stream_sentinel(job.stream_queue, {"error": "timed out waiting in queue"}, job=job)
+                        push_stream_sentinel(job.stream_queue, None, job=job)
                     job.error = RuntimeError("timed out waiting in queue")
                     job.done_event.set()
+                    job.cancel_sentinels()
                     worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
                     await reg.cancel_job_on_worker(worker, job, "timed out waiting in queue")
 

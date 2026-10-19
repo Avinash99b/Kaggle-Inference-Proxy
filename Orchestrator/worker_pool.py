@@ -140,14 +140,21 @@ class AccountDeploymentError(HTTPException):
     """A deployment failure scoped to a single Kaggle account.
 
     Raised when an account-specific Kaggle operation (e.g. ``kernels_push``)
-    fails. It deliberately subclasses :class:`HTTPException` with status 500 so
-    the single-deployment route keeps returning a 500 to its caller, while the
-    bulk runner can distinguish it from a genuinely orchestrator-wide fault and
-    keep deploying on the remaining accounts.
+    fails. It deliberately subclasses :class:`HTTPException` with status 500 (or
+    503 when lock acquisition timed out) so the single-deployment route reports
+    the failure accurately, while the bulk runner can distinguish it from a
+    genuinely orchestrator-wide fault and keep deploying on remaining accounts.
     """
 
-    def __init__(self, detail: str, *, account_id: Optional[str] = None):
-        super().__init__(status_code=500, detail=detail)
+    def __init__(
+        self,
+        detail: str,
+        *,
+        account_id: Optional[str] = None,
+        status_code: int = 500,
+        headers: Optional[dict] = None,
+    ):
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
         self.account_id = account_id
 
 
@@ -203,13 +210,19 @@ class WebSocketManager:
 
     async def broadcast(self, message: dict):
         """Broadcast message to all connected clients."""
+        if not self.clients:
+            return
+        payload = json.dumps(message, default=str)
         disconnected = set()
-        for client in self.clients:
+
+        async def _send(client: WebSocket):
             try:
-                await client.send_json(message)
+                await client.send_text(payload)
             except Exception as e:
                 logger.warning(f"Failed to send to client: {e}")
                 disconnected.add(client)
+
+        await asyncio.gather(*[_send(c) for c in list(self.clients)], return_exceptions=True)
         for client in disconnected:
             self.clients.discard(client)
 
@@ -223,6 +236,10 @@ class Orchestrator:
         self.account_repo: AccountRepository = AccountRepository()
         self.accounts: Dict[str, AccountState] = {}
         self.deployments: Dict[str, DeploymentState] = {}
+        self._account_deployments: Dict[str, Set[str]] = {}
+        self._dirty: bool = True
+        self._state_revision: int = 0
+        self.http_client: Optional[Any] = None
         self.websocket = WebSocketManager()
         self.state = StateManager()
         self.sessions = KaggleSessionManager()
@@ -258,6 +275,36 @@ class Orchestrator:
             self._capacity_lock = asyncio.Lock()
         return self._capacity_lock
 
+    def _index_deployment(self, deployment: DeploymentState):
+        dep_account = getattr(deployment, "account_id", None) or getattr(deployment, "username", None)
+        if dep_account:
+            if not hasattr(self, "_account_deployments"):
+                self._account_deployments = {}
+            self._account_deployments.setdefault(dep_account, set()).add(deployment.deployment_id)
+
+    def _unindex_deployment(self, deployment_id: str, account_id: Optional[str] = None):
+        if not hasattr(self, "_account_deployments"):
+            return
+        if account_id and account_id in self._account_deployments:
+            self._account_deployments[account_id].discard(deployment_id)
+            if not self._account_deployments[account_id] and account_id not in self.accounts:
+                self._account_deployments.pop(account_id, None)
+        else:
+            to_clean = []
+            for acc, s in self._account_deployments.items():
+                s.discard(deployment_id)
+                if not s and acc not in self.accounts:
+                    to_clean.append(acc)
+            for acc in to_clean:
+                self._account_deployments.pop(acc, None)
+
+    def _rebuild_deployment_index(self):
+        if not hasattr(self, "_account_deployments"):
+            self._account_deployments = {}
+        self._account_deployments.clear()
+        for dep in self.deployments.values():
+            self._index_deployment(dep)
+
     # ------------------------------------------------------------------ #
     # Capacity helpers (authoritative: the deployments registry)
     # ------------------------------------------------------------------ #
@@ -273,15 +320,21 @@ class Orchestrator:
     ) -> List[DeploymentState]:
         """Return every active (capacity-occupying) deployment for `account_id`.
 
-        Derived from the authoritative deployments registry, not from the
+        Derived from the indexed deployments registry, not from the
         single-value ``account.deployment`` field, so multiple concurrent
         deployments are handled correctly. Deployments in
         ``exclude_deployment_ids`` (e.g. one being drained during rotation) are
         omitted.
         """
         excluded = exclude_deployment_ids or set()
+        dep_ids = getattr(self, "_account_deployments", {}).get(account_id)
+        if dep_ids is not None:
+            dep_candidates = [self.deployments[did] for did in dep_ids if did in self.deployments]
+        else:
+            dep_candidates = self.deployments.values()
+
         result = []
-        for dep in self.deployments.values():
+        for dep in dep_candidates:
             if dep.deployment_id in excluded:
                 continue
             dep_account = getattr(dep, "account_id", None) or getattr(dep, "username", None)
@@ -347,54 +400,96 @@ class Orchestrator:
         for account in self.accounts.values():
             self._refresh_account_deployment_ids(account)
 
-    def save_state(self):
+    def save_state(self, force: bool = True):
         """Helper to save orchestrator state including accounts, deployments, and runtime settings."""
+        if not getattr(self, "_dirty", True) and not force:
+            return
+        self._dirty = False
+
+        if not hasattr(self, "_state_revision"):
+            self._state_revision = 0
+        self._state_revision += 1
+        current_rev = self._state_revision
+
         # Keep per-account active_deployment_ids derived from the registry so
         # persisted compatibility fields never drift from the source of truth.
         self._refresh_all_account_deployment_ids()
-        self.state.save(
-            self.accounts,
-            self.deployments,
-            settings={
-                "scheduled_auto_kill_enabled": self.scheduled_auto_kill_enabled,
-                "scheduled_auto_kill_time": self.scheduled_auto_kill_time,
-                "runtime_settings": asdict(self.runtime_settings),
-            }
-        )
-        # Also persist deployments and settings to Redis if available.
-        # Completed-record history must outlive the base Redis TTL when the
-        # configured retention window is longer, or an orchestrator restart
-        # could lose a still-retained record. Give records a TTL that covers
-        # the retention window (plus a margin).
-        if self.sessions.redis and self.sessions.redis.available:
-            deployment_ttl = None
-            try:
-                retention_days = float(
-                    getattr(self.runtime_settings, "completed_deployment_retention_days", 0) or 0
-                )
-            except (TypeError, ValueError):
-                retention_days = 0.0
-            if retention_days > 0:
-                deployment_ttl = int((retention_days + 1) * 86400)
-            for dep_id, deployment in self.deployments.items():
+
+        # Convert to plain, disconnected dicts on the event loop before offloading
+        # to ensure the background thread never iterates over live mutating objects.
+        accounts_data = {}
+        for account_id, account in self.accounts.items():
+            account_dict = asdict(account)
+            if account.deployment:
+                account_dict["deployment"] = asdict(account.deployment)
+            accounts_data[account_id] = account_dict
+
+        deployments_data = {
+            dep_id: asdict(deployment)
+            for dep_id, deployment in self.deployments.items()
+        }
+
+        settings_data = {
+            "scheduled_auto_kill_enabled": self.scheduled_auto_kill_enabled,
+            "scheduled_auto_kill_time": self.scheduled_auto_kill_time,
+            "runtime_settings": asdict(self.runtime_settings),
+        }
+
+        def _do_save(rev: int):
+            self.state.save_data(
+                accounts_data,
+                deployments_data,
+                settings=settings_data,
+                revision=rev,
+            )
+            if self.sessions.redis and self.sessions.redis.available:
+                deployment_ttl = None
                 try:
-                    self.sessions.redis.save_deployment(
-                        dep_id, asdict(deployment), ttl=deployment_ttl
+                    retention_days = float(
+                        getattr(self.runtime_settings, "completed_deployment_retention_days", 0) or 0
+                    )
+                except (TypeError, ValueError):
+                    retention_days = 0.0
+                if retention_days > 0:
+                    deployment_ttl = int((retention_days + 1) * 86400)
+                try:
+                    if hasattr(self.sessions.redis, "save_deployments_batch"):
+                        self.sessions.redis.save_deployments_batch(
+                            deployments_data, ttl=deployment_ttl
+                        )
+                    else:
+                        for dep_id, dep_dict in deployments_data.items():
+                            self.sessions.redis.save_deployment(
+                                dep_id, dep_dict, ttl=deployment_ttl
+                            )
+                except Exception as e:
+                    logger.warning(f"Failed to save deployment to Redis: {e}")
+                try:
+                    self.sessions.redis.set_json(
+                        "orchestrator:config:settings",
+                        settings_data["runtime_settings"],
+                        ttl=None
                     )
                 except Exception as e:
-                    logger.warning(f"Failed to save deployment {dep_id} to Redis: {e}")
-            try:
-                self.sessions.redis.set_json(
-                    "orchestrator:config:settings",
-                    asdict(self.runtime_settings),
-                    ttl=None
-                )
-            except Exception as e:
-                logger.warning(f"Failed to save runtime settings to Redis: {e}")
+                    logger.warning(f"Failed to save runtime settings to Redis: {e}")
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            fut = loop.run_in_executor(None, _do_save, current_rev)
+            self._last_save_future = fut
+            return fut
+        else:
+            _do_save(current_rev)
+            return None
 
     async def add_account(self, account_data: dict) -> AccountState:
         """Add a new account to the manager and save."""
         new_acc = self.account_repo.add_account(account_data, self.accounts)
+        self._dirty = True
         self.save_state()
         await self.websocket.broadcast({
             "event": "account_added",
@@ -406,6 +501,7 @@ class Orchestrator:
     async def update_account(self, account_id: str, update_data: dict) -> AccountState:
         """Update account credentials/status and save."""
         updated_acc = self.account_repo.update_account(account_id, update_data, self.accounts)
+        self._dirty = True
         self.save_state()
         await self.websocket.broadcast({
             "event": "account_updated",
@@ -416,7 +512,15 @@ class Orchestrator:
 
     async def delete_account(self, account_id: str) -> bool:
         """Delete account from manager and save."""
-        res = self.account_repo.delete_account(account_id, self.accounts, self.deployments)
+        res = self.account_repo.delete_account(
+            account_id,
+            self.accounts,
+            self.deployments,
+            account_deployments_index=self._account_deployments,
+        )
+        if hasattr(self, "_account_deployments"):
+            self._account_deployments.pop(account_id, None)
+        self._dirty = True
         self.save_state()
         await self.websocket.broadcast({
             "event": "account_deleted",
@@ -528,6 +632,7 @@ class Orchestrator:
         if "scheduled_auto_kill_time" in flat_updates:
             self.scheduled_auto_kill_time = self.runtime_settings.scheduled_auto_kill_time
 
+        self._dirty = True
         self.save_state()
 
         await self.websocket.broadcast({
@@ -631,6 +736,7 @@ class Orchestrator:
             logger.info("Loading saved state...")
             accounts, deployments, settings = self.state.load()
             self.deployments = deployments
+            self._rebuild_deployment_index()
 
             # 3. Initialize runtime settings (Redis -> local state -> config defaults)
             persisted_runtime_settings = None
@@ -750,6 +856,7 @@ class Orchestrator:
                                     dep_data["notebook_status"])
                             deployment = DeploymentState(**dep_data)
                             self.deployments[dep_id] = deployment
+                            self._index_deployment(deployment)
                         except Exception as e:
                             logger.warning(f"Failed to load deployment {dep_id} from Redis: {e}")
                     # Re-derive per-account active deployment tracking from the
@@ -786,6 +893,12 @@ class Orchestrator:
 
     async def shutdown(self):
         """Cleanup on process shutdown (closes background tasks, sessions, Redis)."""
+        # Ensure any pending asynchronous save finishes before shutdown
+        if getattr(self, "_last_save_future", None) is not None:
+            try:
+                await asyncio.wrap_future(self._last_save_future)
+            except Exception:
+                pass
         # Iterate over a snapshot: bulk-job done callbacks mutate
         # self.background_tasks as tasks complete, and a task must never be
         # removed while this loop is walking the live list.
@@ -959,6 +1072,8 @@ class Orchestrator:
                     )
 
                 self.deployments[deployment_id] = deployment
+                self._dirty = True
+                self._index_deployment(deployment)
 
                 start_ts = (
                     deployment.started_at if deployment.started_at is not None
@@ -1302,63 +1417,75 @@ class Orchestrator:
                 interval = self.runtime_settings.deployment_status_check_interval_seconds if self.runtime_settings else 30
                 await asyncio.sleep(interval)
 
-                for deployment in list(self.deployments.values()):
-                    if is_terminal_deployment_status(deployment.notebook_status):
-                        continue
+                active_deployments = [
+                    d for d in list(self.deployments.values())
+                    if not is_terminal_deployment_status(d.notebook_status)
+                ]
 
-                    # Protected sessions (kill lock or persistent) are kept
-                    # alive by their own mechanisms; poll their live status for
-                    # display, but never fail them over or age them out here.
-                    protected = is_deployment_kill_protected(deployment)
+                sem = asyncio.Semaphore(10)
 
-                    old_status = deployment.notebook_status
-                    account = self.accounts.get(deployment.account_id)
-                    deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
-                    deployment.last_status_check = time.time()
+                async def _poll_deployment(deployment: DeploymentState):
+                    async with sem:
+                        try:
+                            # Protected sessions (kill lock or persistent) are kept
+                            # alive by their own mechanisms; poll their live status for
+                            # display, but never fail them over or age them out here.
+                            protected = is_deployment_kill_protected(deployment)
 
-                    if old_status != deployment.notebook_status:
-                        logger.info(f"Deployment {deployment.deployment_id} status changed: "
-                                   f"{old_status} -> {deployment.notebook_status}")
+                            old_status = deployment.notebook_status
+                            account = self.accounts.get(deployment.account_id)
+                            deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
+                            deployment.last_status_check = time.time()
 
-                        if deployment.account_id in self.accounts:
-                            self._refresh_account_deployment_ids(self.accounts[deployment.account_id])
+                            if old_status != deployment.notebook_status:
+                                self._dirty = True
+                                logger.info(f"Deployment {deployment.deployment_id} status changed: "
+                                           f"{old_status} -> {deployment.notebook_status}")
 
-                        await self.websocket.broadcast({
-                            "event": "deployment_status_changed",
-                            "deployment_id": deployment.deployment_id,
-                            "status": deployment.notebook_status,
-                            "notebook_url": deployment.notebook_url,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        })
+                                if deployment.account_id in self.accounts:
+                                    self._refresh_account_deployment_ids(self.accounts[deployment.account_id])
 
-                        if deployment.notebook_status == "error":
-                            await self.websocket.broadcast({
-                                "event": "deployment_error",
-                                "deployment_id": deployment.deployment_id,
-                                "error": deployment.error_message or "Unknown error",
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
-                            })
+                                await self.websocket.broadcast({
+                                    "event": "deployment_status_changed",
+                                    "deployment_id": deployment.deployment_id,
+                                    "status": deployment.notebook_status,
+                                    "notebook_url": deployment.notebook_url,
+                                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                                })
 
-                    if deployment.notebook_status == "idle" and not protected:
-                        if deployment.idle_since is None:
-                            deployment.idle_since = deployment.started_at if deployment.started_at is not None else time.time()
+                                if deployment.notebook_status == "error":
+                                    await self.websocket.broadcast({
+                                        "event": "deployment_error",
+                                        "deployment_id": deployment.deployment_id,
+                                        "error": deployment.error_message or "Unknown error",
+                                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                                    })
 
-                        idle_duration = time.time() - deployment.idle_since
-                        if idle_duration >= 60:
-                            logger.warning(
-                                f"Deployment {deployment.deployment_id} on account {deployment.account_id} "
-                                f"has been idle/queued for {idle_duration:.1f}s (>60s). Initiating failover..."
-                            )
-                            await self._failover_idle_deployment(deployment)
-                    elif not protected:
-                        deployment.idle_since = None
+                            if deployment.notebook_status == "idle" and not protected:
+                                if deployment.idle_since is None:
+                                    deployment.idle_since = deployment.started_at if deployment.started_at is not None else time.time()
+
+                                idle_duration = time.time() - deployment.idle_since
+                                if idle_duration >= 60:
+                                    logger.warning(
+                                        f"Deployment {deployment.deployment_id} on account {deployment.account_id} "
+                                        f"has been idle/queued for {idle_duration:.1f}s (>60s). Initiating failover..."
+                                    )
+                                    await self._failover_idle_deployment(deployment)
+                            elif not protected:
+                                deployment.idle_since = None
+                        except Exception as e:
+                            logger.error(f"Error checking status for {deployment.deployment_id}: {e}")
+
+                if active_deployments:
+                    await asyncio.gather(*[_poll_deployment(d) for d in active_deployments], return_exceptions=True)
 
                 await self._cleanup_expired_deployments()
                 self._purge_stale_deployment_records()
                 await self._check_scheduled_auto_kill()
                 await self.rotation_coordinator.evaluate_deployments(self)
 
-                self.save_state()
+                self.save_state(force=False)
 
             except Exception as e:
                 logger.error(f"Deployment status loop error: {e}")
@@ -1678,6 +1805,14 @@ class Orchestrator:
                     account, notebook_json, deployment, self.config
                 )
             except KaggleAccountOperationError as e:
+                err_msg = str(e).lower()
+                if "timed out" in err_msg and "lock" in err_msg:
+                    raise AccountDeploymentError(
+                        f"Account '{account_id}' is temporarily busy with an existing operation; please retry shortly.",
+                        account_id=account_id,
+                        status_code=503,
+                        headers={"Retry-After": "5"},
+                    ) from e
                 raise AccountDeploymentError(
                     f"Notebook upload failed on account '{account_id}': {getattr(e, 'detail', e)}",
                     account_id=account_id,
@@ -1708,6 +1843,8 @@ class Orchestrator:
             deployment.started_at = kaggle_last_run if kaggle_last_run is not None else time.time()
 
             self.deployments[deployment_id] = deployment
+            self._dirty = True
+            self._index_deployment(deployment)
             self._refresh_account_deployment_ids(account)
 
             self.save_state()
@@ -1756,6 +1893,7 @@ class Orchestrator:
             )
 
         deployment.notebook_status = "stopped"
+        self._dirty = True
 
         account = self.accounts.get(deployment.account_id)
         if account is not None:
@@ -1780,6 +1918,8 @@ class Orchestrator:
     def _remove_deployment_record(self, deployment_id: str) -> Optional[DeploymentState]:
         """Drop a deployment from every persistence layer (memory + Redis)."""
         deployment = self.deployments.pop(deployment_id, None)
+        self._dirty = True
+        self._unindex_deployment(deployment_id, getattr(deployment, "account_id", None) if deployment else None)
         try:
             if self.sessions.redis and self.sessions.redis.available:
                 self.sessions.redis.delete_deployment(deployment_id)

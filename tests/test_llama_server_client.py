@@ -240,6 +240,24 @@ class TestSSEParser(unittest.TestCase):
         p.feed("data: partial")
         self.assertEqual(p.close(), ["partial"])
 
+    def test_multiline_event_concatenation(self):
+        p = SSEParser()
+        events = p.feed("data: line1\ndata: line2\n\n")
+        self.assertEqual(events, ["line1\nline2"])
+
+    def test_split_crlf_across_chunks(self):
+        p = SSEParser()
+        self.assertEqual(p.feed("data: split_crlf\r"), [])
+        self.assertEqual(p.feed("\n\r\n"), ["split_crlf"])
+
+    def test_multiple_events_in_single_large_chunk(self):
+        p = SSEParser()
+        chunk = "".join(f"data: evt_{i}\n\n" for i in range(100))
+        events = p.feed(chunk)
+        self.assertEqual(len(events), 100)
+        self.assertEqual(events[0], "evt_0")
+        self.assertEqual(events[99], "evt_99")
+
 
 class _FakeStreamResponse:
     def __init__(self, lines, status=200):
@@ -445,6 +463,83 @@ class TestStreaming(unittest.TestCase):
                                                "function": {"name": "f"}}])
         self.assertEqual(len(accumulated), 1)
         self.assertEqual(accumulated[0]["function"]["name"], "f")
+
+    def test_merge_tool_call_deltas_accumulates_without_immediate_join(self):
+        from llama_server_client import _merge_tool_call_deltas, _finalize_tool_calls
+        accumulated = []
+        deltas1 = [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{\"q\":"}}]
+        deltas2 = [{"index": 0, "function": {"arguments": "\"test\"}"}}]
+        _merge_tool_call_deltas(accumulated, deltas1, finalize=False)
+        _merge_tool_call_deltas(accumulated, deltas2, finalize=False)
+        self.assertEqual(accumulated[0]["function"]["_chunks"], ["{\"q\":", "\"test\"}"])
+        _finalize_tool_calls(accumulated)
+        self.assertEqual(accumulated[0]["function"]["arguments"], "{\"q\":\"test\"}")
+        self.assertNotIn("_chunks", accumulated[0]["function"])
+
+    def test_iter_chunks_prefers_raw_content(self):
+        from llama_server_client import _iter_chunks
+        class RawResp:
+            def iter_content(self, chunk_size=1024):
+                yield b"data: test1\n\n"
+                yield b"data: test2\n\n"
+        chunks = list(_iter_chunks(RawResp()))
+        self.assertEqual(chunks, ["data: test1\n\n", "data: test2\n\n"])
+
+    def test_multibyte_utf8_split_across_chunk_boundaries(self):
+        """A multi-byte CJK character and 4-byte emoji bisected across chunk
+        boundaries must decode without producing \\ufffd or dropping JSON events."""
+        data1 = json.dumps({"choices": [{"delta": {"content": "世界"}, "finish_reason": None}]}, ensure_ascii=False).encode("utf-8")
+        data2 = json.dumps({"choices": [{"delta": {"content": " 🚀!"}, "finish_reason": None}]}, ensure_ascii=False).encode("utf-8")
+        full_bytes = b"data: " + data1 + b"\n\ndata: " + data2 + b"\n\ndata: [DONE]\n\n"
+
+        # Find exact index of the middle byte of '世' (b'\xe4\xb8\x96') and '🚀' (b'\xf0\x9f\x9a\x80')
+        idx_cjk = full_bytes.index(b"\xe4") + 1
+        idx_emoji = full_bytes.index(b"\xf0") + 2
+
+        chunk1 = full_bytes[:idx_cjk]
+        chunk2 = full_bytes[idx_cjk:idx_emoji]
+        chunk3 = full_bytes[idx_emoji:]
+
+        class ChunkedResp:
+            def iter_content(self, chunk_size=1024):
+                yield chunk1
+                yield chunk2
+                yield chunk3
+
+        client = LlamaServerClient("http://127.0.0.1:9")
+        client._session = MagicMock()
+        client._post = MagicMock(return_value=ChunkedResp())
+
+        deltas = []
+        client.run_job_streaming(
+            {"kind": "chat", "messages": []},
+            lambda d, f, tc, u, r=None: deltas.append(d) if d else None
+        )
+        self.assertEqual("".join(deltas), "世界 🚀!")
+
+    def test_data_line_split_mid_character_across_chunks(self):
+        """A data: line split in the middle of a 2-byte UTF-8 character ('café')."""
+        payload = json.dumps({"choices": [{"delta": {"content": "café"}, "finish_reason": None}]}, ensure_ascii=False).encode("utf-8")
+        line = b"data: " + payload + b"\n\ndata: [DONE]\n\n"
+        idx = line.index(b"\xc3") + 1
+        chunk1 = line[:idx]
+        chunk2 = line[idx:]
+
+        class BisectedResp:
+            def iter_content(self, chunk_size=1024):
+                yield chunk1
+                yield chunk2
+
+        client = LlamaServerClient("http://127.0.0.1:9")
+        client._session = MagicMock()
+        client._post = MagicMock(return_value=BisectedResp())
+
+        deltas = []
+        client.run_job_streaming(
+            {"kind": "chat", "messages": []},
+            lambda d, f, tc, u, r=None: deltas.append(d) if d else None
+        )
+        self.assertEqual(deltas, ["café"])
 
     def test_stream_reports_client_ttft(self):
         """The client must measure its own prefill latency (time from issuing the

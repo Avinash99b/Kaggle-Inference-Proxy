@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hmac
 import json
@@ -355,6 +356,7 @@ async def toggle_deployment_lock(deployment_id: str):
 
     deployment = orch.deployments[deployment_id]
     deployment.kill_locked = not deployment.kill_locked
+    orch._dirty = True
     orch.save_state()
 
     await orch.websocket.broadcast({
@@ -452,6 +454,17 @@ async def delete_orchestrator_account(account_id: str):
     }
 
 
+@asynccontextmanager
+async def _proxy_http_client(orch: Any, timeout: float = 5.0):
+    """Yields a shared keep-alive httpx client when available, or a scoped client."""
+    client = getattr(orch, "http_client", None)
+    if client is not None and not getattr(client, "is_closed", False):
+        yield client
+    else:
+        async with httpx.AsyncClient(timeout=timeout) as scoped_client:
+            yield scoped_client
+
+
 async def get_proxy_settings():
     """Get proxy server runtime settings (via proxy server or fallback)."""
     orch = get_orchestrator()
@@ -461,7 +474,7 @@ async def get_proxy_settings():
 
     for candidate_url in [f"{proxy_base}/api/settings", "http://127.0.0.1:8000/api/settings"]:
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with _proxy_http_client(orch, timeout=3.0) as client:
                 res = await client.get(candidate_url, headers=headers)
                 if res.status_code == 200:
                     return res.json()
@@ -497,7 +510,7 @@ async def update_proxy_settings(body: dict):
 
     for candidate_url in [f"{proxy_base}/api/settings", "http://127.0.0.1:8000/api/settings"]:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with _proxy_http_client(orch, timeout=5.0) as client:
                 res = await client.put(candidate_url, headers=headers, json=body)
                 if res.status_code == 200:
                     return res.json()
@@ -866,7 +879,7 @@ async def get_proxy_logs():
 
     # Preferred path: ask the proxy, which serves from its own bounded cache.
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
+        async with _proxy_http_client(orch, timeout=2.0) as client:
             res = await client.get("http://127.0.0.1:8000/api/proxy-logs", headers=headers)
             if res.status_code == 200:
                 data = res.json()
@@ -1059,7 +1072,7 @@ async def get_inference_logs(offset: int = 0, limit: int = 50,
     for candidate_url in [f"{proxy_base}/api/inference-logs",
                           "http://127.0.0.1:8000/api/inference-logs"]:
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with _proxy_http_client(orch, timeout=3.0) as client:
                 res = await client.get(candidate_url, headers=headers, params=params)
                 if res.status_code == 200:
                     data = res.json()
@@ -1089,11 +1102,12 @@ async def get_inference_logs(offset: int = 0, limit: int = 50,
 
 async def export_inference_logs():
     """Export ALL retained proxy inference logs (fallback reads the local file)."""
+    orch = get_orchestrator()
     proxy_base, headers = _proxy_fetch_context()
     for candidate_url in [f"{proxy_base}/api/inference-logs/export",
                           "http://127.0.0.1:8000/api/inference-logs/export"]:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with _proxy_http_client(orch, timeout=5.0) as client:
                 res = await client.get(candidate_url, headers=headers)
                 if res.status_code == 200:
                     data = res.json()
@@ -1118,11 +1132,12 @@ async def export_inference_logs():
 
 async def clear_inference_logs():
     """Clear proxy inference logs (fallback truncates the local file to [])."""
+    orch = get_orchestrator()
     proxy_base, headers = _proxy_fetch_context()
     for candidate_url in [f"{proxy_base}/api/inference-logs/clear",
                           "http://127.0.0.1:8000/api/inference-logs/clear"]:
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with _proxy_http_client(orch, timeout=5.0) as client:
                 res = await client.post(candidate_url, headers=headers)
                 if res.status_code == 200:
                     return res.json()
@@ -1297,11 +1312,17 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
 
     @app.on_event("startup")
     async def startup():
-        await get_orchestrator().startup()
+        orch = get_orchestrator()
+        orch.http_client = httpx.AsyncClient(timeout=10.0)
+        await orch.startup()
 
     @app.on_event("shutdown")
     async def shutdown():
-        await get_orchestrator().shutdown()
+        orch = get_orchestrator()
+        if getattr(orch, "http_client", None) is not None:
+            await orch.http_client.aclose()
+            orch.http_client = None
+        await orch.shutdown()
 
     # Accounts
     app.add_api_route("/api/accounts", list_accounts, methods=["GET"], dependencies=[Depends(require_shared_secret)])

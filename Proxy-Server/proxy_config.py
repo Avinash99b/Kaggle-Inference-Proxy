@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -273,7 +274,15 @@ logger = logging.getLogger("proxy_server_multi")
 PROXY_LOGS_FILE = Path(os.environ.get("PROXY_LOGS_FILE", "/app/proxy_request_logs.json"))
 
 # Hard upper bound on the number of retained entries, so a runaway client or a
-# huge retention window cannot grow the file (and the in-memory list) unbounded.
+# huge retention window cannot grow the file (and the in-memory ring buffer) unbounded.
+# Memory Footprint Justification:
+# All payloads in _PROXY_LOGS_CACHE are pre-sanitized by sanitize_log_payload()
+# prior to persistence and caching: image/video blobs are replaced with literal "<Image>"
+# (8 bytes) and embedding vectors are truncated from thousands of floats to a 4-float
+# preview (~40 bytes). Typical chat completion entries average ~2-4 KB. Caching up to
+# 10,000 sanitized records in memory occupies ~20-40 MB of heap (well below standard
+# 1-2 GB container limits), entirely avoiding disk re-reads and JSON parsing overhead
+# on the serving path while guaranteeing O(1) pagination across the full retention window.
 MAX_INFERENCE_LOG_ENTRIES = 10000
 
 # Compaction policy: after this many appends (or once the JSONL file grows past
@@ -422,10 +431,10 @@ def sanitize_log_payload(obj: Any) -> Any:
     persisted. Always returns something loggable (never raises).
     """
     try:
-        return _truncate_embeddings(redact_images(obj))
+        return redact_images(_truncate_embeddings(obj))
     except Exception:
         try:
-            return redact_images(obj)
+            return _truncate_embeddings(obj)
         except Exception:
             return obj
 
@@ -569,7 +578,7 @@ def _append_log_entry(entry: dict) -> None:
     global _PROXY_LOGS_CACHE, _LOG_APPENDS_SINCE_COMPACT
     # If the file is still a legacy whole-document JSON blob, migrate it to
     # JSONL first so a plain append cannot corrupt it.
-    if _looks_like_whole_document():
+    if _PROXY_LOGS_CACHE is None and _looks_like_whole_document():
         _compact_log_store()
     parent = PROXY_LOGS_FILE.parent
     try:
@@ -577,11 +586,27 @@ def _append_log_entry(entry: dict) -> None:
     except OSError:
         pass
     line = json.dumps(entry, separators=(",", ":")) + "\n"
-    with open(PROXY_LOGS_FILE, "a", encoding="utf-8") as f:
-        f.write(line)
+    try:
+        with open(PROXY_LOGS_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError as e:
+        logger.warning("Failed to append to proxy log file %s: %s", PROXY_LOGS_FILE, e)
+        return
     with _PROXY_LOGS_LOCK:
-        _PROXY_LOGS_CACHE = None
         _LOG_APPENDS_SINCE_COMPACT += 1
+        if _PROXY_LOGS_CACHE is not None:
+            entries_deque = _PROXY_LOGS_CACHE[1]
+            entries_deque.appendleft(entry)
+            try:
+                st = PROXY_LOGS_FILE.stat()
+                _PROXY_LOGS_CACHE = ((st.st_mtime_ns, st.st_size), entries_deque)
+            except OSError:
+                _PROXY_LOGS_CACHE = None
+        else:
+            try:
+                _load_proxy_logs()
+            except Exception:
+                pass
 
 
 def _compact_log_store(entries: Optional[List[dict]] = None) -> None:
@@ -593,14 +618,20 @@ def _compact_log_store(entries: Optional[List[dict]] = None) -> None:
     global _PROXY_LOGS_CACHE, _LOG_APPENDS_SINCE_COMPACT
     with _PROXY_LOGS_LOCK:
         if entries is None:
-            _PROXY_LOGS_CACHE = None
             entries = _load_proxy_logs()
         pruned = _prune_logs(entries)
         pruned.sort(key=_entry_sort_key, reverse=True)
         try:
             _write_jsonl_atomic(pruned)
-        finally:
+            try:
+                st = PROXY_LOGS_FILE.stat()
+                _PROXY_LOGS_CACHE = ((st.st_mtime_ns, st.st_size), deque(pruned, maxlen=MAX_INFERENCE_LOG_ENTRIES))
+            except OSError:
+                _PROXY_LOGS_CACHE = None
+        except Exception:
             _PROXY_LOGS_CACHE = None
+            raise
+        finally:
             _LOG_APPENDS_SINCE_COMPACT = 0
 
 
@@ -620,7 +651,7 @@ def _load_proxy_logs() -> List[dict]:
     with _PROXY_LOGS_LOCK:
         cached = _PROXY_LOGS_CACHE
         if cached is not None and cached[0] == cache_key:
-            return cached[1]
+            return list(cached[1])
     try:
         text = PROXY_LOGS_FILE.read_text(encoding="utf-8")
     except Exception:
@@ -630,7 +661,7 @@ def _load_proxy_logs() -> List[dict]:
     if not stripped:
         logs: List[dict] = []
         with _PROXY_LOGS_LOCK:
-            _PROXY_LOGS_CACHE = (cache_key, logs)
+            _PROXY_LOGS_CACHE = (cache_key, deque(logs, maxlen=MAX_INFERENCE_LOG_ENTRIES))
         return logs
 
     if stripped[0] in "[{":
@@ -663,7 +694,7 @@ def _load_proxy_logs() -> List[dict]:
                 new_key = None
             if new_key is not None:
                 with _PROXY_LOGS_LOCK:
-                    _PROXY_LOGS_CACHE = (new_key, logs)
+                    _PROXY_LOGS_CACHE = (new_key, deque(logs, maxlen=MAX_INFERENCE_LOG_ENTRIES))
             return logs
 
     # JSON Lines: parse each non-empty line, ignoring malformed ones.
@@ -680,8 +711,23 @@ def _load_proxy_logs() -> List[dict]:
             logs.append(obj)
     logs.sort(key=_entry_sort_key, reverse=True)
     with _PROXY_LOGS_LOCK:
-        _PROXY_LOGS_CACHE = (cache_key, logs)
-    return logs
+        try:
+            current_stat = PROXY_LOGS_FILE.stat()
+            current_key = (current_stat.st_mtime_ns, current_stat.st_size)
+        except OSError:
+            current_key = cache_key
+
+        if _PROXY_LOGS_CACHE is not None and _PROXY_LOGS_CACHE[0] != cache_key:
+            # Re-check under lock: a concurrent append occurred while we read/parsed!
+            # Merge any newly appended entries into logs (newest first).
+            existing_ids = {e["id"] for e in logs if isinstance(e, dict) and "id" in e}
+            for entry in reversed(_PROXY_LOGS_CACHE[1]):
+                if isinstance(entry, dict) and entry.get("id") not in existing_ids:
+                    logs.insert(0, entry)
+                    existing_ids.add(entry["id"])
+
+        _PROXY_LOGS_CACHE = (current_key, deque(logs, maxlen=MAX_INFERENCE_LOG_ENTRIES))
+    return list(_PROXY_LOGS_CACHE[1])
 
 
 def _save_proxy_logs(logs: List[dict]) -> None:
@@ -689,9 +735,10 @@ def _save_proxy_logs(logs: List[dict]) -> None:
     global _PROXY_LOGS_CACHE
     try:
         _write_jsonl_atomic(logs)
-        # Written logs differ from whatever is cached; drop it so the next read
-        # reflects the file.
-        with _PROXY_LOGS_LOCK:
+        try:
+            st = PROXY_LOGS_FILE.stat()
+            _PROXY_LOGS_CACHE = ((st.st_mtime_ns, st.st_size), deque(logs, maxlen=MAX_INFERENCE_LOG_ENTRIES))
+        except OSError:
             _PROXY_LOGS_CACHE = None
     except Exception as e:
         logger.warning(f"Failed to save proxy logs: {e}")
@@ -896,7 +943,11 @@ def clear_inference_logs() -> dict:
         existing = [e for e in _load_proxy_logs() if isinstance(e, dict)]
         cleared = len(existing)
         _write_jsonl_atomic([])
-        _PROXY_LOGS_CACHE = None
+        try:
+            st = PROXY_LOGS_FILE.stat()
+            _PROXY_LOGS_CACHE = ((st.st_mtime_ns, st.st_size), deque(maxlen=MAX_INFERENCE_LOG_ENTRIES))
+        except OSError:
+            _PROXY_LOGS_CACHE = None
         _LOG_APPENDS_SINCE_COMPACT = 0
     return {"status": "cleared", "cleared": cleared}
 
@@ -910,37 +961,50 @@ def _constant_time_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
+_ORCH_API_SECRET_CACHED: Optional[str] = None
+_ORCH_API_SECRET_CACHE_KEY: Optional[tuple] = None
+
+
 def _get_orchestrator_api_secret_fallback() -> str:
     """Helper to load orchestrator_api_shared_secret from environment or config file if present."""
+    global _ORCH_API_SECRET_CACHED, _ORCH_API_SECRET_CACHE_KEY
     raw_env = os.environ.get("ORCHESTRATOR_CONFIG")
+    raw_path = os.environ.get("ORCHESTRATOR_CONFIG_PATH")
+    cache_key = (raw_env, raw_path)
+    if _ORCH_API_SECRET_CACHED is not None and cache_key == _ORCH_API_SECRET_CACHE_KEY:
+        return _ORCH_API_SECRET_CACHED
+
+    secret = ""
     if raw_env:
         try:
             decoded = base64.b64decode(raw_env, validate=True).decode("utf-8")
             data = json.loads(decoded)
-            secret = data.get("orchestrator_api_shared_secret")
-            if secret:
-                return secret
+            secret = data.get("orchestrator_api_shared_secret", "")
         except Exception:
             pass
 
-    candidate_paths = [
-        os.environ.get("ORCHESTRATOR_CONFIG_PATH"),
-        "/app/orchestrator_config.json",
-        "orchestrator_config.json",
-        "Orchestrator/orchestrator_config.json",
-        "../Orchestrator/orchestrator_config.json",
-    ]
-    for p in candidate_paths:
-        if p and os.path.exists(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    secret = data.get("orchestrator_api_shared_secret")
-                    if secret:
-                        return secret
-            except Exception:
-                pass
-    return ""
+    if not secret:
+        candidate_paths = [
+            raw_path,
+            "/app/orchestrator_config.json",
+            "orchestrator_config.json",
+            "Orchestrator/orchestrator_config.json",
+            "../Orchestrator/orchestrator_config.json",
+        ]
+        for p in candidate_paths:
+            if p and os.path.exists(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                        secret = data.get("orchestrator_api_shared_secret", "")
+                        if secret:
+                            break
+                except Exception:
+                    pass
+
+    _ORCH_API_SECRET_CACHED = secret or ""
+    _ORCH_API_SECRET_CACHE_KEY = cache_key
+    return _ORCH_API_SECRET_CACHED
 
 
 def require_proxy_shared_secret(

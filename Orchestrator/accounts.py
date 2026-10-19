@@ -360,6 +360,7 @@ class AccountRepository:
         username: str,
         current_accounts: Dict[str, AccountState],
         current_deployments: Optional[Dict[str, DeploymentState]] = None,
+        account_deployments_index: Optional[Dict[str, Set[str]]] = None,
     ) -> bool:
         """Delete an account from the manager and persist."""
         if username not in current_accounts:
@@ -379,6 +380,8 @@ class AccountRepository:
                     )
 
         del current_accounts[username]
+        if account_deployments_index is not None:
+            account_deployments_index.pop(username, None)
         self.persist_to_redis(current_accounts)
 
         # Clean up Redis session and quota if available

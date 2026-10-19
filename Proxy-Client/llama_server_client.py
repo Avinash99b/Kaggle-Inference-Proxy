@@ -26,10 +26,11 @@ Responsibilities:
 
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 try:
     import requests
@@ -287,20 +288,29 @@ class SSEParser:
         self._data_lines: List[str] = []
 
     def feed(self, chunk: str) -> List[str]:
-        events: List[str] = []
+        if not chunk:
+            return []
         self._buffer += chunk
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            line = line.rstrip("\r")
-            if line == "":
+        if "\n" not in self._buffer:
+            return []
+        lines = self._buffer.split("\n")
+        self._buffer = lines.pop()
+        events: List[str] = []
+        for line in lines:
+            if line.endswith("\r"):
+                line = line[:-1]
+            if not line:
                 if self._data_lines:
-                    events.append("\n".join(self._data_lines))
+                    if len(self._data_lines) == 1:
+                        events.append(self._data_lines[0])
+                    else:
+                        events.append("\n".join(self._data_lines))
                     self._data_lines = []
                 continue
             if line.startswith(":"):
                 continue  # comment / keepalive
             if line.startswith("data:"):
-                value = line[len("data:"):]
+                value = line[5:]
                 if value.startswith(" "):
                     value = value[1:]
                 self._data_lines.append(value)
@@ -309,15 +319,20 @@ class SSEParser:
     def close(self) -> List[str]:
         events: List[str] = []
         if self._buffer:
-            line = self._buffer.rstrip("\r")
+            line = self._buffer
+            if line.endswith("\r"):
+                line = line[:-1]
             if line.startswith("data:"):
-                value = line[len("data:"):]
+                value = line[5:]
                 if value.startswith(" "):
                     value = value[1:]
                 self._data_lines.append(value)
             self._buffer = ""
         if self._data_lines:
-            events.append("\n".join(self._data_lines))
+            if len(self._data_lines) == 1:
+                events.append(self._data_lines[0])
+            else:
+                events.append("\n".join(self._data_lines))
             self._data_lines = []
         return events
 
@@ -563,20 +578,14 @@ class LlamaServerClient:
             if reasoning_delta:
                 accumulated_reasoning.append(reasoning_delta)
             if tool_calls:
-                _merge_tool_call_deltas(accumulated_tool_calls, tool_calls)
+                _merge_tool_call_deltas(accumulated_tool_calls, tool_calls, finalize=False)
             if delta_text or reasoning_delta or tool_calls or event_finish is not None:
                 on_chunk(delta_text, event_finish, tool_calls,
                          event.get("usage"), reasoning_delta)
 
         try:
-            for raw_line in resp.iter_lines(decode_unicode=False):
-                if raw_line is None:
-                    continue
-                if isinstance(raw_line, bytes):
-                    line = raw_line.decode("utf-8", "replace")
-                else:
-                    line = raw_line
-                for data in parser.feed(line + "\n"):
+            for chunk in _iter_chunks(resp):
+                for data in parser.feed(chunk):
                     if data.strip() == "[DONE]":
                         got_done = True
                         break
@@ -621,6 +630,7 @@ class LlamaServerClient:
         if accumulated_reasoning:
             result["reasoning_content"] = "".join(accumulated_reasoning)
         if accumulated_tool_calls:
+            _finalize_tool_calls(accumulated_tool_calls)
             result["tool_calls"] = accumulated_tool_calls
         if not usage:
             # No usage object came from the backend (it only streams one when
@@ -632,7 +642,49 @@ class LlamaServerClient:
         return result
 
 
-def _merge_tool_call_deltas(accumulated: List[dict], deltas: List[dict]) -> None:
+def _iter_chunks(resp) -> Iterator[str]:
+    """Iterate text chunks from a streaming response with minimal allocation.
+
+    Bypasses `resp.iter_lines()` double line splitting when raw chunk streaming
+    via `iter_content()` is available, decoding utf-8 incrementally with an
+    incremental decoder so multi-byte characters (CJK, emojis) that straddle
+    chunk boundaries are preserved without replacement/corruption. Falls
+    back to line-based streaming if the response only provides `iter_lines()`.
+    """
+    if hasattr(resp, "iter_content") and callable(resp.iter_content):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        for chunk in resp.iter_content(chunk_size=1024):
+            if not chunk:
+                continue
+            if isinstance(chunk, bytes):
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    yield text
+            else:
+                yield chunk
+        trailing = decoder.decode(b"", final=True)
+        if trailing:
+            yield trailing
+        return
+
+    if hasattr(resp, "iter_lines") and callable(resp.iter_lines):
+        for raw_line in resp.iter_lines(decode_unicode=False):
+            if raw_line is None:
+                continue
+            if isinstance(raw_line, bytes):
+                yield raw_line.decode("utf-8", "replace") + "\n"
+            else:
+                yield raw_line + "\n"
+
+
+def _finalize_tool_calls(accumulated: List[dict]) -> None:
+    for item in accumulated:
+        fn = item.get("function")
+        if isinstance(fn, dict) and "_chunks" in fn:
+            fn["arguments"] = "".join(fn.pop("_chunks"))
+
+
+def _merge_tool_call_deltas(accumulated: List[dict], deltas: List[dict], finalize: bool = True) -> None:
     """Merge OpenAI-style incremental tool_call deltas into full tool calls.
 
     Each delta carries an ``index`` identifying which tool call it belongs to;
@@ -661,4 +713,8 @@ def _merge_tool_call_deltas(accumulated: List[dict], deltas: List[dict]) -> None
         if fn.get("name"):
             target["function"]["name"] = fn["name"]
         if fn.get("arguments"):
-            target["function"]["arguments"] += fn["arguments"]
+            fn_dict = target["function"]
+            chunks = fn_dict.setdefault("_chunks", [])
+            chunks.append(fn["arguments"])
+    if finalize:
+        _finalize_tool_calls(accumulated)

@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 import httpx
@@ -731,47 +732,68 @@ class NotebookGenerator:
 # --------------------------------------------------------------------------- #
 
 class HuggingFaceService:
-    """HuggingFace Hub integration with caching."""
+    """HuggingFace Hub integration with bounded LRU caching and connection reuse."""
 
-    def __init__(self, hf_token: Optional[str] = None):
+    def __init__(self, hf_token: Optional[str] = None, max_cache_size: int = 200):
         self.hf_token = hf_token
-        self._cache: Dict[str, tuple] = {}
+        self._cache: OrderedDict[str, tuple] = OrderedDict()
         self.cache_ttl = 3600
+        self.max_cache_size = max_cache_size
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _prune_cache(self):
+        now = time.time()
+        expired = [k for k, (_, ts) in self._cache.items() if now - ts >= self.cache_ttl]
+        for k in expired:
+            self._cache.pop(k, None)
+        while len(self._cache) > self.max_cache_size:
+            self._cache.popitem(last=False)
 
     async def list_repo_files(self, repo: str) -> List[str]:
         """List GGUF files in HF repo (cached)."""
         if repo in self._cache:
             files, timestamp = self._cache[repo]
             if time.time() - timestamp < self.cache_ttl:
+                self._cache.move_to_end(repo)
                 return files
+            else:
+                self._cache.pop(repo, None)
 
         try:
             headers = {}
             if self.hf_token:
                 headers["Authorization"] = f"Bearer {self.hf_token}"
 
-            async with httpx.AsyncClient() as client:
-                url = f"https://huggingface.co/api/models/{repo}/tree/main"
-                response = await client.get(url, headers=headers, timeout=30)
-                response.raise_for_status()
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.AsyncClient(timeout=30.0)
 
-                data = response.json()
-                # The tree endpoint returns a JSON *array* of entries
-                # ({"type", "path", "size", ...}). Some older/gated responses use
-                # a {"siblings": [...]} envelope whose entries expose the file
-                # name as "rfilename". Support both shapes, preferring "path".
-                entries = data if isinstance(data, list) else data.get("siblings", [])
-                files = []
-                for item in entries:
-                    if not isinstance(item, dict):
-                        continue
-                    name = item.get("path") or item.get("rfilename") or ""
-                    if name.endswith(".gguf"):
-                        files.append(name)
+            url = f"https://huggingface.co/api/models/{repo}/tree/main"
+            response = await self._client.get(url, headers=headers)
+            response.raise_for_status()
 
-                self._cache[repo] = (files, time.time())
-                return files
+            data = response.json()
+            # The tree endpoint returns a JSON *array* of entries
+            # ({"type", "path", "size", ...}). Some older/gated responses use
+            # a {"siblings": [...]} envelope whose entries expose the file
+            # name as "rfilename". Support both shapes, preferring "path".
+            entries = data if isinstance(data, list) else data.get("siblings", [])
+            files = []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("path") or item.get("rfilename") or ""
+                if name.endswith(".gguf"):
+                    files.append(name)
+
+            self._cache[repo] = (files, time.time())
+            self._prune_cache()
+            return files
 
         except Exception as e:
             logger.error(f"Failed to list HF repo files for {repo}: {e}")
             raise HTTPException(status_code=400, detail=f"Failed to list repo: {e}")
+
+    async def close(self):
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None

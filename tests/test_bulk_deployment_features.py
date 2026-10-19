@@ -1383,5 +1383,464 @@ class TestSingleDeployVisibilityRegression(unittest.TestCase):
         self.assertNotIn(dep_id, self.orch.deployments)
 
 
+class TestPerformanceAuditOptimizations(unittest.TestCase):
+    """Verifies performance and architectural fixes from the performance audit:
+    - Concurrent Kaggle API operations across distinct accounts (no global lock blocking network I/O).
+    - Deploy path on account B is not blocked by in-flight status checks on account A.
+    - Per-account lock acquire timeout raises typed KaggleAccountOperationError.
+    - Account-specific Kaggle client caching and reuse without repeated module purging.
+    - StateManager saves compact JSON atomically, and Orchestrator.save_state dirty-checks.
+    - RedisStore pipelined batch writes (save_deployments_batch) and scan_iter/mget reads.
+    - WebSocketManager broadcast single JSON serialization with concurrent send_text.
+    - O(1) indexed account deployments lookups.
+    - HuggingFaceService bounded LRU cache with eviction.
+    """
+
+    def test_concurrent_kaggle_api_across_accounts(self):
+        """Operations on different Kaggle accounts execute concurrently in parallel threads."""
+        from Orchestrator.kaggle_auth import KaggleService
+        import threading
+        service = KaggleService()
+        acc1 = AccountState(username="acc-1", kaggle_api_token="KGAT_tok1")
+        acc2 = AccountState(username="acc-2", kaggle_api_token="KGAT_tok2")
+
+        acc1_entered = threading.Event()
+        acc2_entered = threading.Event()
+        acc1_can_exit = threading.Event()
+
+        def _worker1():
+            with service._authenticated_api(acc1) as api:
+                acc1_entered.set()
+                acc2_entered.wait(timeout=5.0)
+                acc1_can_exit.wait(timeout=5.0)
+
+        def _worker2():
+            acc1_entered.wait(timeout=5.0)
+            # Must be able to enter while worker 1 is still inside _authenticated_api
+            with service._authenticated_api(acc2) as api:
+                acc2_entered.set()
+
+        t1 = threading.Thread(target=_worker1)
+        t2 = threading.Thread(target=_worker2)
+        t1.start()
+        t2.start()
+
+        # Both must have entered their respective authenticated contexts simultaneously
+        acc2_entered.wait(timeout=5.0)
+        self.assertTrue(acc1_entered.is_set())
+        self.assertTrue(acc2_entered.is_set())
+
+        acc1_can_exit.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+
+    def test_deploy_not_blocked_by_status_polling_on_other_account(self):
+        """A deployment upload on acc-2 proceeds concurrently without waiting for polling on acc-1."""
+        from Orchestrator.kaggle_auth import KaggleService
+        import threading
+        service = KaggleService()
+        acc1 = AccountState(username="acc-poll", kaggle_api_token="KGAT_tok1")
+        acc2 = AccountState(username="acc-deploy", kaggle_api_token="KGAT_tok2")
+
+        polling_active = threading.Event()
+        deploy_finished = threading.Event()
+        release_poll = threading.Event()
+
+        def _status_poll():
+            with service._authenticated_api(acc1) as api:
+                polling_active.set()
+                release_poll.wait(timeout=5.0)
+
+        def _deploy_upload():
+            polling_active.wait(timeout=5.0)
+            with service._authenticated_api(acc2) as api:
+                deploy_finished.set()
+
+        t_poll = threading.Thread(target=_status_poll)
+        t_deploy = threading.Thread(target=_deploy_upload)
+        t_poll.start()
+        t_deploy.start()
+
+        # Deploy finishes even while poll is still holding acc1's context
+        deploy_finished.wait(timeout=5.0)
+        self.assertTrue(deploy_finished.is_set())
+
+        release_poll.set()
+        t_poll.join(timeout=5.0)
+        t_deploy.join(timeout=5.0)
+
+    def test_account_lock_timeout_raises_typed_error(self):
+        """When an account lock cannot be acquired within timeout, raises KaggleAccountOperationError."""
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
+        acc = AccountState(username="acc-timeout", kaggle_api_token="KGAT_tok")
+
+        mock_lock = MagicMock()
+        mock_lock.acquire.return_value = False
+        with patch.object(service, "_get_account_lock", return_value=mock_lock):
+            with self.assertRaises(KaggleAccountOperationError) as ctx:
+                with service._authenticated_api(acc):
+                    pass
+            self.assertEqual(ctx.exception.account_id, "acc-timeout")
+            self.assertIn("timed out", str(ctx.exception).lower())
+
+    def test_client_caching_and_reuse_per_account(self):
+        """KaggleApi instances are cached and reused per account, refreshing when token changes."""
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
+        acc = AccountState(username="acc-cache", kaggle_api_token="KGAT_tok1")
+
+        with service._authenticated_api(acc) as api1:
+            pass
+        with service._authenticated_api(acc) as api2:
+            pass
+
+        self.assertIs(api1, api2)
+
+        # Updating token constructs a new client with the updated token
+        acc.kaggle_api_token = "KGAT_tok2"
+        with service._authenticated_api(acc) as api3:
+            pass
+
+        self.assertIsNot(api1, api3)
+        self.assertEqual(api3.config_values[api3.CONFIG_NAME_TOKEN], "KGAT_tok2")
+
+    def test_state_persistence_dirty_check_and_compact_json(self):
+        """save_state skips write when clean (_dirty=False) and saves compact JSON without indent."""
+        from Orchestrator.state import StateManager
+        orch = Orchestrator()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            orch.state = StateManager(state_file)
+            orch._dirty = False
+
+            with patch.object(orch.state, "save") as mock_save:
+                orch.save_state(force=False)
+                mock_save.assert_not_called()
+
+            # When marked dirty, it saves and resets _dirty
+            orch._dirty = True
+            orch.save_state(force=False)
+            self.assertFalse(orch._dirty)
+            self.assertTrue(os.path.exists(state_file))
+
+            with open(state_file, "r") as f:
+                content = f.read()
+            # Compact serialization: no trailing whitespace or newline indentation per key
+            self.assertNotIn("  ", content)
+
+    def test_redis_batch_save_pipelining(self):
+        """RedisStore.save_deployments_batch uses un-transacted pipeline for batch write."""
+        fake_redis = MagicMock()
+        fake_pipe = MagicMock()
+        fake_redis.pipeline.return_value = fake_pipe
+
+        from Orchestrator.state import RedisStore
+        store = RedisStore()
+        store._client = fake_redis
+        store._disabled = False
+
+        deployments = {
+            "d1": {"deployment_id": "d1", "status": "running"},
+            "d2": {"deployment_id": "d2", "status": "idle"},
+        }
+        res = store.save_deployments_batch(deployments, ttl=3600)
+        self.assertTrue(res)
+        fake_redis.pipeline.assert_called_once_with(transaction=False)
+        self.assertEqual(fake_pipe.set.call_count, 2)
+        fake_pipe.execute.assert_called_once()
+
+    def test_redis_load_all_deployments_scan_iter_and_mget(self):
+        """RedisStore.load_all_deployments uses scan_iter and mget in a single batch fetch."""
+        fake_redis = MagicMock()
+        fake_redis.scan_iter.return_value = ["orch:dep:d1", "orch:dep:d2"]
+        fake_redis.mget.return_value = [
+            '{"deployment_id": "d1", "status": "running"}',
+            '{"deployment_id": "d2", "status": "completed"}',
+        ]
+
+        from Orchestrator.state import RedisStore
+        store = RedisStore()
+        store._client = fake_redis
+        store._disabled = False
+
+        deployments = store.load_all_deployments()
+        self.assertEqual(set(deployments.keys()), {"d1", "d2"})
+        self.assertEqual(deployments["d1"]["status"], "running")
+        fake_redis.mget.assert_called_once_with(["orch:dep:d1", "orch:dep:d2"])
+
+    def test_websocket_broadcast_concurrent_fanout(self):
+        """WebSocket broadcast pre-serializes once and sends to clients concurrently."""
+        from Orchestrator.worker_pool import WebSocketManager
+        mgr = WebSocketManager()
+        c1 = MagicMock()
+        c2 = MagicMock()
+        c1.send_text = AsyncMock()
+        c2.send_text = AsyncMock()
+        mgr.clients = {c1, c2}
+
+        payload = {"event": "test_event", "value": 42}
+        asyncio.run(mgr.broadcast(payload))
+
+        expected_text = json.dumps(payload, default=str)
+        c1.send_text.assert_called_once_with(expected_text)
+        c2.send_text.assert_called_once_with(expected_text)
+
+    def test_indexed_active_deployments_for_account(self):
+        """Active deployments lookup uses in-memory index for fast O(1) query."""
+        orch = Orchestrator()
+        d1 = DeploymentState(deployment_id="d1", account_id="acc-x", notebook_status="running")
+        d2 = DeploymentState(deployment_id="d2", account_id="acc-y", notebook_status="running")
+        d3 = DeploymentState(deployment_id="d3", account_id="acc-x", notebook_status="completed")
+
+        orch.deployments["d1"] = d1
+        orch._index_deployment(d1)
+        orch.deployments["d2"] = d2
+        orch._index_deployment(d2)
+        orch.deployments["d3"] = d3
+        orch._index_deployment(d3)
+
+        active_x = orch.active_deployments_for_account("acc-x")
+        self.assertEqual([d.deployment_id for d in active_x], ["d1"])
+
+        active_y = orch.active_deployments_for_account("acc-y")
+        self.assertEqual([d.deployment_id for d in active_y], ["d2"])
+
+        orch._remove_deployment_record("d1")
+        self.assertEqual(orch.active_deployments_for_account("acc-x"), [])
+
+    def test_huggingface_service_lru_cache_bounds(self):
+        """HuggingFaceService bounds cache entries and evicts oldest items."""
+        from Orchestrator.deployment import HuggingFaceService
+        hf = HuggingFaceService(max_cache_size=3)
+        now = time.time()
+        hf._cache["repo1"] = (["f1.gguf"], now)
+        hf._cache["repo2"] = (["f2.gguf"], now)
+        hf._cache["repo3"] = (["f3.gguf"], now)
+        hf._cache["repo4"] = (["f4.gguf"], now)
+        hf._prune_cache()
+
+        self.assertNotIn("repo1", hf._cache)
+        self.assertEqual(len(hf._cache), 3)
+        self.assertIn("repo4", hf._cache)
+
+    def test_explicit_mutations_survive_reload_without_status_poll(self):
+        """Rotation state, lock toggle, settings update, and deletion persist unconditionally."""
+        from Orchestrator.state import StateManager
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            orch = Orchestrator()
+            orch.state = StateManager(state_file)
+
+            # 1. Lock toggle
+            d1 = DeploymentState(deployment_id="dep-lock", account_id="acc-1", notebook_status="running", kill_locked=False)
+            orch.deployments["dep-lock"] = d1
+            orch._index_deployment(d1)
+            orch._dirty = False  # Ensure we test that the mutator forces/marks save
+
+            # Simulate toggle_deployment_lock
+            d1.kill_locked = True
+            orch.save_state()  # default force=True
+
+            reloaded = Orchestrator()
+            reloaded.state = StateManager(state_file)
+            _, deps, _ = reloaded.state.load()
+            self.assertTrue(deps["dep-lock"].kill_locked)
+
+            # 2. Rotation transition
+            d1.rotation_status = "rotating"
+            d1.rotation_parent_id = "parent-123"
+            orch.save_state()
+
+            reloaded = Orchestrator()
+            reloaded.state = StateManager(state_file)
+            _, deps, _ = reloaded.state.load()
+            self.assertEqual(deps["dep-lock"].rotation_status, "rotating")
+            self.assertEqual(deps["dep-lock"].rotation_parent_id, "parent-123")
+
+            # 3. Settings update
+            orch.runtime_settings.session_limit_hours = 8.5
+            orch.save_state()
+
+            reloaded = Orchestrator()
+            reloaded.state = StateManager(state_file)
+            _, _, settings = reloaded.state.load()
+            self.assertEqual(settings.get("runtime_settings", {}).get("session_limit_hours"), 8.5)
+
+            # 4. Deletion
+            orch._remove_deployment_record("dep-lock")
+            orch.save_state()
+
+            reloaded = Orchestrator()
+            reloaded.state = StateManager(state_file)
+            _, deps, _ = reloaded.state.load()
+            self.assertNotIn("dep-lock", deps)
+
+    def test_state_manager_concurrent_saves_use_unique_temp_files(self):
+        """Concurrent StateManager saves use unique temp files and write atomically under lock."""
+        from Orchestrator.state import StateManager
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            mgr = StateManager(state_file)
+
+            temp_files_seen = set()
+            orig_replace = os.replace
+
+            def _tracking_replace(src, dst):
+                temp_files_seen.add(src)
+                orig_replace(src, dst)
+
+            import threading
+            with patch("Orchestrator.state.os.replace", side_effect=_tracking_replace):
+                threads = []
+                for i in range(5):
+                    d = {"dep": DeploymentState(deployment_id=f"d{i}", account_id=f"acc{i}")}
+                    t = threading.Thread(target=mgr.save, args=({}, d))
+                    threads.append(t)
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+            # All 5 concurrent saves used distinct temp paths
+            self.assertEqual(len(temp_files_seen), 5)
+            # The final file is valid JSON
+            with open(state_file, "r") as f:
+                loaded = json.load(f)
+            self.assertIn("deployments", loaded)
+
+    def test_reconciliation_probes_discovered_notebook_status(self):
+        """Reconciliation always probes live Kaggle status and creates deployment record."""
+        orch = Orchestrator()
+        acc = AccountState(username="acc-rec", kaggle_api_token="KGAT_tok")
+        orch.accounts["acc-rec"] = acc
+
+        from Orchestrator.config import NOTEBOOK_SLUG_PREFIX
+        slug = f"{NOTEBOOK_SLUG_PREFIX}dep-opt"
+        discovered_nb = {
+            "slug": slug,
+            "last_run_time": time.time(),
+        }
+
+        orch.kaggle.list_notebooks = AsyncMock(return_value=[discovered_nb])
+        orch.kaggle.get_notebook_status = AsyncMock(return_value="running")
+
+        asyncio.run(orch._reconcile_account_deployment(acc))
+
+        orch.kaggle.get_notebook_status.assert_called_once()
+        self.assertIn("dep-opt", orch.deployments)
+        self.assertEqual(orch.deployments["dep-opt"].notebook_status, "running")
+
+    def test_out_of_order_saves_prevented_by_monotonic_revision(self):
+        """Older revision write cannot overwrite newer revision write even if executed out of order."""
+        from Orchestrator.state import StateManager
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            mgr = StateManager(state_file)
+
+            data_rev1 = {"accounts": {}, "deployments": {"d1": {"status": "old_rev1"}}, "settings": {}}
+            data_rev2 = {"accounts": {}, "deployments": {"d1": {"status": "new_rev2"}}, "settings": {}}
+
+            # rev 2 arrives and writes first
+            success2 = mgr.save_data(data_rev2["accounts"], data_rev2["deployments"], revision=2)
+            self.assertTrue(success2)
+
+            # rev 1 arrives late (simulating out-of-order threadpool execution)
+            success1 = mgr.save_data(data_rev1["accounts"], data_rev1["deployments"], revision=1)
+            # Must be dropped (not overwrite rev 2)
+            self.assertFalse(success1)
+
+            # Verify that rev 2 state survives on disk
+            with open(state_file, "r") as f:
+                loaded = json.load(f)
+            self.assertEqual(loaded["deployments"]["d1"]["status"], "new_rev2")
+
+    def test_account_deletion_cleans_deployment_index(self):
+        """Deleting an account removes its key from _account_deployments index."""
+        orch = Orchestrator()
+        acc = AccountState(username="acc-delete-idx", kaggle_api_token="KGAT_tok")
+        orch.accounts["acc-delete-idx"] = acc
+        orch._account_deployments["acc-delete-idx"] = set()
+
+        # Add a stopped deployment
+        d = DeploymentState(deployment_id="d-term", account_id="acc-delete-idx", notebook_status="stopped")
+        orch.deployments["d-term"] = d
+        orch._index_deployment(d)
+        self.assertIn("acc-delete-idx", orch._account_deployments)
+
+        # Delete account
+        asyncio.run(orch.delete_account("acc-delete-idx"))
+        self.assertNotIn("acc-delete-idx", orch.accounts)
+        self.assertNotIn("acc-delete-idx", orch._account_deployments)
+
+    def test_detached_snapshot_serialization_preserves_workload_spec(self):
+        """Detached snapshot round-trips complex workload_spec and nested config exactly."""
+        from Orchestrator.state import StateManager
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "state.json")
+            orch = Orchestrator()
+            orch.state = StateManager(state_file)
+
+            spec = {
+                "notebook_json": {"cells": [{"cell_type": "code", "source": ["print(1)"]}], "nbformat": 4},
+                "nested_config": {"threads": 4, "spec_type": "draft-mtp", "features": [1, 2, 3]},
+            }
+            d = DeploymentState(
+                deployment_id="dep-spec",
+                account_id="acc-spec",
+                notebook_status="running",
+                workload_type="notebook",
+                workload_spec=spec,
+                config={"llama_cpp": {"context_size": 4096}},
+            )
+            orch.deployments["dep-spec"] = d
+            orch._index_deployment(d)
+
+            orch.save_state()
+
+            reloaded = Orchestrator()
+            reloaded.state = StateManager(state_file)
+            _, deps, _ = reloaded.state.load()
+            self.assertIn("dep-spec", deps)
+            loaded_dep = deps["dep-spec"]
+            self.assertEqual(loaded_dep.workload_spec, spec)
+            self.assertEqual(loaded_dep.config, {"llama_cpp": {"context_size": 4096}})
+
+    def test_same_account_deploy_lock_timeout_returns_503(self):
+        """When an account lock wait times out, deploy route returns HTTP 503 with Retry-After header."""
+        orch = _seed_orch(max_per_account=5)
+        _add_account(orch, "acc-busy", quota=100)
+        orch.generator = MagicMock()
+        orch.generator.generate.return_value = {"cells": []}
+
+        # Simulate lock timeout during upload_notebook
+        orch.kaggle.upload_notebook = AsyncMock(
+            side_effect=KaggleAccountOperationError(
+                "Operation timed out waiting for account lock for acc-busy",
+                account_id="acc-busy"
+            )
+        )
+
+        app = create_app(orch)
+        client = TestClient(app)
+        headers = {"Authorization": f"Bearer {SECRET}"}
+
+        res = client.post(
+            "/api/deployments",
+            headers=headers,
+            json={
+                "account_id": "acc-busy",
+                "workload_type": "model",
+                "model_repo": "r/m",
+                "model_file": "m.gguf",
+                "model_name": "m",
+            },
+        )
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.headers.get("retry-after"), "5")
+        self.assertIn("temporarily busy", res.json()["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
