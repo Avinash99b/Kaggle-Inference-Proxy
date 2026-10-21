@@ -51,8 +51,15 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "stream_ping_interval_seconds": 1.0,
     "stalled_stream_grace_seconds": 15,
     "websocket": {
+        # Informational: the proxy itself does not poll; workers drive
+        # liveness by sending heartbeats every few seconds (5s in the worker's
+        # transport.heartbeat_interval_seconds).
         "heartbeat_interval_seconds": 20,
         "heartbeat_timeout_seconds": 60,
+        # Keep a bound socket's worker_id for this long after its last
+        # heartbeat before a *different* process may evict it. Set well above
+        # the worker's 5s heartbeat interval and below heartbeat_timeout.
+        "takeover_guard_seconds": 12,
     },
     "retry": {
         "max_job_retries": 1,

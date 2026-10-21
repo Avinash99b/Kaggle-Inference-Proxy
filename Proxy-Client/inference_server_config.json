@@ -12,6 +12,9 @@
     "ws_ping_timeout_seconds": 45,
     "reconnect_initial_backoff_seconds": 2,
     "reconnect_max_backoff_seconds": 60,
+    "session_conflict_initial_backoff_seconds": 15,
+    "session_conflict_max_backoff_seconds": 60,
+    "reconnect_jitter_ratio": 0.2,
     "stream_token_stall_timeout_seconds": 300
   },
   "download": {

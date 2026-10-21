@@ -29,6 +29,103 @@ STREAM_QUEUE_MAXSIZE = 256
 _PENDING_SENTINEL_TASKS: Set[asyncio.Task] = set()
 
 
+# --------------------------------------------------------------------------- #
+# WebSocket session ownership
+# --------------------------------------------------------------------------- #
+
+# Close codes used on the worker WS channel (private-use range 4000-4999).
+WS_CLOSE_SESSION_TAKEOVER = 4000     # incumbent evicted: it had gone silent
+WS_CLOSE_DUPLICATE_SESSION = 4009    # newcomer refused: a live socket owns the id
+
+DEFAULT_TAKEOVER_GUARD_SECONDS = 12.0
+
+
+def takeover_guard_seconds() -> float:
+    """How long a bound-but-silent socket keeps its worker_id before we evict it.
+
+    A worker heartbeats every few seconds. If the most recent heartbeat is
+    inside this window the socket is presumed alive and must never be replaced
+    by a newcomer; otherwise a duplicate process (same WORKER_ID) and the real
+    worker would evict each other forever.
+    """
+    ws_cfg = CONFIG.get("websocket")
+    raw = (ws_cfg.get("takeover_guard_seconds", DEFAULT_TAKEOVER_GUARD_SECONDS)
+           if isinstance(ws_cfg, dict) else DEFAULT_TAKEOVER_GUARD_SECONDS)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_TAKEOVER_GUARD_SECONDS
+
+
+def incumbent_owns_session(worker: "WorkerState", now: Optional[float] = None) -> bool:
+    """True when the socket currently bound to ``worker`` is still heartbeating.
+
+    Callers must refuse (not evict) a new connection in that case. Eviction is
+    only safe once the incumbent has been silent for ``takeover_guard_seconds``.
+    """
+    if worker.ws is None or worker.last_heartbeat <= 0:
+        return False
+    now = time.time() if now is None else now
+    return (now - worker.last_heartbeat) <= takeover_guard_seconds()
+
+
+# Possible outcomes when a new authenticated WS connection claims a worker_id.
+SESSION_BIND = "bind"          # no incumbent: just bind
+SESSION_TAKEOVER = "takeover"  # evict the incumbent and bind the newcomer
+SESSION_REFUSE = "refuse"      # reject the newcomer; the incumbent keeps serving
+
+
+def resolve_session_action(worker: "WorkerState", newcomer_instance_id: Optional[str] = None,
+                           now: Optional[float] = None) -> str:
+    """Decide what to do with a new WS connection for an already-bound worker_id.
+
+    * No incumbent -> bind.
+    * Incumbent silent past the guard window -> takeover (recovers half-open
+      sockets, the case the 4000/session_takeover path exists for).
+    * Incumbent healthy and the newcomer is the *same process* reconnecting
+      (same ``instance_id``) -> takeover; its own old socket is dead by
+      definition, so waiting out the guard window would only stall recovery.
+    * Incumbent healthy and the newcomer is a different process -> refuse. Two
+      processes sharing a WORKER_ID would otherwise evict each other forever.
+
+    Callers must run the decision and the ``worker.ws = <new socket>`` bind with
+    no ``await`` in between, so two concurrent handshakes for one worker_id can
+    never both observe "no incumbent" and bind.
+    """
+    if worker.ws is None:
+        return SESSION_BIND
+    if not incumbent_owns_session(worker, now):
+        return SESSION_TAKEOVER
+    if newcomer_instance_id and worker.instance_id \
+            and newcomer_instance_id == worker.instance_id:
+        return SESSION_TAKEOVER
+    return SESSION_REFUSE
+
+
+_EVICTION_TASKS: Set[asyncio.Task] = set()
+
+
+def evict_replaced_ws(old_ws: Any, worker_id: str, reason: str = "session_takeover") -> None:
+    """Close a dethroned socket in the background.
+
+    The new connection is already bound when this runs, so a slow/half-open
+    peer must never delay the newcomer's handshake (or hold an ``await`` in the
+    takeover path).
+    """
+    async def _close() -> None:
+        try:
+            await old_ws.close(code=WS_CLOSE_SESSION_TAKEOVER, reason=reason)
+        except Exception as e:
+            logger.debug("Error closing replaced WS for worker '%s': %s", worker_id, e)
+
+    try:
+        task = asyncio.create_task(_close())
+    except RuntimeError:  # no running loop (defensive; the WS handler always has one)
+        return
+    _EVICTION_TASKS.add(task)
+    task.add_done_callback(_EVICTION_TASKS.discard)
+
+
 def push_stream_sentinel(queue: Optional[asyncio.Queue], item: Any,
                          job: Optional[Job] = None,
                          timeout: float = 10.0) -> Optional[asyncio.Task]:
@@ -87,6 +184,29 @@ class WorkerState:
         self.pending_kill_all: bool = False
         self.pending_reload_n_ctx: Optional[int] = None
         self.disconnected_at: Optional[float] = None
+
+        # Observability for duplicate-session attempts (two processes sharing
+        # one WORKER_ID). Conflicts are counted but must never evict the
+        # incumbent while it is healthy.
+        self.instance_id: Optional[str] = None
+        self.session_conflicts: int = 0
+        self.last_session_conflict_at: Optional[float] = None
+        self._session_conflict_logged_at: Optional[float] = None
+
+    def note_session_conflict(self) -> bool:
+        """Record a refused duplicate connection.
+
+        Returns True when the caller should log it (throttled to one line per
+        60s) so a duplicate instance retrying on a loop cannot flood the log.
+        """
+        now = time.time()
+        self.session_conflicts += 1
+        self.last_session_conflict_at = now
+        if (self._session_conflict_logged_at is None
+                or (now - self._session_conflict_logged_at) >= 60.0):
+            self._session_conflict_logged_at = now
+            return True
+        return False
 
     @property
     def effective_n_ctx(self) -> Optional[int]:
@@ -192,6 +312,11 @@ class WorkerState:
             "known_models": list(self.models.keys()),
             "queue_depth": self.qsize(),
             "pending_cancel_job_ids": list(self.pending_cancel_job_ids),
+            "instance_id": self.instance_id,
+            "session_conflicts": self.session_conflicts,
+            "last_session_conflict_age_seconds": (
+                round(time.time() - self.last_session_conflict_at, 1)
+                if self.last_session_conflict_at else None),
             "last_heartbeat_age_seconds": round(time.time() - self.last_heartbeat, 1)
             if self.last_heartbeat else None,
             "disconnected_for_seconds": round(time.time() - self.disconnected_at, 1)

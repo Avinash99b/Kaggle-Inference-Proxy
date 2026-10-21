@@ -54,11 +54,17 @@ from proxy_jobs import (
 )
 from proxy_workers import (
     REGISTRY,
+    SESSION_REFUSE,
+    SESSION_TAKEOVER,
+    WS_CLOSE_DUPLICATE_SESSION,
+    WS_CLOSE_SESSION_TAKEOVER,
     WorkerRegistry,
     WorkerState,
     apply_worker_hello,
+    evict_replaced_ws,
     push_stream_sentinel,
     replay_pending_worker_controls,
+    resolve_session_action,
     route_or_503,
     run_job_and_wait,
     worker_supports_real_streaming,
@@ -504,23 +510,63 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 return
 
             worker = await reg.get_or_create(worker_id)
+            instance_id = str(hello.get("instance_id") or "").strip()[:64] or None
+            action = resolve_session_action(worker, instance_id)
 
-            if worker.ws is not None:
+            if action == SESSION_REFUSE:
+                # A live socket already owns this worker_id. Refuse the
+                # newcomer instead of evicting the incumbent: two processes
+                # sharing one WORKER_ID would otherwise close each other's
+                # socket forever (the "session_takeover" ping-pong), killing
+                # in-flight generations on every cycle.
+                if worker.note_session_conflict():
+                    logger.warning(
+                        "[proxy] Refusing duplicate WS for worker '%s' (instance %s): the "
+                        "active connection (instance %s) is still heartbeating (%.1fs ago, "
+                        "%d conflict(s) so far). Not taking over.",
+                        worker_id, instance_id or "unknown", worker.instance_id or "unknown",
+                        time.time() - worker.last_heartbeat, worker.session_conflicts,
+                    )
+                try:
+                    await websocket.send_text(json.dumps({
+                        "type": "session_conflict",
+                        "reason": "duplicate_session",
+                        "worker_id": worker_id,
+                        "detail": (
+                            "another live connection owns this worker_id; "
+                            "this instance must not connect"
+                        ),
+                    }))
+                except Exception:
+                    pass
+                try:
+                    await websocket.close(
+                        code=WS_CLOSE_DUPLICATE_SESSION, reason="duplicate_session")
+                except Exception:
+                    pass
+                return
+
+            old_ws = None
+            if action == SESSION_TAKEOVER:
                 old_ws = worker.ws
                 old_hb_age = time.time() - worker.last_heartbeat if worker.last_heartbeat > 0 else 0.0
                 logger.warning(
                     "[proxy] Session takeover for worker '%s': evicting previous WS connection "
-                    "(last heartbeat %.1fs ago) and binding new authenticated WS connection.",
-                    worker_id, old_hb_age
+                    "(last heartbeat %.1fs ago, instance %s) and binding new authenticated WS "
+                    "connection (instance %s).",
+                    worker_id, old_hb_age, worker.instance_id or "unknown",
+                    instance_id or "unknown",
                 )
-                worker.ws = None
-                try:
-                    await old_ws.close(code=4000, reason="session_takeover")
-                except Exception as e:
-                    logger.debug("[proxy] Error closing replaced WS for worker '%s': %s", worker_id, e)
 
+            # Claim the session with no await between the decision above and this
+            # bind: concurrent handshakes for one worker_id can therefore never
+            # both see "no incumbent" and bind. The dethroned socket is closed
+            # in the background so a half-open peer cannot stall the newcomer.
             authed = True
             worker.ws = websocket
+            worker.instance_id = instance_id
+            if old_ws is not None:
+                evict_replaced_ws(old_ws, worker_id)
             apply_worker_hello(worker, hello.get("models", {}), "ws")
             await websocket.send_text(json.dumps({"type": "hello_ack"}))
             await replay_pending_worker_controls(worker)

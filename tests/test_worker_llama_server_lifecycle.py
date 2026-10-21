@@ -632,8 +632,13 @@ class TestReconnectBackoff(unittest.TestCase):
                     pass
 
         _run(scenario())
-        # initial 2s then doubling (config: initial 2, max 60)
-        self.assertEqual(sleeps[:3], [2, 4, 8])
+        # initial 2s then doubling (config: initial 2, max 60), each attempt
+        # carrying up to +20% jitter (reconnect_jitter_ratio) so workers that
+        # share a WORKER_ID never reconnect in lockstep.
+        self.assertEqual(len(sleeps), 3)
+        for observed, base in zip(sleeps, (2.0, 4.0, 8.0)):
+            self.assertGreaterEqual(observed, base)
+            self.assertLessEqual(observed, base * 1.2 + 1e-9)
         self.assertIsNone(client.current_ws)
 
 

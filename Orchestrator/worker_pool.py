@@ -1000,7 +1000,7 @@ class Orchestrator:
                     notebook_status=(
                         existing.notebook_status if existing is not None else "unknown"
                     ),
-                    worker_id=account.username,
+                    worker_id=f"{account.username}-{deployment_id}",
                     created_at=time.time(),
                     started_at=kaggle_last_run if kaggle_last_run is not None else time.time(),
                 )
@@ -1044,7 +1044,8 @@ class Orchestrator:
                     existing.notebook_url = notebook_url
                     existing.notebook_status = live_status
                     existing.account_id = account.username
-                    existing.worker_id = existing.worker_id or account.username
+                    existing.worker_id = existing.worker_id or (
+                        f"{account.username}-{deployment_id}")
                     existing.last_status_check = time.time()
                     if kaggle_last_run is not None:
                         existing.started_at = kaggle_last_run
@@ -1064,7 +1065,7 @@ class Orchestrator:
                         notebook_id=slug,
                         notebook_url=notebook_url,
                         notebook_status=live_status,
-                        worker_id=account.username,
+                        worker_id=f"{account.username}-{deployment_id}",
                         created_at=time.time(),
                         started_at=kaggle_last_run,
                         error_message=None,
@@ -1773,7 +1774,6 @@ class Orchestrator:
                 notebook_id="",
                 notebook_url="",
                 notebook_status="creating",
-                worker_id=account_id,
                 created_at=time.time(),
                 quota_reserved_seconds=0,
                 config=config,

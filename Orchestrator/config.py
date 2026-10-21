@@ -414,7 +414,14 @@ class DeploymentState:
         self.notebook_id = notebook_id
         self.notebook_url = notebook_url
         self.notebook_status = notebook_status
-        self.worker_id = worker_id or self.username
+        # WORKER_ID must be unique per *deployment*, not per account: a Kaggle
+        # account can run several deployments at once (rotation overlap,
+        # redeploys with max_deployments_per_account >= 2). If they all used the
+        # account name, every deployment would connect to the proxy with the
+        # same worker_id and evict the others in an endless session_takeover
+        # loop.
+        self.worker_id = worker_id or (
+            f"{self.username}-{deployment_id}" if deployment_id else self.username)
         self.created_at = created_at if created_at is not None else time.time()
         self.mmproj_file = mmproj_file
         self.started_at = started_at

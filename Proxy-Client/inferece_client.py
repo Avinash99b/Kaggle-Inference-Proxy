@@ -40,12 +40,14 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import random
 import signal
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import uuid
 from typing import Any, Dict, Optional
 
 from llama_server_binary import (
@@ -118,6 +120,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "ws_ping_timeout_seconds": 45,
         "reconnect_initial_backoff_seconds": 2,
         "reconnect_max_backoff_seconds": 60,
+        # A duplicate instance sharing this WORKER_ID is refused by the proxy
+        # while the real worker is alive. Back off politely (and long) instead
+        # of hammering the proxy every 2s.
+        "session_conflict_initial_backoff_seconds": 15,
+        "session_conflict_max_backoff_seconds": 60,
+        "reconnect_jitter_ratio": 0.2,
         "stream_token_stall_timeout_seconds": 300,
     },
     "download": {"max_retries": 4, "retry_backoff_seconds": 5},
@@ -958,6 +966,20 @@ def run_job_streaming(payload: dict, job_id: str, on_chunk) -> dict:
 _STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=2, thread_name_prefix="inference_stream")
 
+# Close codes the proxy uses when a worker_id is already owned elsewhere:
+# 4000 = this (now silent) socket was evicted, 4009 = the proxy refused us.
+SESSION_CONFLICT_CLOSE_CODES = (4000, 4009)
+
+
+class SessionConflictError(ConnectionError):
+    """Another live worker instance owns this WORKER_ID on the proxy."""
+
+
+def _is_session_conflict(exc: BaseException) -> bool:
+    if isinstance(exc, SessionConflictError):
+        return True
+    return getattr(exc, "code", None) in SESSION_CONFLICT_CLOSE_CODES
+
 
 class ProxyClient:
     def __init__(self, config: dict, target_model_id: str, target_repo: str,
@@ -971,6 +993,12 @@ class ProxyClient:
         self.ws_url = self.proxy_url.replace("http://", "ws://").replace(
             "https://", "wss://") + config["transport"]["ws_path"]
         self.worker_id = config["worker_id"]
+        # Identifies this process in proxy logs so duplicate WORKER_IDs can be
+        # told apart ("who is the other instance?"). Advisory only: the proxy
+        # decides session ownership from it *after* the HMAC hello is verified,
+        # so it is never trusted from an unauthenticated peer, and it is not
+        # persisted (a restarted process is always a new instance).
+        self.instance_id = uuid.uuid4().hex[:12]
         self.secret = config["worker_shared_secret"]
         self.seen_job_ids = collections.OrderedDict()
         self.ws_failures = 0
@@ -1291,6 +1319,15 @@ class ProxyClient:
         t_cfg = self.config["transport"]
         backoff = float(t_cfg.get("reconnect_initial_backoff_seconds", 2))
         max_backoff = float(t_cfg.get("reconnect_max_backoff_seconds", 60))
+        conflict_backoff = float(
+            t_cfg.get("session_conflict_initial_backoff_seconds", 15))
+        conflict_max = float(t_cfg.get("session_conflict_max_backoff_seconds", 60))
+        jitter_ratio = max(0.0, float(t_cfg.get("reconnect_jitter_ratio", 0.2)))
+
+        def _jittered(delay: float) -> float:
+            # Small jitter so multiple workers never reconnect in lockstep.
+            return delay * (1.0 + random.random() * jitter_ratio)
+
         while True:
             try:
                 self._ensure_send_lock()
@@ -1300,11 +1337,15 @@ class ProxyClient:
                     ping_timeout=t_cfg.get("ws_ping_timeout_seconds", 45),
                 ) as ws:
                     hello = {"type": "hello",
+                             "instance_id": self.instance_id,
                              "models": {self.target_model_id: self._worker_model_payload()},
                              **self._sign()}
                     await self._ws_send(ws, hello)
                     ack_raw = await asyncio.wait_for(ws.recv(), timeout=15)
                     ack = json.loads(ack_raw)
+                    if ack.get("type") == "session_conflict":
+                        raise SessionConflictError(
+                            ack.get("detail") or ack.get("reason") or "duplicate session")
                     if ack.get("type") != "hello_ack":
                         raise ConnectionError(f"Handshake rejected: {ack}")
 
@@ -1313,6 +1354,8 @@ class ProxyClient:
                     logger.info("Ready to serve inference requests.")
                     self.ws_failures = 0
                     backoff = float(t_cfg.get("reconnect_initial_backoff_seconds", 2))
+                    conflict_backoff = float(
+                        t_cfg.get("session_conflict_initial_backoff_seconds", 15))
 
                     heartbeat_task = asyncio.create_task(self._ws_heartbeat_loop(ws))
                     try:
@@ -1365,10 +1408,26 @@ class ProxyClient:
                 raise
             except Exception as e:
                 self.ws_failures += 1
+                if _is_session_conflict(e):
+                    # Someone else is already serving as this WORKER_ID (a
+                    # second notebook/process, usually left over from a previous
+                    # run or from two deployments on the same Kaggle account).
+                    # Stay in standby and back off long instead of fighting for
+                    # the session, which would kill inference on every cycle.
+                    delay = _jittered(conflict_backoff)
+                    conflict_backoff = min(conflict_max, conflict_backoff * 2)
+                    logger.warning(
+                        "Duplicate WORKER_ID conflict (%s): another live worker instance owns "
+                        "worker_id=%r on the proxy. This instance stays idle and retries in %.0fs. "
+                        "Stop the duplicate notebook/process, or give each worker a unique "
+                        "WORKER_ID.", e, self.worker_id, delay)
+                    await asyncio.sleep(delay)
+                    continue
+                delay = _jittered(backoff)
                 logger.warning(
                     "WebSocket connection failed/dropped (%s). Reconnecting in %.1fs... "
-                    "(failures=%d)", e, backoff, self.ws_failures)
-                await asyncio.sleep(backoff)
+                    "(failures=%d)", e, delay, self.ws_failures)
+                await asyncio.sleep(delay)
                 backoff = min(max_backoff, backoff * 2)
 
     async def _ws_heartbeat_loop(self, ws):
