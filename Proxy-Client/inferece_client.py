@@ -776,9 +776,14 @@ class BackendManager:
             raise RuntimeError("backend_not_ready: backend client is unavailable")
         return client
 
-    def cancel(self) -> bool:
+    def cancel(self, job_id: Optional[str] = None) -> bool:
+        """Abort the backend request, scoped to ``job_id`` when given.
+
+        A cancel for a job that is not the one currently on the wire is recorded
+        but must never abort the request in flight (see LlamaServerClient.cancel).
+        """
         client = self.client
-        return client.cancel() if client else False
+        return client.cancel(job_id) if client else False
 
     def reload(self, n_ctx: int) -> bool:
         """Restart with a new context size (dashboard reload_model).
@@ -906,7 +911,7 @@ def run_job(payload: dict, job_id: str) -> dict:
     MODELS.status = "busy"
     start = time.time()
     try:
-        result = BACKEND.get_client().run_job(payload)
+        result = BACKEND.get_client().run_job(payload, job_id)
         elapsed = time.time() - start
         usage = result.get("usage", {})
         logger.info("Job %s (%s) completed in %.2fs (completion_tokens=%s).",
@@ -945,7 +950,7 @@ def run_job_streaming(payload: dict, job_id: str, on_chunk) -> dict:
     MODELS.status = "busy"
     start = time.time()
     try:
-        result = BACKEND.get_client().run_job_streaming(payload, on_chunk)
+        result = BACKEND.get_client().run_job_streaming(payload, on_chunk, job_id)
         ttft = result.get("ttft_ms")
         logger.info("Streaming job %s completed in %.2fs%s.", job_id,
                     time.time() - start,
@@ -1188,7 +1193,7 @@ class ProxyClient:
                 if time.monotonic() - last_activity > stall_timeout:
                     logger.warning("Streaming job %s produced no output for %ss; treating as stalled.",
                                    job_id, stall_timeout)
-                    await self._cancel_active()
+                    await self._cancel_active(job_id)
                     queue.put_nowait({
                         "__error__": f"inference_error: no output for {stall_timeout}s, job stalled"
                     })
@@ -1312,8 +1317,11 @@ class ProxyClient:
             except (asyncio.CancelledError, Exception):
                 pass
 
-    async def _cancel_active(self) -> None:
-        await self.loop.run_in_executor(None, BACKEND.cancel)
+    async def _cancel_active(self, job_id: Optional[str] = None) -> bool:
+        """Abort the backend request for `job_id` (its socket is closed, so
+        llama-server stops generating that request; the server itself is left
+        running). Returns True when a request was actually aborted."""
+        return await self.loop.run_in_executor(None, BACKEND.cancel, job_id)
 
     async def run_websocket_forever(self):
         t_cfg = self.config["transport"]
@@ -1378,7 +1386,15 @@ class ProxyClient:
                             elif mtype == "cancel":
                                 job_id = msg.get("job_id")
                                 if job_id:
-                                    await self._cancel_active()
+                                    # Abort exactly this job's llama-server
+                                    # request (socket close, not a process kill).
+                                    # A cancel that arrives for a job which is no
+                                    # longer active is ignored rather than
+                                    # aborting whatever is on the wire now.
+                                    aborted = await self._cancel_active(job_id)
+                                    logger.info("Cancel for job %s: backend request %s.",
+                                                job_id,
+                                                "aborted" if aborted else "not active (ignored)")
                                     task = self.active_job_tasks.get(job_id)
                                     if task is not None and not task.done():
                                         task.cancel()

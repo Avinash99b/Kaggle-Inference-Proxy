@@ -496,7 +496,9 @@ class TestJobForwarding(unittest.TestCase):
         with patch.object(w.BACKEND, "get_client", return_value=fake_client):
             outcome = w.run_job({"kind": "chat", "messages": []}, "j1")
         self.assertEqual(outcome["result"]["text"], "ok")
+        # The job id must reach the backend client: cancellation is job-scoped.
         fake_client.run_job.assert_called_once()
+        self.assertEqual(fake_client.run_job.call_args[0][1], "j1")
 
     def test_run_job_rejects_unknown_model(self):
         outcome = w.run_job({"kind": "chat", "model": "other/model"}, "j1")
@@ -514,7 +516,7 @@ class TestJobForwarding(unittest.TestCase):
     def test_run_job_streaming_forwards_chunks(self):
         fake_client = MagicMock()
 
-        def fake_stream(payload, on_chunk):
+        def fake_stream(payload, on_chunk, job_id=None):
             on_chunk("a", None, None, None)
             return {"text": "a", "finish_reason": "stop", "usage": {}}
 
@@ -525,6 +527,7 @@ class TestJobForwarding(unittest.TestCase):
                                          lambda *a: received.append(a))
         self.assertEqual(result["text"], "a")
         self.assertEqual(received[0][0], "a")
+        self.assertEqual(fake_client.run_job_streaming.call_args[0][2], "j1")
 
 
 class TestShutdownHandling(unittest.TestCase):

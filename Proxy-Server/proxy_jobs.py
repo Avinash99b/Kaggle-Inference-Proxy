@@ -30,6 +30,15 @@ from proxy_config import (
 # Job dataclass
 # --------------------------------------------------------------------------- #
 
+class ClientDisconnected(Exception):
+    """The OpenAI client went away before the worker returned a result.
+
+    Raised (via ``job.error``) by the return-path liveness watcher so the
+    request handler can answer with 499 instead of logging a bogus 5xx for a
+    client-caused abort.
+    """
+
+
 @dataclass
 class Job:
     id: str
@@ -434,7 +443,11 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     """
     role_sent = False
     last_finish_reason = None
-    exiting_via_generator_exit = False
+    # Set whenever the client is gone: Starlette tears this generator down with
+    # GeneratorExit *or* (uvicorn advertises ASGI spec 2.3, so StreamingResponse's
+    # listen_for_disconnect path applies) by cancelling it, which arrives as
+    # asyncio.CancelledError. Both mean "stop working on this request".
+    client_gone = False
     had_fatal_write_error = False
     saw_content = False
     saw_tool_calls = False
@@ -484,12 +497,18 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
             if not job.cancel_requested:
                 await worker.request_cancel(job.id, f"no return path: {reason}")
         worker.in_flight_jobs = max(0, worker.in_flight_jobs - 1)
-        job.error = RuntimeError(f"client disconnected: {reason}")
+        job.error = ClientDisconnected(f"client disconnected: {reason}")
         job.done_event.set()
         job.cancel_sentinels()
 
     try:
         while True:
+            # Stop producing as soon as we know the response is dead: the
+            # liveness watcher / stalled-stream watchdog mark the job abandoned
+            # and push sentinels to wake us, and writing to a gone client is
+            # wasted work at best.
+            if job.abandoned:
+                break
             try:
                 item = job.stream_queue.get_nowait()
             except asyncio.QueueEmpty:
@@ -656,8 +675,22 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 had_fatal_write_error = True
                 await abandon("content write failed")
                 raise
+    except asyncio.CancelledError:
+        # The client disconnected: Starlette cancels the response task (via its
+        # cancel scope) the moment the ASGI disconnect arrives. Without this
+        # branch the request would keep generating on the worker until it
+        # finished on its own. Schedule the cancel (a fresh asyncio task survives
+        # the cancel scope that is unwinding us) and stop: no further writes, and
+        # never yield while unwinding a cancellation.
+        client_gone = True
+        job.generator_exit_at = time.time()
+        if not job.done_event.is_set():
+            _abandon_task = asyncio.create_task(abandon("client disconnected"))
+            _abandon_task.add_done_callback(
+                lambda task: task.exception() if not task.cancelled() else None)
+        raise
     except GeneratorExit:
-        exiting_via_generator_exit = True
+        client_gone = True
         job.generator_exit_at = time.time()
         if not job.done_event.is_set():
             _abandon_task = asyncio.create_task(abandon("generator closed"))
@@ -667,7 +700,12 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         if job.liveness_task is not None and not job.liveness_task.done():
             job.liveness_task.cancel()
         job.cancel_sentinels()
-        if not exiting_via_generator_exit and not had_fatal_write_error:
+        # Nothing may be written back once the client is gone -- and yielding
+        # while a cancellation unwinds would swallow it. `job.abandoned` covers
+        # an abort decided elsewhere (liveness watcher / stalled-stream
+        # watchdog), which also means the response never completed.
+        client_gone = client_gone or had_fatal_write_error or job.abandoned
+        if not client_gone:
             if not saw_content and not saw_tool_calls and not saw_reasoning:
                 # A backend completion that produced nothing is a failure, not a
                 # useful empty success. This is exactly the GPT-OSS/OpenCode
@@ -771,7 +809,9 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 }
             log_proxy_request(
                 _endpoint, "POST", request_body or {}, _assembled,
-                500 if error_emitted else 200,
+                # A client that disconnected mid-stream is a 499 (client closed
+                # request), never a completed 200 or a server-side 5xx.
+                500 if error_emitted else (499 if client_gone else 200),
                 getattr(worker, "worker_id", None),
                 stream=True,
                 duration_ms=(time.perf_counter() - origin_t0) * 1000.0,

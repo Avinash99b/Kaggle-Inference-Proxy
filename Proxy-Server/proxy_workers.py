@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from fastapi import HTTPException, Request, WebSocket
 
 from proxy_config import CONFIG, logger, openai_error
-from proxy_jobs import Job
+from proxy_jobs import ClientDisconnected, Job
 
 
 # --------------------------------------------------------------------------- #
@@ -447,14 +447,25 @@ class WorkerRegistry:
     async def watch_job_liveness(self, worker: WorkerState, job: Job,
                                   request: Request) -> None:
         """Polls for a live return path once a second for as long as `job`
-        is neither finished nor already abandoned."""
+        is neither finished nor already abandoned.
+
+        Scope: a true streaming response is deliberately *not* watched here.
+        When its SSE generator starts it cancels this task, because Starlette's
+        `StreamingResponse` already reads the request's receive channel
+        (`listen_for_disconnect`); two concurrent readers of one ASGI connection
+        would race. A mid-stream disconnect is handled inside
+        `real_stream_generator` (GeneratorExit / CancelledError) instead. This
+        watcher therefore covers non-streaming requests and the window before a
+        streaming generator takes over.
+        """
         interval = CONFIG.get("client_disconnect_check_interval_seconds", 1.0)
         try:
             while not job.done_event.is_set() and not job.abandoned:
                 await asyncio.sleep(interval)
-                if job.done_event.is_set():
+                if job.done_event.is_set() or job.abandoned:
                     return
                 if job.stream_response_active:
+                    # The SSE generator owns disconnect detection from here on.
                     return
                 disconnected = False
                 try:
@@ -479,7 +490,8 @@ class WorkerRegistry:
                         job.done_event.set()
                         job.cancel_sentinels()
                         await worker.dec_in_flight()
-                        job.error = RuntimeError("client disconnected: no return path for job output")
+                        job.error = ClientDisconnected(
+                            "client disconnected: no return path for job output")
                     return
         except asyncio.CancelledError:
             return
@@ -751,6 +763,12 @@ async def run_job_and_wait(worker: WorkerState, kind: str, payload: dict,
         if job.error:
             raise job.error
         result = job.result
+    except ClientDisconnected as e:
+        # The caller aborted; nobody is waiting for a body, but the log must not
+        # present a client-caused abort as a server error.
+        raise HTTPException(status_code=499, detail=openai_error(
+            f"Client disconnected before the response was ready: {e}",
+            "client_disconnected"))
     except asyncio.TimeoutError:
         await reg.cancel_job_on_worker(worker, job, "request_timeout_seconds elapsed")
         raise HTTPException(status_code=504, detail=openai_error(

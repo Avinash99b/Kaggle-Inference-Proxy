@@ -27,6 +27,7 @@ Responsibilities:
 from __future__ import annotations
 
 import codecs
+import collections
 import json
 import logging
 import time
@@ -348,6 +349,9 @@ class LlamaServerClient:
     so ``cancel()`` can abort it by closing the socket.
     """
 
+    # How many "cancelled before it was issued" job ids to remember.
+    _PENDING_CANCEL_MAX = 128
+
     def __init__(self, base_url: str, request_timeout: Optional[float] = None,
                  stream_include_usage: bool = False):
         self.base_url = base_url.rstrip("/")
@@ -361,6 +365,12 @@ class LlamaServerClient:
         # Cancellation state for the request whose response is active; see
         # _ActiveRequest. Cleared when that request finishes.
         self._active_cancel_state: Optional[_ActiveRequest] = None
+        # Which job owns the backend right now, and the ids of jobs whose cancel
+        # arrived before their request was issued. Both exist so a cancellation
+        # can only ever abort the request it was meant for -- never the next one.
+        self._active_job_id: Optional[str] = None
+        self._pending_cancel_job_ids: "collections.OrderedDict[str, None]" = \
+            collections.OrderedDict()
         self._session = requests.Session() if requests is not None else None
 
     # -- request plumbing --------------------------------------------------
@@ -399,6 +409,9 @@ class LlamaServerClient:
         state = self._active_cancel_state
         if state is not None:
             state.cancelled = True
+        # Teardown aborts whatever is on the wire; any intent aimed at a job that
+        # has not started yet is moot.
+        self._pending_cancel_job_ids.clear()
         resp = self._active_response
         if resp is not None:
             try:
@@ -430,18 +443,38 @@ class LlamaServerClient:
             f"backend connection lost before the response was fully read "
             f"({self.base_url}): {type(exc).__name__}: {exc}")
 
-    def cancel(self) -> bool:
+    def cancel(self, job_id: Optional[str] = None) -> bool:
         """Abort the active HTTP response, if any. Returns True if aborted.
 
         The in-flight request is flagged as cancelled *before* the socket is
         closed, so its reader thread can tell an intentional abort apart from a
         real backend failure instead of logging a confusing urllib3 traceback.
+
+        ``job_id`` scopes the abort to one job:
+
+        * matching the in-flight request -> abort it;
+        * arriving before that job's request was issued -> remembered for that
+          job, so the request aborts the moment it is issued (or is never
+          issued at all);
+        * belonging to some other job -> does nothing to the request currently on
+          the wire (a late cancel must never kill the *next* generation).
         """
+        if job_id is not None and self._active_job_id is not None \
+                and self._active_job_id != job_id:
+            self._remember_pending_cancel(job_id)
+            logger.info("Cancel for job %s does not match active job %s; "
+                        "not aborting the active request.", job_id, self._active_job_id)
+            return False
+
         state = self._active_cancel_state
         if state is not None:
             state.cancelled = True
         resp = self._active_response
         if resp is None:
+            if job_id is not None:
+                # No request on the wire yet: remember the intent for this job so
+                # a request for it that is issued later aborts at once.
+                self._remember_pending_cancel(job_id)
             return False
         try:
             resp.close()
@@ -453,8 +486,67 @@ class LlamaServerClient:
             if self._active_response is resp:
                 self._active_response = None
 
+    # -- job-scoped request bookkeeping -------------------------------------
+    def _remember_pending_cancel(self, job_id: str) -> None:
+        """Record a cancel for a job whose request has not been issued yet.
+
+        Bounded: job ids are never reused, and a stale intent is harmless (it can
+        only match the job it names), but an unbounded set fed by a misbehaving
+        peer must not grow the worker's memory.
+        """
+        self._pending_cancel_job_ids[job_id] = None
+        self._pending_cancel_job_ids.move_to_end(job_id)
+        while len(self._pending_cancel_job_ids) > self._PENDING_CANCEL_MAX:
+            self._pending_cancel_job_ids.popitem(last=False)
+
+    def _begin_request(self, job_id: Optional[str]) -> bool:
+        """Claim the backend for ``job_id``.
+
+        Returns True when this job was already cancelled, so the request must not
+        be issued at all.
+        """
+        self._active_job_id = job_id
+        if job_id is None or job_id not in self._pending_cancel_job_ids:
+            return False
+        del self._pending_cancel_job_ids[job_id]
+        logger.info("Job %s was cancelled before its backend request was "
+                    "issued; not starting it.", job_id)
+        return True
+
+    def _finish_request(self, resp, state: "_ActiveRequest",
+                        job_id: Optional[str] = None) -> None:
+        """Release the backend: clear this request's state and close it.
+
+        Only the fields that still belong to *this* request are cleared: a job
+        that finishes while a newer one is already on the wire (two executor
+        threads can overlap) must not hand its job id or states over to it.
+        """
+        if self._active_response is resp:
+            self._active_response = None
+        if self._active_cancel_state is state:
+            self._active_cancel_state = None
+        if self._active_job_id == job_id:
+            self._active_job_id = None
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    def _abort_if_cancelled_early(self, job_id: Optional[str],
+                                  state: "_ActiveRequest", resp) -> None:
+        """Abort a request whose cancel landed while it was being issued."""
+        if job_id is None or job_id not in self._pending_cancel_job_ids:
+            return
+        del self._pending_cancel_job_ids[job_id]
+        state.cancelled = True
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise BackendCancelled("backend request cancelled before it produced output")
+
     # -- non-streaming -----------------------------------------------------
-    def run_job(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def run_job(self, payload: Dict[str, Any], job_id: Optional[str] = None) -> Dict[str, Any]:
         kind = payload.get("kind", "chat")
         path = backend_path_for_kind(kind)
         if kind == "chat":
@@ -467,23 +559,20 @@ class LlamaServerClient:
         # backend does not expect.
         if kind != "embeddings":
             body["stream"] = False
+        if self._begin_request(job_id):
+            self._active_job_id = None
+            raise BackendCancelled("backend request cancelled before issue")
         resp = self._post(path, body, stream=False)
         state = _ActiveRequest()
         self._active_response = resp
         self._active_cancel_state = state
         try:
+            self._abort_if_cancelled_early(job_id, state, resp)
             data = resp.json()
         except Exception as exc:
             raise self._classify_read_failure(state, exc) from exc
         finally:
-            if self._active_response is resp:
-                self._active_response = None
-            if self._active_cancel_state is state:
-                self._active_cancel_state = None
-            try:
-                resp.close()
-            except Exception:
-                pass
+            self._finish_request(resp, state, job_id)
         return normalize_completion_response(kind, data)
 
     # -- streaming ---------------------------------------------------------
@@ -491,6 +580,7 @@ class LlamaServerClient:
         self,
         payload: Dict[str, Any],
         on_chunk: Callable[[Optional[str], Optional[str], Optional[List[dict]], Optional[dict], Optional[str]], None],
+        job_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Stream a chat/completion job.
 
@@ -520,6 +610,9 @@ class LlamaServerClient:
             body["stream_options"] = {"include_usage": True}
 
         request_started_at = time.perf_counter()
+        if self._begin_request(job_id):
+            self._active_job_id = None
+            raise BackendCancelled("backend request cancelled before issue")
         resp = self._post(path, body, stream=True)
         state = _ActiveRequest()
         self._active_response = resp
@@ -584,7 +677,13 @@ class LlamaServerClient:
                          event.get("usage"), reasoning_delta)
 
         try:
+            self._abort_if_cancelled_early(job_id, state, resp)
             for chunk in _iter_chunks(resp):
+                # Deterministic mid-stream abort: cancel() also closes the
+                # response, but checking the flag means a cancel already applied
+                # by the reader loop is never missed between chunks.
+                if state.cancelled:
+                    raise BackendCancelled("backend request cancelled")
                 for data in parser.feed(chunk):
                     if data.strip() == "[DONE]":
                         got_done = True
@@ -612,14 +711,7 @@ class LlamaServerClient:
             # happened instead of the raw urllib3 internals.
             raise self._classify_read_failure(state, exc) from exc
         finally:
-            if self._active_response is resp:
-                self._active_response = None
-            if self._active_cancel_state is state:
-                self._active_cancel_state = None
-            try:
-                resp.close()
-            except Exception:
-                pass
+            self._finish_request(resp, state, job_id)
 
         result: Dict[str, Any] = {
             "text": "".join(accumulated_text),
