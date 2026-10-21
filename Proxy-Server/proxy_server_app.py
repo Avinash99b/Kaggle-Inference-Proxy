@@ -51,6 +51,8 @@ async def watchdog_loop(registry: Optional[WorkerRegistry] = None):
                                 "driving coroutine as wedged and force-failing the "
                                 "job directly instead of waiting on it.",
                                 job.id, worker.worker_id, stale_for, stale_for)
+                            job.client_disconnect_detected_by = (
+                                job.client_disconnect_detected_by or "stalled_stream")
                             if job.stream_queue is not None:
                                 job.stream_done_event.set()
                                 push_stream_sentinel(

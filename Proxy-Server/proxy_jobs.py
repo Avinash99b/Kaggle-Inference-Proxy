@@ -39,6 +39,23 @@ class ClientDisconnected(Exception):
     """
 
 
+async def _is_client_disconnected(request: Any) -> bool:
+    """True when the ASGI server says this request's client is gone.
+
+    Works on every server version because ``receive()`` reports
+    ``http.disconnect`` once the connection is known to be gone -- unlike
+    relying on ``StreamingResponse`` tearing the generator down, which only
+    happens when the server advertises ASGI spec < 2.4.
+    """
+    if request is None:
+        return False
+    try:
+        return bool(await request.is_disconnected())
+    except Exception as e:                                   # pragma: no cover
+        logger.debug("is_disconnected() check failed: %s", e)
+        return False
+
+
 @dataclass
 class Job:
     id: str
@@ -72,6 +89,10 @@ class Job:
     abandoned: bool = False
     liveness_task: Optional[asyncio.Task] = None
     stream_response_active: bool = False
+    # Which detector noticed the client was gone (diagnostics): "stream_poll",
+    # "liveness_poll", "generator_cancelled", "generator_closed",
+    # "write_failed", "stalled_stream", "stream_queue_overflow", ...
+    client_disconnect_detected_by: Optional[str] = None
 
     # -- Stream diagnostics, for the dashboard's per-worker detail dialog - #
     stream_ping_sent_count: int = 0
@@ -118,6 +139,7 @@ class Job:
             "abandoned": self.abandoned,
             "cancel_requested": self.cancel_requested,
             "stream_response_active": self.stream_response_active,
+            "client_disconnect_detected_by": self.client_disconnect_detected_by,
             "stream_ping_sent_count": self.stream_ping_sent_count,
             "stream_ping_ok_count": self.stream_ping_ok_count,
             "stream_ping_failed_count": self.stream_ping_failed_count,
@@ -478,6 +500,11 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
     # normal empty stop with a finish_reason.
     pending_chunks: List[dict] = []
     ping_interval = CONFIG.get("stream_ping_interval_seconds", 1.0)
+    # How often to ask the ASGI request whether the client is still connected.
+    # Not tied to the keepalive cadence: on ASGI spec >= 2.4 servers this poll
+    # is the only thing that notices a vanished client.
+    disconnect_poll_interval = max(
+        0.2, float(CONFIG.get("client_disconnect_check_interval_seconds", 1.0) or 1.0))
     last_ping_at = time.time()
     _PING_DUE = object()
 
@@ -502,6 +529,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         job.cancel_sentinels()
 
     try:
+        next_disconnect_poll_at = time.time() + disconnect_poll_interval
         while True:
             # Stop producing as soon as we know the response is dead: the
             # liveness watcher / stalled-stream watchdog mark the job abandoned
@@ -509,12 +537,35 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
             # wasted work at best.
             if job.abandoned:
                 break
+            # Ask the request whether the client is still connected. This is the
+            # ONLY detector on servers advertising ASGI spec >= 2.4 (uvicorn
+            # >= 0.30): Starlette's StreamingResponse then skips
+            # listen_for_disconnect and waits for send() to raise OSError -- but
+            # uvicorn's send() silently returns once the client is gone, so
+            # nothing else would ever stop this generator and the worker would
+            # generate to its token cap. Checked on every iteration (throttled):
+            # a runaway generation keeps this loop busy, so an idle-only check
+            # would never get a chance to run.
+            now = time.time()
+            if now >= next_disconnect_poll_at:
+                next_disconnect_poll_at = now + disconnect_poll_interval
+                if await _is_client_disconnected(request):
+                    client_gone = True
+                    job.client_disconnect_detected_by = "stream_poll"
+                    logger.info(
+                        "Client disconnected (polled) while streaming job %s on worker "
+                        "'%s'; halting the worker's inference.",
+                        job.id, getattr(worker, "worker_id", "?"))
+                    await abandon("client disconnected")
+                    break
             try:
                 item = job.stream_queue.get_nowait()
             except asyncio.QueueEmpty:
                 if job.stream_done_event.is_set():
                     break
-                wait_budget = max(0.01, ping_interval - (time.time() - last_ping_at))
+                wait_budget = max(0.01, min(
+                    ping_interval - (time.time() - last_ping_at),
+                    disconnect_poll_interval))
                 try:
                     item = await asyncio.wait_for(job.stream_queue.get(), timeout=wait_budget)
                 except asyncio.TimeoutError:
@@ -523,6 +574,10 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                     item = _PING_DUE
 
             if item is _PING_DUE:
+                if (time.time() - last_ping_at) < ping_interval:
+                    # Woken early only to poll disconnect during prompt processing;
+                    # keepalive ping is not due yet.
+                    continue
                 if job.last_activity_at is not None:
                     stalled_for = time.time() - job.last_activity_at
                 else:
@@ -673,16 +728,20 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 last_ping_at = now
             except Exception:
                 had_fatal_write_error = True
+                job.client_disconnect_detected_by = (
+                    job.client_disconnect_detected_by or "write_failed")
                 await abandon("content write failed")
                 raise
     except asyncio.CancelledError:
-        # The client disconnected: Starlette cancels the response task (via its
-        # cancel scope) the moment the ASGI disconnect arrives. Without this
-        # branch the request would keep generating on the worker until it
-        # finished on its own. Schedule the cancel (a fresh asyncio task survives
-        # the cancel scope that is unwinding us) and stop: no further writes, and
-        # never yield while unwinding a cancellation.
+        # The client disconnected and this stack tears the generator down by
+        # cancelling it (Starlette's listen_for_disconnect cancel scope, used
+        # when the server advertises ASGI spec < 2.4). Without this branch the
+        # request would keep generating on the worker until it finished on its
+        # own. Schedule the cancel (a fresh asyncio task survives the cancel
+        # scope that is unwinding us) and stop: no further writes, and never
+        # yield while unwinding a cancellation.
         client_gone = True
+        job.client_disconnect_detected_by = job.client_disconnect_detected_by or "generator_cancelled"
         job.generator_exit_at = time.time()
         if not job.done_event.is_set():
             _abandon_task = asyncio.create_task(abandon("client disconnected"))
@@ -691,6 +750,7 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
         raise
     except GeneratorExit:
         client_gone = True
+        job.client_disconnect_detected_by = job.client_disconnect_detected_by or "generator_closed"
         job.generator_exit_at = time.time()
         if not job.done_event.is_set():
             _abandon_task = asyncio.create_task(abandon("generator closed"))
@@ -819,6 +879,17 @@ async def real_stream_generator(job: Job, model: str, kind: str, request: Reques
                 client_ttft_ms=_worker_ttft_ms(job),
                 usage_estimated=_usage_estimated,
             )
+            # One compact summary line per streamed request, including whether
+            # the client was ever seen to go away and by which detector. This is
+            # what makes a runaway generation (client stopped, worker kept
+            # producing) obvious in the logs.
+            logger.info(
+                "[proxy] Streamed job %s on worker '%s': %d token(s) in %.1fs, "
+                "client_gone=%s%s",
+                job.id, getattr(worker, "worker_id", "?"), streamed_token_count,
+                time.perf_counter() - origin_t0, client_gone,
+                (f" (detected by {job.client_disconnect_detected_by})"
+                 if client_gone else ""))
         except Exception as e:
             logger.warning(
                 "[proxy] Failed to log streamed request for job %s: %s", job.id, e)

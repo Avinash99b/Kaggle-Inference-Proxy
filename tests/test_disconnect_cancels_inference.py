@@ -200,6 +200,71 @@ class TestLivenessWatcherCancelsInference(unittest.TestCase):
         self.assertEqual(worker.ws.sent, [])
 
 
+class TestStreamGeneratorPollsClient(unittest.TestCase):
+    """The detector that works on ASGI spec >= 2.4 servers (uvicorn >= 0.30),
+    where Starlette never cancels the generator and send() silently drops
+    writes once the client is gone."""
+
+    def _run(self, mode="gone", job_id="job-poll-1"):
+        job = Job(id=job_id, kind="chat", payload={}, stream=True,
+                  stream_queue=asyncio.Queue())
+        worker = _CancelRecordingWorker()
+        events = []
+        logged = []
+        polls = {"n": 0}
+
+        class Request:
+            async def is_disconnected(self):
+                polls["n"] += 1
+                return mode == "gone" and polls["n"] > 1   # first poll: still there
+
+        async def scenario():
+            gen = real_stream_generator(job, "model-test", "chat", Request(),
+                                        worker, None)
+            await job.stream_queue.put({"delta": "hello", "finish_reason": None})
+            if mode == "complete":
+                await job.stream_queue.put(None)
+            frames = 0
+            while frames < 400:
+                try:
+                    events.append(await asyncio.wait_for(gen.__anext__(), timeout=2))
+                except StopAsyncIteration:
+                    break
+                frames += 1
+            await gen.aclose()
+
+        with patch.dict(proxy_config.CONFIG,
+                        {"client_disconnect_check_interval_seconds": 0.05,
+                         "stream_ping_interval_seconds": 0.05}):
+            with patch.object(proxy_jobs, "log_proxy_request",
+                              side_effect=lambda *a, **k: logged.append(
+                                  k.get("status_code", a[4] if len(a) > 4 else None))):
+                asyncio.run(scenario())
+        return events, job, worker, logged, polls
+
+    def test_poll_detects_a_gone_client_and_stops_inference(self):
+        events, job, worker, logged, polls = self._run(mode="gone")
+        self.assertGreaterEqual(polls["n"], 2)
+        self.assertIn("hello", "".join(events))
+        self.assertEqual(worker.cancel_calls,
+                         [(job.id, "no return path: client disconnected")])
+        self.assertTrue(job.abandoned)
+        self.assertEqual(job.client_disconnect_detected_by, "stream_poll")
+        self.assertTrue(job.done_event.is_set())
+        # No terminal frame is written to a client that is gone, and the
+        # request is logged as 499 rather than a completed 200.
+        self.assertNotIn("data: [DONE]\n\n", events)
+        self.assertEqual(logged, [499])
+
+    def test_client_that_stays_connected_is_never_cancelled(self):
+        events, job, worker, logged, polls = self._run(mode="complete")
+        self.assertEqual(worker.cancel_calls, [])
+        self.assertFalse(job.abandoned)
+        self.assertIsNone(job.client_disconnect_detected_by)
+        self.assertIn("data: [DONE]\n\n", events)
+        self.assertEqual(logged, [200])
+
+
 class TestStreamGeneratorClientGone(unittest.TestCase):
     def _consume_with_cancel(self, mode, job_id="job-gen-1"):
         """Run the real generator, feed a token, then tear it down the way the

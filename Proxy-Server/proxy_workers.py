@@ -480,6 +480,7 @@ class WorkerRegistry:
                         "No live return path for job %s (client disconnected); "
                         "marking abandoned and halting on worker '%s'.",
                         job.id, worker.worker_id)
+                    job.client_disconnect_detected_by = "liveness_poll"
                     await self.cancel_job_on_worker(
                         worker, job, "no return path: client disconnected")
                     if job.stream_queue is not None and not job.done_event.is_set():

@@ -478,6 +478,12 @@ class LlamaServerClient:
             return False
         try:
             resp.close()
+            raw = getattr(resp, "raw", None)
+            if raw is not None:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
             return True
         except Exception as e:
             logger.warning("Error closing active backend response: %s", e)

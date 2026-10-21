@@ -47,7 +47,7 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "worker_offline_after_seconds": 90,
     "worker_reconnect_grace_seconds": 30,
     "auth_timestamp_skew_seconds": 300,
-    "client_disconnect_check_interval_seconds": 1.0,
+    "client_disconnect_check_interval_seconds": 0.5,
     "stream_ping_interval_seconds": 1.0,
     "stalled_stream_grace_seconds": 15,
     "websocket": {

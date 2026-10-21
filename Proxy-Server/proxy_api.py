@@ -680,6 +680,8 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                                         "Stream queue full for job %s on worker '%s'; slow client stalled. Abandoning job.",
                                         job.id, worker.worker_id)
                                     job.abandoned = True
+                                    job.client_disconnect_detected_by = (
+                                        job.client_disconnect_detected_by or "stream_queue_overflow")
                                     await reg.cancel_job_on_worker(
                                         worker, job, "client stream buffer overflow / stalled client")
                                     if not job.done_event.is_set():
