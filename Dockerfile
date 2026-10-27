@@ -1,7 +1,7 @@
 # ============================================================
 # Stage 1: Build the frontend (Vite/React dashboard)
 # ============================================================
-FROM node:24-bookworm AS builder
+FROM node:24.22.1-bookworm AS builder
 
 WORKDIR /workspace
 

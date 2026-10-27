@@ -6,7 +6,10 @@ pydantic-settings>=2.14.2
 
 # HTTP Client
 httpx>=0.25.2
-requests>=2.31.0
+# >=2.33.0 fixes CVE-2024-47081 (.netrc credential leak),
+# CVE-2024-35195 (Session skips verification after verify=False) and
+# CVE-2026-25645 (insecure temp-file reuse in extract_zipped_paths()).
+requests>=2.33.0
 
 # Kaggle Integration
 kaggle>=1.5.13

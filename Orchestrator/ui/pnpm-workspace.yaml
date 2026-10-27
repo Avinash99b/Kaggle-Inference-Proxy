@@ -157,7 +157,28 @@ overrides:
   "@expo/ngrok-bin>@expo/ngrok-bin-win32-x64": "-"
   # drizzle-kit uses esbuild internally on an older version that's vulnerable, this overrides it
   "@esbuild-kit/esm-loader": "npm:tsx@^4.21.0"
-  esbuild: "0.27.3"
+  esbuild: "0.28.1"
+
+  # ------------------------------------------------------------------
+  # 2026-10 security overrides: pin transitive dependencies to the first
+  # patched release for each advisory. All of these are dev/build-time
+  # tooling (vite/postcss/typedoc/orval/etc.) that never reaches the
+  # shipped dashboard bundle; `zod` is the only runtime-declared one.
+  # Pinned exactly (not `>=`) to keep the blast radius minimal.
+  # ------------------------------------------------------------------
+  fast-uri: "3.1.9"                    # GHSA-qw65-cvwx-89v3 (+11 more); ajv URI parser
+  brace-expansion: "5.0.12"            # GHSA-q2hr-2g5m-vwhr (+4 more); minimatch/typedoc
+  vite: "7.3.7"                        # GHSA-587h-7wmj-h5pm (+4 more)
+  markdown-it: "14.3.3"                # GHSA-gfr2-rv44-r23c (+3 more); typedoc
+  js-yaml: "4.3.2"                     # GHSA-2883-xcg3-v3hh (+2 more); orval
+  browserslist: "4.28.7"               # GHSA-c83g-rgw3-j3cx
+  postcss: "8.5.23"                    # GHSA-r28c-9q8g-f849 (+1 more)
+  baseline-browser-mapping: "2.11.0"   # GHSA-w5vr-8v7q-w6rv
+  nanoid: "3.3.18"                     # GHSA-2v37-7h3g-55p8
+  orval: "8.22.0"                      # GHSA-cxq5-97v7-87j8; api-spec codegen
+  postcss-selector-parser: "6.1.5"     # GHSA-rj75-hqrm-r3gf
+  source-map-js: "1.2.2"               # GHSA-68fv-2mgg-jv7q
+  zod: "4.6.6"                         # GHSA-mrhx-c7xc-m3w5; runtime zod schemas
 
 allowBuilds:
   esbuild: true
