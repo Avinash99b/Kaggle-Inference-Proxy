@@ -45,6 +45,7 @@ import type {
   OrchestratorAccountUpdateInput,
   OrchestratorSettingsInput,
   ProxySettingsInput,
+  RestartResult,
   StopResult,
   UpdateOrchestratorSettings200,
   UpdateOrchestratorSettingsAccount200,
@@ -751,6 +752,78 @@ export const useDeleteDeployment = <TError = ErrorType<ErrorResponse>,
         TContext
       > => {
       return useMutation(getDeleteDeploymentMutationOptions(options));
+    }
+
+export const getRestartDeploymentUrl = (deploymentId: string,) => {
+
+
+
+
+  return `/api/deployments/${deploymentId}/restart`
+}
+
+/**
+ * Re-pushes the deployment's existing Kaggle kernel (same notebook slug), starting a fresh run while preserving the deployment id, worker id and account. Also clears a latched user Stop, so this is how a stopped persistent deployment is brought back up explicitly.
+ * @summary Restart a deployment in place
+ */
+export const restartDeployment = async (deploymentId: string, options?: RequestInit): Promise<RestartResult> => {
+
+  return customFetch<RestartResult>(getRestartDeploymentUrl(deploymentId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+);}
+
+
+
+
+
+export const getRestartDeploymentMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof restartDeployment>>, TError,{deploymentId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof restartDeployment>>, TError,{deploymentId: string}, TContext> => {
+
+const mutationKey = ['restartDeployment'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof restartDeployment>>, {deploymentId: string}> = (props) => {
+          const {deploymentId} = props ?? {};
+
+          return  restartDeployment(deploymentId,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RestartDeploymentMutationResult = NonNullable<Awaited<ReturnType<typeof restartDeployment>>>
+
+    export type RestartDeploymentMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Restart a deployment in place
+ */
+export const useRestartDeployment = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof restartDeployment>>, TError,{deploymentId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof restartDeployment>>,
+        TError,
+        {deploymentId: string},
+        TContext
+      > => {
+      return useMutation(getRestartDeploymentMutationOptions(options));
     }
 
 export const getDownloadDeploymentNotebookUrl = (deploymentId: string,) => {

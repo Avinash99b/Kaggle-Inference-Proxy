@@ -57,6 +57,7 @@ export * from './orchestratorAccountInput';
 export * from './orchestratorAccountUpdateInput';
 export * from './orchestratorSettingsInput';
 export * from './proxySettingsInput';
+export * from './restartResult';
 export * from './stopResult';
 export * from './updateOrchestratorSettings200';
 export * from './updateOrchestratorSettingsAccount200';

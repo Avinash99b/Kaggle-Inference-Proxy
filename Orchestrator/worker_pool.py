@@ -63,6 +63,10 @@ try:
         JOB_STATUS_FAILED,
         BULK_SHORTFALL_REASON,
         TERMINAL_BULK_JOB_STATUSES,
+        ROTATION_ACTIVE_STATUSES,
+        ROTATION_RETIRED_STATUS,
+        DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS,
+        DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
         coerce_max_deployments_per_account,
         is_active_deployment_status,
         is_deployment_kill_protected,
@@ -113,6 +117,10 @@ except (ImportError, ValueError):
         JOB_STATUS_FAILED,
         BULK_SHORTFALL_REASON,
         TERMINAL_BULK_JOB_STATUSES,
+        ROTATION_ACTIVE_STATUSES,
+        ROTATION_RETIRED_STATUS,
+        DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS,
+        DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
         coerce_max_deployments_per_account,
         is_active_deployment_status,
         is_deployment_kill_protected,
@@ -269,6 +277,10 @@ class Orchestrator:
         # (success or failure), after which a still-existing notebook is
         # rediscovered normally.
         self._purging_deployment_ids: Set[str] = set()
+        # Transient guard: persistent deployment ids whose auto-restart is
+        # currently being attempted. Prevents an overlapping status-loop pass
+        # from issuing a second concurrent re-push for the same deployment.
+        self._restarting_deployment_ids: Set[str] = set()
 
     def _get_capacity_lock(self) -> asyncio.Lock:
         if self._capacity_lock is None:
@@ -547,6 +559,19 @@ class Orchestrator:
                 "deployment_reconcile_interval_seconds": self.runtime_settings.deployment_reconcile_interval_seconds,
                 "max_deployments_per_account": self.runtime_settings.max_deployments_per_account,
                 "default_deployment_is_public": getattr(self.runtime_settings, "default_deployment_is_public", True),
+                "persistent_auto_restart_enabled": bool(
+                    getattr(self.runtime_settings, "persistent_auto_restart_enabled", True)
+                ),
+                "persistent_restart_backoff_seconds": getattr(
+                    self.runtime_settings,
+                    "persistent_restart_backoff_seconds",
+                    DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS,
+                ),
+                "persistent_restart_max_backoff_seconds": getattr(
+                    self.runtime_settings,
+                    "persistent_restart_max_backoff_seconds",
+                    DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
+                ),
             },
             "quotas": {
                 "quota_refresh_interval_minutes": self.runtime_settings.quota_refresh_interval_minutes,
@@ -767,6 +792,23 @@ class Orchestrator:
                 ),
                 default_deployment_is_public=bool(self.config.default_deployment_is_public),
                 logging_level=str(self.config.logging_level),
+                persistent_auto_restart_enabled=bool(
+                    getattr(self.config, "persistent_auto_restart_enabled", True)
+                ),
+                persistent_restart_backoff_seconds=float(
+                    getattr(
+                        self.config,
+                        "persistent_restart_backoff_seconds",
+                        DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS,
+                    )
+                ),
+                persistent_restart_max_backoff_seconds=float(
+                    getattr(
+                        self.config,
+                        "persistent_restart_max_backoff_seconds",
+                        DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
+                    )
+                ),
             )
 
             # Apply persisted runtime settings overlay if present
@@ -1047,7 +1089,13 @@ class Orchestrator:
                     existing.worker_id = existing.worker_id or (
                         f"{account.username}-{deployment_id}")
                     existing.last_status_check = time.time()
-                    if kaggle_last_run is not None:
+                    # Never move the session clock BACKWARDS: a just-restarted
+                    # kernel can still report its previous run's last_run_time
+                    # until Kaggle registers the new run. Only ever refine the
+                    # start time forward.
+                    if kaggle_last_run is not None and (
+                        existing.started_at is None or kaggle_last_run > existing.started_at
+                    ):
                         existing.started_at = kaggle_last_run
                     deployment = existing
                 else:
@@ -1075,6 +1123,7 @@ class Orchestrator:
                 self.deployments[deployment_id] = deployment
                 self._dirty = True
                 self._index_deployment(deployment)
+                self._note_persistent_health(deployment)
 
                 start_ts = (
                     deployment.started_at if deployment.started_at is not None
@@ -1159,6 +1208,10 @@ class Orchestrator:
             # Terminal/historical record. Removed only past its retention
             # window, and only on the prune-enabled (periodic) path.
             if not prune_terminal or terminal_cutoff is None:
+                continue
+            if self._is_watchdog_supervised(dep):
+                # Persistent records the auto-restart watchdog must keep alive are
+                # exempt from retention pruning regardless of age.
                 continue
             created_at = dep.created_at if dep.created_at is not None else now
             if created_at < terminal_cutoff:
@@ -1326,7 +1379,14 @@ class Orchestrator:
                 logger.error(f"Deployment reconcile loop error: {e}")
 
     def _purge_stale_deployment_records(self) -> None:
-        """Remove finished deployment records from self.deployments that exceed retention days."""
+        """Remove finished deployment records from self.deployments that exceed retention days.
+
+        Records the persistent auto-restart watchdog is responsible for are never
+        purged: a long-lived persistent deployment is *expected* to be older than
+        the retention window, and dropping its record would leave the watchdog
+        with nothing to bring back up. User-stopped, rotation-retired and
+        non-persistent records follow the normal retention rule.
+        """
         retention_days = (
             self.runtime_settings.completed_deployment_retention_days
             if self.runtime_settings else 10.0
@@ -1340,6 +1400,7 @@ class Orchestrator:
             dep_id
             for dep_id, d in self.deployments.items()
             if is_terminal_deployment_status(d.notebook_status)
+            and not self._is_watchdog_supervised(d)
             and d.created_at is not None
             and d.created_at < cutoff
         ]
@@ -1437,6 +1498,9 @@ class Orchestrator:
                             account = self.accounts.get(deployment.account_id)
                             deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
                             deployment.last_status_check = time.time()
+                            # A genuinely RUNNING persistent session clears its
+                            # auto-restart backoff (see _note_persistent_health).
+                            self._note_persistent_health(deployment)
 
                             if old_status != deployment.notebook_status:
                                 self._dirty = True
@@ -1485,6 +1549,10 @@ class Orchestrator:
                 self._purge_stale_deployment_records()
                 await self._check_scheduled_auto_kill()
                 await self.rotation_coordinator.evaluate_deployments(self)
+                # Last: repair any persistent deployment that fell over. Runs
+                # after rotation so a rotation that just claimed a deployment is
+                # already visible as rotation-managed.
+                await self._auto_restart_persistent_deployments()
 
                 self.save_state(force=False)
 
@@ -1788,6 +1856,11 @@ class Orchestrator:
                 rotation_strategy=rotation_strategy,
                 rotation_threshold_minutes=rotation_threshold_minutes,
                 rotation_parent_id=rotation_parent_id,
+                # A rotation replacement is owned by the rotation coordinator
+                # until it is handed over (then ``rotation_managed`` is cleared
+                # and the record becomes a normal, watchdog-protected persistent
+                # deployment).
+                rotation_managed=rotation_parent_id is not None,
             )
 
             logger.info(f"Generating notebook for {deployment_id} (type={workload_type})...")
@@ -1999,6 +2072,7 @@ class Orchestrator:
             account = self.accounts.get(deployment.account_id)
             deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
             deployment.last_status_check = time.time()
+            self._note_persistent_health(deployment)
 
             if deployment.account_id in self.accounts:
                 self._refresh_account_deployment_ids(self.accounts[deployment.account_id])
@@ -2016,6 +2090,479 @@ class Orchestrator:
         except Exception as e:
             logger.error(f"Failed to refresh deployment status: {e}")
             raise HTTPException(status_code=500, detail=f"Refresh failed: {e}")
+
+    # ------------------------------------------------------------------ #
+    # Persistent deployment lifecycle: Stop (user) vs. auto-restart
+    # ------------------------------------------------------------------ #
+    #
+    # Core guarantee: a *persistent* deployment must never stay down. Any
+    # terminal state it reaches — stopped, completed, cancelled, errored, or
+    # anything else — is repaired by re-pushing the same kernel in place, so the
+    # deployment id / worker id / model mapping never change.
+    #
+    # The two documented exceptions are:
+    #   1. the user pressed Stop in the UI (latched on ``user_stopped``), and
+    #   2. the record was deleted (``purge_deployment`` removes it entirely, so
+    #      there is nothing left to restart).
+    #
+    # Internal stops (rotation retirement, idle failover, scheduled cleanup,
+    # scale-down) go through ``delete_deployment`` and are NOT user intent, so a
+    # persistent deployment stopped that way is brought back up.
+
+    async def stop_deployment(self, deployment_id: str) -> DeploymentState:
+        """Stop a deployment *because the user asked for it* (UI Stop action).
+
+        This is the only stop that opts a persistent deployment out of the
+        auto-restart watchdog. ``is_persistent`` is intentionally left intact so
+        a later redeploy of the same workload is still persistent; ``user_stopped``
+        is the latched user intent that keeps it down.
+        """
+        deployment = self.deployments.get(deployment_id)
+        if deployment is None:
+            raise HTTPException(status_code=404, detail="Deployment not found")
+
+        deployment.user_stopped = True
+        # A user stop cancels any pending auto-restart attempt/backoff.
+        deployment.auto_restart_next_at = None
+        deployment.auto_restart_failures = 0
+        deployment.auto_restart_last_error = None
+        self._dirty = True
+
+        await self.delete_deployment(deployment_id)
+        logger.info(
+            f"Deployment {deployment_id} stopped by user"
+            f"{' (persistent: auto-restart suppressed)' if getattr(deployment, 'is_persistent', False) else ''}"
+        )
+        return deployment
+
+    @staticmethod
+    def _can_rebuild_notebook(deployment: DeploymentState) -> bool:
+        """Whether a restart has enough source material to regenerate the notebook.
+
+        A record reconstructed from Kaggle alone (never deployed by this
+        orchestrator) carries ``unknown`` placeholders and must not be restarted:
+        it has no real workload definition to re-run.
+        """
+        workload_type = getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL) or WORKLOAD_TYPE_MODEL
+        if workload_type == WORKLOAD_TYPE_MODEL:
+            repo = (deployment.model_repo or "").strip()
+            model_file = (deployment.model_file or "").strip()
+            return bool(repo and model_file and repo != "unknown" and model_file != "unknown")
+        spec = getattr(deployment, "workload_spec", None)
+        if not isinstance(spec, dict):
+            return False
+        if workload_type == WORKLOAD_TYPE_SCRIPT:
+            return bool(spec.get("script_source") or spec.get("script"))
+        if workload_type == WORKLOAD_TYPE_NOTEBOOK:
+            return bool(spec.get("notebook_json") or spec.get("notebook"))
+        return False
+
+    async def restart_deployment(
+        self, deployment_id: str, clear_user_stop: bool = False
+    ) -> DeploymentState:
+        """Restart a deployment's Kaggle kernel *in place* (public entry point).
+
+        The notebook slug is deterministic (``orchestrated-inference-<id>``), so
+        re-pushing it starts a fresh run of the SAME kernel. The deployment id,
+        worker id, account, model mapping and UI entry are all preserved — this
+        is literally "spawn the same deployment again". Used by the persistent
+        auto-restart watchdog and as an explicit operator action.
+
+        ``clear_user_stop`` is only set by the explicit operator Restart action:
+        an automatic restart must never silently discard a user Stop that raced
+        with it (the watchdog detects that case and honours the stop).
+
+        Restarting is claimed through ``_restarting_deployment_ids`` so a manual
+        Restart and an automatic watchdog pass can never push the same kernel
+        concurrently (they share the on-disk kernel directory and the slug).
+        """
+        if deployment_id in self._restarting_deployment_ids:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A restart is already in progress for deployment {deployment_id}.",
+            )
+        self._restarting_deployment_ids.add(deployment_id)
+        try:
+            return await self._restart_deployment_in_place(
+                deployment_id, clear_user_stop=clear_user_stop
+            )
+        finally:
+            self._restarting_deployment_ids.discard(deployment_id)
+
+    async def _restart_deployment_in_place(
+        self, deployment_id: str, clear_user_stop: bool = False
+    ) -> DeploymentState:
+        """Restart body. Callers must already hold this deployment's claim."""
+        deployment = self.deployments.get(deployment_id)
+        if deployment is None:
+            raise HTTPException(status_code=404, detail="Deployment not found")
+
+        if self.config is None or self.generator is None:
+            raise HTTPException(
+                status_code=500,
+                detail="Orchestrator is not fully initialized; cannot restart deployment.",
+            )
+
+        # A record reconstructed from Kaggle alone carries no workload definition
+        # to regenerate; refuse rather than pushing an empty/invalid kernel.
+        if not self._can_rebuild_notebook(deployment):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Deployment '{deployment_id}' has no rebuildable workload definition to restart.",
+            )
+
+        account = self.accounts.get(deployment.account_id)
+        if account is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Account '{deployment.account_id}' is not configured; cannot restart deployment.",
+            )
+        if not account.kaggle_api_token:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Account '{deployment.account_id}' has no kaggle_api_token; cannot restart deployment.",
+            )
+
+        logger.info(
+            f"Restarting deployment {deployment_id} on account {account.username} "
+            f"(in-place kernel re-push)..."
+        )
+        restart_ts = time.time()
+
+        notebook_json = self.generator.generate(deployment, self.config)
+        notebook_id, notebook_url = await self.kaggle.upload_notebook(
+            account, notebook_json, deployment, self.config
+        )
+
+        deployment.notebook_id = notebook_id
+        deployment.notebook_url = notebook_url
+        deployment.notebook_status = "created"
+        deployment.error_message = None
+        deployment.idle_since = None
+        deployment.last_status_check = time.time()
+        # An explicit operator restart is a "run it" signal that clears a latched
+        # user stop; an automatic restart leaves the latch alone so a Stop that
+        # raced with it is never lost.
+        if clear_user_stop:
+            deployment.user_stopped = False
+            # An explicit restart also starts a clean slate: drop the accumulated
+            # crash-loop backoff so neither the dashboard nor the watchdog keeps
+            # carrying a stale "retrying in N minutes" window forward.
+            deployment.auto_restart_failures = 0
+            deployment.auto_restart_next_at = None
+            deployment.auto_restart_last_error = None
+
+        # IMPORTANT: the kernel slug already existed before this push, so
+        # ``last_run_time`` may still describe the PREVIOUS run for a while after
+        # kernels_push returns. Adopting that stale value would make the rotation
+        # lifetime calculator believe the brand-new session is already expired and
+        # trigger an immediate bogus rotation. Only accept a timestamp that is
+        # plausibly the run we just started; otherwise start the session clock now.
+        # (Reconciliation refines it forward once Kaggle reports the real run.)
+        try:
+            kaggle_last_run = await self.kaggle.get_notebook_last_run_time(notebook_id, account)
+        except Exception as e:
+            logger.warning(
+                f"restart_deployment: get_notebook_last_run_time failed for "
+                f"{deployment_id} (upload already succeeded): {e}"
+            )
+            kaggle_last_run = None
+        if kaggle_last_run is not None and kaggle_last_run >= restart_ts - 60.0:
+            deployment.started_at = kaggle_last_run
+        else:
+            if kaggle_last_run is not None:
+                logger.info(
+                    f"restart_deployment: ignoring stale last_run_time for "
+                    f"{deployment_id} ({restart_ts - kaggle_last_run:.0f}s before the "
+                    f"restart); starting the session clock now."
+                )
+            deployment.started_at = restart_ts
+
+        # A restart is a brand-new session: reset rotation bookkeeping so the
+        # fresh session gets a full lifetime window, can rotate again, and a
+        # previously exhausted rotation ("failed") may retry from scratch.
+        deployment.rotation_status = "none"
+        deployment.rotation_target_id = None
+        deployment.rotation_started_at = None
+        deployment.rotation_attempt = 0
+        deployment.draining_since = None
+        deployment.failed_account_ids = []
+
+        self._dirty = True
+        self._index_deployment(deployment)
+        self._refresh_account_deployment_ids(account)
+        self.save_state()
+
+        logger.info(f"Deployment {deployment_id} restarted: {notebook_url}")
+
+        await self.websocket.broadcast({
+            "event": "deployment_restarted",
+            "deployment_id": deployment_id,
+            "account_id": account.username,
+            "notebook_url": notebook_url,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+
+        return deployment
+
+    def _note_persistent_health(self, deployment: DeploymentState) -> bool:
+        """Clear persistent-restart backoff once a session is genuinely healthy.
+
+        A successful ``kernels_push`` proves only that Kaggle accepted the
+        upload, not that the workload can actually run. So the failure counter is
+        reset here — when the deployment is observed RUNNING — and nowhere else.
+        That keeps a crash-looping workload (bad model repo, OOM at startup,
+        broken script) on an escalating backoff instead of hammering Kaggle every
+        base interval forever.
+        """
+        if not getattr(deployment, "is_persistent", False):
+            return False
+        if deployment.notebook_status != "running":
+            return False
+        changed = False
+        if getattr(deployment, "auto_restart_failures", 0):
+            deployment.auto_restart_failures = 0
+            changed = True
+        if getattr(deployment, "auto_restart_last_error", None):
+            deployment.auto_restart_last_error = None
+            changed = True
+        if getattr(deployment, "auto_restart_next_at", None) is not None:
+            deployment.auto_restart_next_at = None
+            changed = True
+        if changed:
+            self._dirty = True
+        return changed
+
+    def _auto_restart_backoff_seconds(self, failures: int) -> float:
+        """Exponential backoff between consecutive failed restart attempts."""
+        try:
+            base = float(getattr(
+                self.runtime_settings,
+                "persistent_restart_backoff_seconds",
+                DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS,
+            ))
+        except (TypeError, ValueError):
+            base = DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS
+        try:
+            cap = float(getattr(
+                self.runtime_settings,
+                "persistent_restart_max_backoff_seconds",
+                DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
+            ))
+        except (TypeError, ValueError):
+            cap = DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS
+        base = max(base, 0.0)
+        cap = max(cap, base)
+        if base <= 0.0:
+            return 0.0
+        if failures <= 1:
+            return min(base, cap)
+        # Clamp the exponent: 2 ** 1000 would raise OverflowError on float().
+        exponent = min(int(failures) - 1, 30)
+        return min(base * (2 ** exponent), cap)
+
+    def _is_rotation_managed(self, deployment: DeploymentState) -> bool:
+        """True while the session-rotation coordinator owns this record.
+
+        Rotation respawns and retires persistent sessions itself, so the
+        auto-restart watchdog must never act on a record it owns — otherwise two
+        concurrent respawns would race and duplicate the session.
+        """
+        if getattr(deployment, "rotation_managed", False):
+            return True
+        status = getattr(deployment, "rotation_status", "none")
+        if status in ROTATION_ACTIVE_STATUSES:
+            return True
+        # The retired half of a completed rotation (its replacement took over)
+        # must never be respawned.
+        if status == ROTATION_RETIRED_STATUS and getattr(deployment, "rotation_target_id", None):
+            return True
+        # A replacement that some parent is still provisioning/validating is
+        # rotation's responsibility, not the watchdog's.
+        dep_id = deployment.deployment_id
+        for other in self.deployments.values():
+            if other is deployment:
+                continue
+            if getattr(other, "rotation_target_id", None) != dep_id:
+                continue
+            if getattr(other, "rotation_status", "none") in ROTATION_ACTIVE_STATUSES:
+                return True
+        return False
+
+    def _is_watchdog_supervised(self, deployment: DeploymentState) -> bool:
+        """True when the auto-restart watchdog is responsible for this record.
+
+        These are the records that must never be aged out of the registry by the
+        retention purge: they are persistent, the user has not stopped them, and
+        rotation does not own them. Purging such a record would silently break
+        the never-stay-down guarantee (the watchdog would have nothing to
+        restart).
+        """
+        if not getattr(deployment, "is_persistent", False):
+            return False
+        if getattr(deployment, "user_stopped", False):
+            return False
+        # A record with no rebuildable workload definition can never be brought
+        # back up, so it must not be exempted from retention either (otherwise it
+        # would linger forever).
+        if not self._can_rebuild_notebook(deployment):
+            return False
+        return not self._is_rotation_managed(deployment)
+
+    def _should_auto_restart(self, deployment: DeploymentState, now: float) -> bool:
+        """Whether the watchdog must bring this persistent deployment back up."""
+        if not getattr(deployment, "is_persistent", False):
+            return False
+        # 1. The user stopped it from the UI: leave it down.
+        if getattr(deployment, "user_stopped", False):
+            return False
+        dep_id = deployment.deployment_id
+        # 2. It is being deleted, or a restart is already in flight.
+        if dep_id in self._purging_deployment_ids or dep_id in self._restarting_deployment_ids:
+            return False
+        # 3. Only terminal states need repairing.
+        if not is_terminal_deployment_status(deployment.notebook_status):
+            return False
+        # 4. Rotation owns its own respawn/retire paths.
+        if self._is_rotation_managed(deployment):
+            return False
+        # 5. Throttle / backoff window not yet elapsed.
+        next_at = getattr(deployment, "auto_restart_next_at", None)
+        if next_at is not None and now < float(next_at):
+            return False
+        # 6. Nothing to rebuild from (e.g. a record reconstructed from Kaggle).
+        if not self._can_rebuild_notebook(deployment):
+            return False
+        return True
+
+    async def _auto_restart_persistent_deployments(self) -> None:
+        """Never-stay-down watchdog for persistent deployments.
+
+        Runs once per status-loop pass. Every persistent deployment that reached
+        a terminal state for any reason other than a user Stop or a deletion is
+        restarted in place. Restarts are sequential (bounded Kaggle API pressure)
+        and each deployment is throttled with exponential backoff on consecutive
+        failures so a permanently broken account cannot spin.
+        """
+        if not getattr(self.runtime_settings, "persistent_auto_restart_enabled", True):
+            return
+
+        candidates = [
+            d for d in list(self.deployments.values())
+            if self._should_auto_restart(d, time.time())
+        ]
+        if not candidates:
+            return
+
+        # Deterministic, oldest-record-first order: a restart that has never been
+        # attempted sorts first, then the least-recently-restarted. This keeps a
+        # mass-failure recovery predictable (and avoids re-pushing in dict order).
+        candidates.sort(
+            key=lambda d: (
+                d.auto_restart_last_at if d.auto_restart_last_at is not None else 0,
+                d.created_at or 0,
+            )
+        )
+
+        for deployment in candidates:
+            dep_id = deployment.deployment_id
+            if dep_id not in self.deployments or dep_id in self._restarting_deployment_ids:
+                continue
+            # Re-check: an earlier restart in this same pass may have changed state.
+            if not self._should_auto_restart(deployment, time.time()):
+                continue
+
+            self._restarting_deployment_ids.add(dep_id)
+            attempt_ts = time.time()
+            deployment_account = self.accounts.get(deployment.account_id)
+            # Every attempt counts as a failure until health is observed
+            # (``_note_persistent_health`` resets this on RUNNING). A successful
+            # *upload* only proves Kaggle accepted the push — a workload that
+            # crashes seconds later must still escalate its backoff rather than
+            # re-push every base interval forever.
+            failures = int(deployment.auto_restart_failures or 0) + 1
+            deployment.auto_restart_failures = failures
+            backoff = self._auto_restart_backoff_seconds(failures)
+            deployment.auto_restart_next_at = attempt_ts + max(backoff, 1.0)
+            try:
+                logger.warning(
+                    f"[PERSISTENT_AUTORESTART] Deployment {dep_id} "
+                    f"(account {deployment.account_id}) is "
+                    f"{deployment.notebook_status!r}; restarting it in place "
+                    f"(attempt {failures}, next attempt no sooner than {backoff:.0f}s)."
+                )
+                await self._restart_deployment_in_place(dep_id)
+                if dep_id not in self.deployments:
+                    # Deleted while the restart was in flight. The purge's own
+                    # notebook delete may have raced our push, so make sure no
+                    # untracked kernel is left running on Kaggle.
+                    logger.warning(
+                        f"[PERSISTENT_AUTORESTART] {dep_id} was deleted during its "
+                        f"restart; cleaning up the freshly pushed kernel."
+                    )
+                    try:
+                        await self.kaggle.stop_notebook(deployment, deployment_account)
+                    except Exception as e:
+                        logger.warning(
+                            f"[PERSISTENT_AUTORESTART] Cleanup of untracked kernel for "
+                            f"{dep_id} failed: {e}"
+                        )
+                    continue
+                if getattr(deployment, "user_stopped", False):
+                    # The user pressed Stop while the re-push was in flight: their
+                    # intent wins. Tear the fresh run back down and leave the
+                    # record down until an explicit restart/redeploy.
+                    logger.info(
+                        f"[PERSISTENT_AUTORESTART] {dep_id} was stopped by the user "
+                        f"during its restart; honouring the stop."
+                    )
+                    deployment.auto_restart_failures = 0
+                    deployment.auto_restart_next_at = None
+                    try:
+                        await self.delete_deployment(dep_id)
+                    except Exception as e:
+                        logger.warning(
+                            f"[PERSISTENT_AUTORESTART] Failed to re-stop {dep_id} "
+                            f"after a racing user stop: {e}"
+                        )
+                    continue
+                deployment.auto_restart_count = int(deployment.auto_restart_count or 0) + 1
+                deployment.auto_restart_last_at = attempt_ts
+                deployment.auto_restart_last_error = None
+                self._dirty = True
+                self.save_state()
+                await self.websocket.broadcast({
+                    "event": "deployment_auto_restarted",
+                    "deployment_id": dep_id,
+                    "account_id": deployment.account_id,
+                    "restart_count": deployment.auto_restart_count,
+                    "failures": failures,
+                    "retry_in_seconds": backoff,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                deployment.auto_restart_last_error = str(
+                    getattr(e, "detail", None) or e
+                )
+                self._dirty = True
+                self.save_state()
+                logger.error(
+                    f"[PERSISTENT_AUTORESTART] Failed to restart {dep_id} "
+                    f"(attempt {failures}, backoff {backoff:.0f}s): "
+                    f"{deployment.auto_restart_last_error}"
+                )
+                await self.websocket.broadcast({
+                    "event": "deployment_auto_restart_failed",
+                    "deployment_id": dep_id,
+                    "error": deployment.auto_restart_last_error,
+                    "failures": failures,
+                    "retry_in_seconds": backoff,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            finally:
+                self._restarting_deployment_ids.discard(dep_id)
 
     # ------------------------------------------------------------------ #
     # Bulk deployment jobs (in-memory, survive browser refresh only)

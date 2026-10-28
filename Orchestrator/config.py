@@ -66,6 +66,30 @@ DEFAULT_ROTATION_THRESHOLD_MINUTES = 45.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 300.0
 ROTATION_LOCK_TTL_SECONDS = 1800
 
+# Rotation statuses in which the rotation coordinator owns a persistent
+# deployment's lifecycle. While a deployment (or a replacement it is
+# provisioning) is in one of these states the auto-restart watchdog must stay
+# out of the way — rotation is already respawning/handing over the session and a
+# second concurrent restart would duplicate it.
+ROTATION_ACTIVE_STATUSES = frozenset({
+    "triggered",
+    "provisioning",
+    "validating",
+    "handover",
+    "draining",
+    "retiring",
+})
+
+# A persistent deployment that has been rotated away from (its replacement took
+# over) is deliberately retired; it must never be auto-restarted.
+ROTATION_RETIRED_STATUS = "completed"
+
+# Default cadence/ceiling for the persistent-deployment auto-restart watchdog.
+# A restart attempt is never made more often than the base interval, and
+# consecutive failures back off exponentially up to the ceiling.
+DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS = 60.0
+DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS = 900.0
+
 # Upper bound for a caller-supplied rotation threshold. Rotation triggers when a
 # session's remaining lifetime drops to/below the threshold, so a threshold
 # larger than any real session lifetime is meaningless; the API rejects such
@@ -365,6 +389,29 @@ class DeploymentState:
     rotation_threshold_minutes: float = DEFAULT_ROTATION_THRESHOLD_MINUTES
     drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS
     draining_since: Optional[float] = None
+    # --- Persistent auto-restart bookkeeping -------------------------------- #
+    # Persistent deployments must never stay down: any terminal state that was
+    # not explicitly requested by the user (Stop) or made impossible by a
+    # deletion is repaired by the auto-restart watchdog.
+    #
+    # ``user_stopped`` is the ONLY user-intent signal: it is set when Stop is
+    # pressed in the UI and cleared by anything that creates/restarts the
+    # deployment. It is deliberately NOT set by internal stops (rotation
+    # retirement, failover, cleanup).
+    user_stopped: bool = False
+    # Successful automatic restarts (in-place kernel re-push) for this record.
+    auto_restart_count: int = 0
+    auto_restart_last_at: Optional[float] = None
+    # Earliest wall-clock time another restart attempt may be made. Carries both
+    # the minimum interval between attempts and the exponential failure backoff.
+    auto_restart_next_at: Optional[float] = None
+    # Consecutive failed restart attempts (reset on a successful push).
+    auto_restart_failures: int = 0
+    auto_restart_last_error: Optional[str] = None
+    # True while the session-rotation coordinator owns this record's lifecycle
+    # (e.g. a rotation replacement that has not been handed over yet). The
+    # auto-restart watchdog never touches a rotation-managed record.
+    rotation_managed: bool = False
 
     def __init__(
         self,
@@ -403,6 +450,13 @@ class DeploymentState:
         rotation_threshold_minutes: float = DEFAULT_ROTATION_THRESHOLD_MINUTES,
         drain_timeout_seconds: float = DEFAULT_DRAIN_TIMEOUT_SECONDS,
         draining_since: Optional[float] = None,
+        user_stopped: bool = False,
+        auto_restart_count: int = 0,
+        auto_restart_last_at: Optional[float] = None,
+        auto_restart_next_at: Optional[float] = None,
+        auto_restart_failures: int = 0,
+        auto_restart_last_error: Optional[str] = None,
+        rotation_managed: bool = False,
         account_id: Optional[str] = None,
         **kwargs: Any,
     ):
@@ -448,6 +502,13 @@ class DeploymentState:
         self.rotation_threshold_minutes = rotation_threshold_minutes
         self.drain_timeout_seconds = drain_timeout_seconds
         self.draining_since = draining_since
+        self.user_stopped = bool(user_stopped)
+        self.auto_restart_count = int(auto_restart_count or 0)
+        self.auto_restart_last_at = auto_restart_last_at
+        self.auto_restart_next_at = auto_restart_next_at
+        self.auto_restart_failures = int(auto_restart_failures or 0)
+        self.auto_restart_last_error = auto_restart_last_error
+        self.rotation_managed = bool(rotation_managed)
 
     @property
     def account_id(self) -> str:
@@ -591,6 +652,13 @@ class OrchestratorRuntimeSettings:
     max_deployments_per_account: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT
     default_deployment_is_public: bool = True
     logging_level: str = "INFO"
+    # Persistent deployments must never stay down. When enabled, any persistent
+    # deployment that reaches a terminal state without the user having stopped
+    # it (and that was not deleted / retired by rotation) is automatically
+    # restarted in place. Backoff is exponential: base * 2^(failures-1), capped.
+    persistent_auto_restart_enabled: bool = True
+    persistent_restart_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS
+    persistent_restart_max_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS
 
 
 @dataclass
@@ -624,6 +692,9 @@ class OrchestratorConfig:
     max_deployments_per_account: int = DEFAULT_MAX_DEPLOYMENTS_PER_ACCOUNT
     default_deployment_is_public: bool = True
     logging_level: str = "INFO"
+    persistent_auto_restart_enabled: bool = True
+    persistent_restart_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS
+    persistent_restart_max_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS
 
 
 ###############################################################################
@@ -732,6 +803,19 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
             ),
             default_deployment_is_public=bool(config_dict.get("default_deployment_is_public", True)),
             logging_level=str(config_dict.get("logging_level", "INFO")),
+            persistent_auto_restart_enabled=bool(config_dict.get("persistent_auto_restart_enabled", True)),
+            persistent_restart_backoff_seconds=float(
+                config_dict.get(
+                    "persistent_restart_backoff_seconds",
+                    DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS,
+                )
+            ),
+            persistent_restart_max_backoff_seconds=float(
+                config_dict.get(
+                    "persistent_restart_max_backoff_seconds",
+                    DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
+                )
+            ),
         )
     except HTTPException:
         raise

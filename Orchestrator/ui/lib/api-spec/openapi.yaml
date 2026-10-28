@@ -288,6 +288,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /deployments/{deploymentId}/restart:
+    post:
+      operationId: restartDeployment
+      tags:
+      - deployments
+      summary: Restart a deployment in place
+      description: >
+        Re-pushes the deployment's existing Kaggle kernel (same notebook slug),
+        starting a fresh run while preserving the deployment id, worker id and
+        account. Also clears a latched user Stop, so this is how a stopped
+        persistent deployment is brought back up explicitly.
+      parameters:
+      - name: deploymentId
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deployment restarted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestartResult'
+        '400':
+          description: The deployment's account is unavailable for a restart
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Deployment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Orchestrator unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /deployments/{deploymentId}/notebook:
     get:
       operationId: downloadDeploymentNotebook
@@ -757,6 +799,25 @@ components:
           type: boolean
           default: true
           description: Whether new deployments default to public on Kaggle.
+        persistent_auto_restart_enabled:
+          type: boolean
+          default: true
+          description: >
+            Keep persistent deployments alive automatically. When enabled, a
+            persistent deployment in a terminal state is restarted in place
+            unless the user stopped it or deleted it.
+        persistent_restart_backoff_seconds:
+          type: number
+          minimum: 0
+          default: 60
+          description: >
+            Minimum delay between automatic restart attempts; doubles on each
+            consecutive failure (see persistent_restart_max_backoff_seconds).
+        persistent_restart_max_backoff_seconds:
+          type: number
+          minimum: 0
+          default: 900
+          description: Upper bound for the exponential auto-restart backoff.
       additionalProperties: true
     OrchestratorAccountInput:
       type: object
@@ -957,6 +1018,30 @@ components:
           - number
           - 'null'
         last_rotation_result:
+          type:
+          - string
+          - 'null'
+        user_stopped:
+          type: boolean
+          description: >
+            True when the user explicitly pressed Stop in the UI. For a
+            persistent deployment this suppresses the never-stay-down
+            auto-restart watchdog until an explicit restart or redeploy.
+        auto_restart_count:
+          type: number
+          description: Successful automatic in-place restarts of this deployment.
+        auto_restart_last_at:
+          type:
+          - number
+          - 'null'
+        auto_restart_next_at:
+          type:
+          - number
+          - 'null'
+        auto_restart_failures:
+          type: number
+          description: Consecutive failed auto-restart attempts (exponential backoff).
+        auto_restart_last_error:
           type:
           - string
           - 'null'
@@ -1225,6 +1310,24 @@ components:
           type: string
       required:
       - status
+    RestartResult:
+      type: object
+      properties:
+        status:
+          type: string
+        deployment_id:
+          type: string
+        account_id:
+          type: string
+        notebook_url:
+          type:
+          - string
+          - 'null'
+        worker_id:
+          type: string
+      required:
+      - status
+      - deployment_id
     ModelFilesResponse:
       type: object
       properties:

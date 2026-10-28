@@ -14,5 +14,17 @@ export interface OrchestratorSettingsInput {
   max_deployments_per_account?: number;
   /** Whether new deployments default to public on Kaggle. */
   default_deployment_is_public?: boolean;
+  /** Keep persistent deployments alive automatically. When enabled, a persistent deployment in a terminal state is restarted in place unless the user stopped it or deleted it. */
+  persistent_auto_restart_enabled?: boolean;
+  /**
+     * Minimum delay between automatic restart attempts; doubles on each consecutive failure (see persistent_restart_max_backoff_seconds).
+     * @minimum 0
+     */
+  persistent_restart_backoff_seconds?: number;
+  /**
+     * Upper bound for the exponential auto-restart backoff.
+     * @minimum 0
+     */
+  persistent_restart_max_backoff_seconds?: number;
   [key: string]: unknown;
  }

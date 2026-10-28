@@ -53,4 +53,16 @@ export interface Deployment {
   rotation_threshold_minutes?: number | null;
   /** @nullable */
   last_rotation_result?: string | null;
+  /** True when the user explicitly pressed Stop in the UI. For a persistent deployment this suppresses the never-stay-down auto-restart watchdog until an explicit restart or redeploy. */
+  user_stopped?: boolean;
+  /** Successful automatic in-place restarts of this deployment. */
+  auto_restart_count?: number;
+  /** @nullable */
+  auto_restart_last_at?: number | null;
+  /** @nullable */
+  auto_restart_next_at?: number | null;
+  /** Consecutive failed auto-restart attempts (exponential backoff). */
+  auto_restart_failures?: number;
+  /** @nullable */
+  auto_restart_last_error?: string | null;
 }

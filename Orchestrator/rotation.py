@@ -445,6 +445,10 @@ class SessionRotationCoordinator:
 
             target_dep.rotation_status = "none"
             target_dep.is_persistent = True
+            # The replacement is now the canonical live session: hand it over to
+            # the persistent auto-restart watchdog (it is no longer owned by
+            # rotation).
+            target_dep.rotation_managed = False
             orchestrator.save_state()
 
             await orchestrator.websocket.broadcast({

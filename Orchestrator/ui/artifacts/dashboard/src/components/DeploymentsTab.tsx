@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { useListDeployments, useStopDeployment, useDeleteDeployment, useBulkDelete, getDeployment, customFetch } from '@workspace/api-client-react';
+import { useListDeployments, useStopDeployment, useRestartDeployment, useDeleteDeployment, useBulkDelete, getDeployment, customFetch } from '@workspace/api-client-react';
 import type { Deployment } from '@workspace/api-client-react';
 import { useQueryInvalidation } from '@/hooks/useQueryInvalidation';
 import { useBulkDeployJob } from '@/hooks/useBulkDeployJob';
@@ -86,6 +86,7 @@ export function DeploymentsTab() {
     query: { refetchInterval: 5000, queryKey: getListDeploymentsQueryKey(listParams) },
   });
   const stopDeployment = useStopDeployment();
+  const restartDeployment = useRestartDeployment();
   const deleteDeployment = useDeleteDeployment();
   const bulkDelete = useBulkDelete();
   const { invalidateAll, invalidateDeployments, invalidateAccounts } = useQueryInvalidation();
@@ -160,6 +161,27 @@ export function DeploymentsTab() {
         toast({
           variant: 'destructive',
           title: 'Failed to stop deployment',
+          description: String(error) || 'Unknown error occurred',
+        });
+      },
+    });
+  };
+
+  // Restart re-pushes the same Kaggle kernel, so the deployment id is preserved.
+  // It also clears a latched user Stop on a persistent deployment.
+  const handleRestart = (dep: Deployment) => {
+    restartDeployment.mutate({ deploymentId: dep.deployment_id }, {
+      onSuccess: () => {
+        toast({
+          title: 'Deployment restarting',
+          description: `Re-pushing the same kernel for ${dep.model_name || dep.deployment_id}.`,
+        });
+        invalidateAll();
+      },
+      onError: (error) => {
+        toast({
+          variant: 'destructive',
+          title: 'Failed to restart deployment',
           description: String(error) || 'Unknown error occurred',
         });
       },
@@ -715,6 +737,8 @@ export function DeploymentsTab() {
             const notebookStatus: string = dep.notebook_status ?? dep.status ?? 'unknown';
             const isRunning = notebookStatus === 'running';
             const isPending = stopDeployment.isPending && stopDeployment.variables?.deploymentId === dep.deployment_id;
+            const isRestarting = restartDeployment.isPending && restartDeployment.variables?.deploymentId === dep.deployment_id;
+            const canRestart = ['stopped', 'error', 'completed'].includes(notebookStatus);
             const isSelected = selected.has(dep.deployment_id);
             const isDownloading = downloadingId === dep.deployment_id;
 
@@ -834,6 +858,30 @@ export function DeploymentsTab() {
                         <span className="text-muted-foreground">Rotation</span>
                         <span className="font-mono text-blue-400 font-medium">
                           {dep.rotation_status === 'draining' ? 'Draining…' : dep.rotation_status === 'provisioning' ? 'Rotating…' : 'Active (45m lead)'}
+                        </span>
+                      </div>
+                    )}
+                    {dep.is_persistent && (
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-muted-foreground">Auto-restart</span>
+                        <span
+                          className={cn(
+                            'font-mono font-medium',
+                            dep.user_stopped
+                              ? 'text-amber-400'
+                              : dep.auto_restart_failures
+                                ? 'text-red-400'
+                                : 'text-emerald-400',
+                          )}
+                          title={dep.auto_restart_last_error || 'Kept alive automatically until stopped by you or deleted'}
+                        >
+                          {dep.user_stopped
+                            ? 'Disabled (stopped by you)'
+                            : dep.auto_restart_failures
+                              ? `Retrying (${dep.auto_restart_failures} failed attempt${dep.auto_restart_failures === 1 ? '' : 's'})`
+                              : dep.auto_restart_count
+                                ? `Armed · ${dep.auto_restart_count} restart${dep.auto_restart_count === 1 ? '' : 's'}`
+                                : 'Armed'}
                         </span>
                       </div>
                     )}
@@ -965,6 +1013,24 @@ export function DeploymentsTab() {
                     </Button>
                   )}
 
+                  {canRestart && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="flex-shrink-0 border-border/50"
+                      onClick={() => handleRestart(dep)}
+                      disabled={isRestarting}
+                      title="Re-push the same Kaggle kernel (keeps this deployment id)"
+                      aria-label={`Restart deployment ${dep.model_name || dep.deployment_id}`}
+                      data-testid={`button-restart-${dep.deployment_id}`}
+                    >
+                      {isRestarting
+                        ? <Loader2 className="w-3 h-3 mr-1.5 animate-spin" />
+                        : <RotateCcw className="w-3 h-3 mr-1.5" />}
+                      Restart
+                    </Button>
+                  )}
+
                   <Button
                     variant="outline"
                     size="sm"
@@ -1038,6 +1104,15 @@ export function DeploymentsTab() {
             <span className="font-mono text-foreground">{stopTarget?.model_name || stopTarget?.deployment_id}</span>{' '}
             will be terminated and any active client requests will be dropped. The GPU session
             (and its bootstrap time) cannot be resumed — you would need to redeploy.
+            {stopTarget?.is_persistent && (
+              <>
+                {' '}
+                <span className="text-amber-400 font-medium">
+                  This is a persistent deployment: stopping it here also disables its automatic
+                  restart. It will stay down until you restart or redeploy it.
+                </span>
+              </>
+            )}
           </>
         }
         confirmLabel="Stop deployment"

@@ -336,6 +336,13 @@ def _deployment_list_dict(d: Any) -> Dict[str, Any]:
         "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
         "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
         "last_rotation_result": getattr(d, "last_rotation_result", None),
+        # Persistent auto-restart state (never-stay-down watchdog).
+        "user_stopped": getattr(d, "user_stopped", False),
+        "auto_restart_count": getattr(d, "auto_restart_count", 0),
+        "auto_restart_last_at": getattr(d, "auto_restart_last_at", None),
+        "auto_restart_next_at": getattr(d, "auto_restart_next_at", None),
+        "auto_restart_failures": getattr(d, "auto_restart_failures", 0),
+        "auto_restart_last_error": getattr(d, "auto_restart_last_error", None),
     }
 
 
@@ -621,10 +628,33 @@ async def deploy(body: dict):
 
 
 async def undeploy(deployment_id: str):
-    """Stop deployment (retains the completed history record until retention)."""
+    """Stop deployment (retains the completed history record until retention).
+
+    This is the UI Stop action. For a *persistent* deployment it is the only
+    stop that suppresses the auto-restart watchdog: the record stays marked
+    ``user_stopped`` and is left down until it is explicitly restarted or
+    deleted.
+    """
     orch = get_orchestrator()
-    await orch.delete_deployment(deployment_id)
+    await orch.stop_deployment(deployment_id)
     return {"status": "stopped"}
+
+
+async def restart_deployment(deployment_id: str):
+    """Restart a deployment's Kaggle kernel in place (same id/worker/account).
+
+    Also clears a latched user Stop, so this is how a stopped persistent
+    deployment is brought back up explicitly.
+    """
+    orch = get_orchestrator()
+    deployment = await orch.restart_deployment(deployment_id, clear_user_stop=True)
+    return {
+        "status": "restarted",
+        "deployment_id": deployment.deployment_id,
+        "account_id": deployment.account_id,
+        "notebook_url": deployment.notebook_url,
+        "worker_id": deployment.worker_id,
+    }
 
 
 async def delete_deployment(deployment_id: str):
@@ -1338,6 +1368,7 @@ def create_app(orchestrator_instance: Optional[Orchestrator] = None) -> FastAPI:
     # Explicit delete (removes record + Kaggle notebook); distinct from Stop.
     app.add_api_route("/api/deployments/{deployment_id}/delete", delete_deployment, methods=["DELETE", "POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments/{deployment_id}/refresh-status", refresh_status, methods=["POST"], dependencies=[Depends(require_shared_secret)])
+    app.add_api_route("/api/deployments/{deployment_id}/restart", restart_deployment, methods=["POST"], dependencies=[Depends(require_shared_secret)])
     app.add_api_route("/api/deployments/{deployment_id}/notebook", download_deployment_notebook, methods=["GET"], dependencies=[Depends(require_shared_secret)])
 
     # Bulk operations (both relative to /api, matching the OpenAPI spec).

@@ -114,7 +114,13 @@ export const ListDeploymentsResponse = zod.object({
   "rotation_target_id": zod.string().nullish(),
   "rotation_strategy": zod.string().nullish(),
   "rotation_threshold_minutes": zod.number().nullish(),
-  "last_rotation_result": zod.string().nullish()
+  "last_rotation_result": zod.string().nullish(),
+  "user_stopped": zod.boolean().optional().describe('True when the user explicitly pressed Stop in the UI. For a persistent deployment this suppresses the never-stay-down auto-restart watchdog until an explicit restart or redeploy.\n'),
+  "auto_restart_count": zod.number().optional().describe('Successful automatic in-place restarts of this deployment.'),
+  "auto_restart_last_at": zod.number().nullish(),
+  "auto_restart_next_at": zod.number().nullish(),
+  "auto_restart_failures": zod.number().optional().describe('Consecutive failed auto-restart attempts (exponential backoff).'),
+  "auto_restart_last_error": zod.string().nullish()
 })),
   "total": zod.number().optional().describe('Total number of deployments matching the query (across all pages).'),
   "page": zod.number().optional().describe('Current 1-based page number.'),
@@ -221,7 +227,13 @@ export const GetDeploymentResponse = zod.object({
   "rotation_target_id": zod.string().nullish(),
   "rotation_strategy": zod.string().nullish(),
   "rotation_threshold_minutes": zod.number().nullish(),
-  "last_rotation_result": zod.string().nullish()
+  "last_rotation_result": zod.string().nullish(),
+  "user_stopped": zod.boolean().optional().describe('True when the user explicitly pressed Stop in the UI. For a persistent deployment this suppresses the never-stay-down auto-restart watchdog until an explicit restart or redeploy.\n'),
+  "auto_restart_count": zod.number().optional().describe('Successful automatic in-place restarts of this deployment.'),
+  "auto_restart_last_at": zod.number().nullish(),
+  "auto_restart_next_at": zod.number().nullish(),
+  "auto_restart_failures": zod.number().optional().describe('Consecutive failed auto-restart attempts (exponential backoff).'),
+  "auto_restart_last_error": zod.string().nullish()
 })
 
 
@@ -248,6 +260,23 @@ export const DeleteDeploymentParams = zod.object({
 export const DeleteDeploymentResponse = zod.object({
   "status": zod.string(),
   "deployment_id": zod.string().optional()
+})
+
+
+/**
+ * Re-pushes the deployment's existing Kaggle kernel (same notebook slug), starting a fresh run while preserving the deployment id, worker id and account. Also clears a latched user Stop, so this is how a stopped persistent deployment is brought back up explicitly.
+ * @summary Restart a deployment in place
+ */
+export const RestartDeploymentParams = zod.object({
+  "deploymentId": zod.coerce.string()
+})
+
+export const RestartDeploymentResponse = zod.object({
+  "status": zod.string(),
+  "deployment_id": zod.string(),
+  "account_id": zod.string().optional(),
+  "notebook_url": zod.string().nullish(),
+  "worker_id": zod.string().optional()
 })
 
 
@@ -415,10 +444,21 @@ export const GetOrchestratorSettingsResponse = zod.record(zod.string(), zod.unkn
  */
 
 export const updateOrchestratorSettingsBodyDefaultDeploymentIsPublicDefault = true;
+export const updateOrchestratorSettingsBodyPersistentAutoRestartEnabledDefault = true;
+export const updateOrchestratorSettingsBodyPersistentRestartBackoffSecondsDefault = 60;
+export const updateOrchestratorSettingsBodyPersistentRestartBackoffSecondsMin = 0;
+
+export const updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsDefault = 900;
+export const updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsMin = 0;
+
+
 
 export const UpdateOrchestratorSettingsBody = zod.object({
   "max_deployments_per_account": zod.number().min(1).optional().describe('Maximum concurrent active deployments allowed per Kaggle account (minimum 1).'),
-  "default_deployment_is_public": zod.boolean().default(updateOrchestratorSettingsBodyDefaultDeploymentIsPublicDefault).describe('Whether new deployments default to public on Kaggle.')
+  "default_deployment_is_public": zod.boolean().default(updateOrchestratorSettingsBodyDefaultDeploymentIsPublicDefault).describe('Whether new deployments default to public on Kaggle.'),
+  "persistent_auto_restart_enabled": zod.boolean().default(updateOrchestratorSettingsBodyPersistentAutoRestartEnabledDefault).describe('Keep persistent deployments alive automatically. When enabled, a persistent deployment in a terminal state is restarted in place unless the user stopped it or deleted it.\n'),
+  "persistent_restart_backoff_seconds": zod.number().min(updateOrchestratorSettingsBodyPersistentRestartBackoffSecondsMin).default(updateOrchestratorSettingsBodyPersistentRestartBackoffSecondsDefault).describe('Minimum delay between automatic restart attempts; doubles on each consecutive failure (see persistent_restart_max_backoff_seconds).\n'),
+  "persistent_restart_max_backoff_seconds": zod.number().min(updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsMin).default(updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsDefault).describe('Upper bound for the exponential auto-restart backoff.')
 })
 
 export const UpdateOrchestratorSettingsResponse = zod.record(zod.string(), zod.unknown())
