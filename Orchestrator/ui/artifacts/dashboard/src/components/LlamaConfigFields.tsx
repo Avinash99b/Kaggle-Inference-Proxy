@@ -27,6 +27,7 @@ type CacheType = 'q4_0' | 'q8_0';
 
 export interface LlamaConfigState {
   enable_embeddings: boolean;
+  enable_jev: boolean;
   enable_mtp: boolean;
   spec_draft_n_max?: number | null;
   gpu: {
@@ -52,6 +53,7 @@ export interface LlamaConfigState {
 
 export const DEFAULT_LLAMA_CONFIG: LlamaConfigState = {
   enable_embeddings: false,
+  enable_jev: false,
   enable_mtp: false,
   spec_draft_n_max: null,
   gpu: {
@@ -80,6 +82,7 @@ function parseGpuConfig(config?: DeploymentConfig): LlamaConfigState {
   const vram = (config?.vram_management ?? {}) as Record<string, unknown>;
   return {
     enable_embeddings: Boolean(config?.enable_embeddings),
+    enable_jev: Boolean(config?.enable_jev),
     enable_mtp: config?.enable_mtp === true,
     spec_draft_n_max: config?.spec_draft_n_max ?? null,
     gpu: {
@@ -113,6 +116,7 @@ function intOrUndefined(value: string): number | undefined {
 export function buildConfigFromState(state: LlamaConfigState): DeploymentConfig | undefined {
   const resConfig: DeploymentConfig = {};
   if (state.enable_embeddings) resConfig.enable_embeddings = true;
+  if (state.enable_jev) resConfig.enable_jev = true;
   if (state.enable_mtp) {
     resConfig.enable_mtp = true;
     if (typeof state.spec_draft_n_max === 'number') {
@@ -267,6 +271,24 @@ export function LlamaConfigFields({ value, onChange, singleGpu = false }: LlamaC
               checked={value.enable_embeddings}
               onCheckedChange={(v) => onChange({ ...value, enable_embeddings: v })}
               data-testid="switch-enable-embeddings"
+            />
+          </div>
+
+          {/* Jev / System One decision-model mode */}
+          <div className="flex items-center justify-between gap-3 p-2.5 rounded-md border border-teal-500/20 bg-teal-500/5">
+            <div>
+              <Label className="text-foreground text-sm font-semibold flex items-center gap-1.5 cursor-pointer" htmlFor="switch-enable-jev">
+                Enable Jev (System One) mode
+              </Label>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Launches the worker with Jev / System One enabled to serve <code className="font-mono text-[11px] text-teal-400">POST /v1/systemone</code> for decision models.
+              </p>
+            </div>
+            <Switch
+              id="switch-enable-jev"
+              checked={value.enable_jev}
+              onCheckedChange={(v) => onChange({ ...value, enable_jev: v })}
+              data-testid="switch-enable-jev"
             />
           </div>
 

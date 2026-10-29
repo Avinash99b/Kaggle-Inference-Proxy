@@ -14,3 +14,4 @@ orchestrator_state.json
 session-*.md
 proxy_server.log
 .opencode
+/opencode.json

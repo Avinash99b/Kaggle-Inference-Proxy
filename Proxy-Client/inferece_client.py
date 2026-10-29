@@ -181,6 +181,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "request_timeout_seconds": None,
         "ctx_size": None,
         "embeddings": False,
+        "jev": False,
         "enable_mtp": False,
         "mmproj": None,
     },
@@ -217,6 +218,7 @@ WORKER_SECRET = os.environ.get("WORKER_SECRET", "change-me-worker-secret")
 HUGGINGFACE_TOKEN = os.environ.get("HUGGINGFACE_TOKEN", "")
 WORKER_LOG_LEVEL = os.environ.get("WORKER_LOG_LEVEL", CONFIG["logging"].get("level", "INFO"))
 ENABLE_EMBEDDINGS = os.environ.get("ENABLE_EMBEDDINGS", "").strip().lower() in ("1", "true", "yes")
+ENABLE_JEV = os.environ.get("ENABLE_JEV", "").strip().lower() in ("1", "true", "yes")
 ENABLE_MTP_ENV = os.environ.get("ENABLE_MTP", "").strip().lower()
 
 if not TARGET_MODEL_REPO or not FILE_NAME:
@@ -900,6 +902,35 @@ def _classify_backend_error(e: BackendError) -> str:
     return str(e)
 
 
+def _log_completion_tokens(result: Any) -> Optional[int]:
+    """Best-effort completion-token count for the job-completion log line.
+
+    Works for every job kind:
+
+    * chat/completion/embeddings results carry a top-level ``usage``;
+    * a ``systemone`` result wraps the raw backend JSON as
+      ``{"systemone": {...}}``, and that decision-model usage block uses
+      ``input_tokens``/``output_tokens`` instead of
+      ``prompt_tokens``/``completion_tokens``.
+
+    Never raises (the log path must not be able to fail a job) and never
+    returns a spurious ``None`` when the nested result carries a usable count.
+    Returns ``None`` only when no count is available.
+    """
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if not isinstance(usage, dict):
+        nested = result.get("systemone") if isinstance(result, dict) else None
+        usage = nested.get("usage") if isinstance(nested, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    tokens = usage.get("completion_tokens")
+    if tokens is None:
+        # System One reports output_tokens; fall back so the log never prints
+        # a spurious None for a decision-model job.
+        tokens = usage.get("output_tokens")
+    return tokens
+
+
 def run_job(payload: dict, job_id: str) -> dict:
     """Non-streaming job: forward to llama-server and return worker result."""
     requested_model = str(payload.get("model", MODELS.target_model_id))
@@ -913,9 +944,9 @@ def run_job(payload: dict, job_id: str) -> dict:
     try:
         result = BACKEND.get_client().run_job(payload, job_id)
         elapsed = time.time() - start
-        usage = result.get("usage", {})
+        completion_tokens = _log_completion_tokens(result)
         logger.info("Job %s (%s) completed in %.2fs (completion_tokens=%s).",
-                    job_id, payload.get("kind"), elapsed, usage.get("completion_tokens"))
+                    job_id, payload.get("kind"), elapsed, completion_tokens)
         return {"result": result}
     except BackendCancelled as e:
         # A local cancellation is not a failure: report it as such so the proxy
@@ -1063,6 +1094,7 @@ class ProxyClient:
             "mmproj_file": self.mmproj_file,
             "supports_vision": bool(MODELS.current_mmproj_path),
             "supports_embeddings": ENABLE_EMBEDDINGS,
+            "supports_jev": ENABLE_JEV or bool(self.config.get("llama_server", {}).get("jev", False)),
             "supports_mtp": resolve_enable_mtp(self.config),
             "mtp_enabled": resolve_enable_mtp(self.config),
         }

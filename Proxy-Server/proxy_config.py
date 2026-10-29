@@ -343,6 +343,16 @@ def _redact_images(value: Any) -> Any:
         for key, val in value.items():
             if is_image_block and key in _IMAGE_PAYLOAD_KEYS:
                 out[key] = "<Image>"
+            elif key in ("images", "files") and isinstance(val, list):
+                # /v1/systemone sends top-level `images`/`files` arrays of
+                # inline data-URL strings; redact each inline image string and
+                # recurse into anything else so multi-MB blobs are never stored.
+                out[key] = [
+                    "<Image>" if isinstance(item, str)
+                    and _looks_like_inline_image_string(item)
+                    else _redact_images(item)
+                    for item in val
+                ]
             elif key == "image_url" and isinstance(val, dict):
                 out[key] = "<Image>"
             elif key in _IMAGE_STRING_KEYS and isinstance(val, str) \
@@ -770,6 +780,26 @@ def _coerce_ms(value: Any) -> Optional[float]:
     return round(number, 3)
 
 
+def _usage_token_value(usage: Any, primary: str, fallback: str) -> Any:
+    """Read a token count from a usage block, falling back to an alias key.
+
+    System One / Jev decision models report ``input_tokens``/``output_tokens``
+    instead of ``prompt_tokens``/``completion_tokens``; mapping them keeps jev
+    requests from being persisted with an all-zero usage. The standard key wins
+    whenever it is present and non-zero, so chat/completion/embeddings usage is
+    completely unchanged. Returns ``0`` and never raises on odd shapes.
+    """
+    if not isinstance(usage, dict):
+        return 0
+    try:
+        value = usage.get(primary)
+        if not value:
+            value = usage.get(fallback)
+    except Exception:
+        value = None
+    return value or 0
+
+
 def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
                             response_body: dict, status_code: int,
                             worker_id: Optional[str] = None,
@@ -807,9 +837,15 @@ def _sync_log_proxy_request(endpoint: str, method: str, request_body: dict,
     total_tokens = 0
     usage = response_body.get("usage", {})
     if isinstance(usage, dict):
-        prompt_tokens = usage.get("prompt_tokens", 0) or 0
-        completion_tokens = usage.get("completion_tokens", 0) or 0
-        total_tokens = usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
+        # Standard OpenAI keys first; fall back to the System One aliases
+        # (input_tokens/output_tokens) so a /v1/systemone response is not logged
+        # as an all-zero usage.
+        prompt_tokens = _usage_token_value(usage, "prompt_tokens", "input_tokens")
+        completion_tokens = _usage_token_value(usage, "completion_tokens", "output_tokens")
+        try:
+            total_tokens = usage.get("total_tokens", 0) or (prompt_tokens + completion_tokens)
+        except Exception:
+            total_tokens = 0
 
     log_entry = {
         "id": uuid.uuid4().hex,

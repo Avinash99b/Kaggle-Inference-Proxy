@@ -15,6 +15,8 @@ import type { DeploymentConfigVramManagement } from './deploymentConfigVramManag
 export interface DeploymentConfig {
   /** Launch llama-server with --embeddings to serve /v1/embeddings. */
   enable_embeddings?: boolean;
+  /** Enable Jev / System One decision-model mode (serves POST /v1/systemone). */
+  enable_jev?: boolean;
   /**
      * Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null/absent = disabled (no capability detection).
      * @nullable

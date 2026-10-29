@@ -1063,6 +1063,9 @@ components:
         enable_embeddings:
           type: boolean
           description: Launch llama-server with --embeddings to serve /v1/embeddings.
+        enable_jev:
+          type: boolean
+          description: Enable Jev / System One decision-model mode (serves POST /v1/systemone).
         enable_mtp:
           type:
           - boolean

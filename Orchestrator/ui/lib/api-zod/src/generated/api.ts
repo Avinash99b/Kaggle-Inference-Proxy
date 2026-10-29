@@ -143,6 +143,7 @@ export const CreateDeploymentBody = zod.object({
   "model_name": zod.string().nullish(),
   "config": zod.object({
   "enable_embeddings": zod.boolean().optional().describe('Launch llama-server with --embeddings to serve \/v1\/embeddings.'),
+  "enable_jev": zod.boolean().optional().describe('Enable Jev \/ System One decision-model mode (serves POST \/v1\/systemone).'),
   "enable_mtp": zod.boolean().nullish().describe('Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null\/absent = disabled (no capability detection).\n'),
   "spec_draft_n_max": zod.number().nullish().describe('Maximum draft tokens for MTP speculative decoding (--spec-draft-n-max). Only valid when enable_mtp is true. Controls how many speculative tokens the draft model generates per generation step.\n'),
   "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (maps to llama-server --mmproj).'),
@@ -308,6 +309,7 @@ export const BulkDeployBody = zod.object({
   "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (e.g. mmproj-F16.gguf).'),
   "config": zod.object({
   "enable_embeddings": zod.boolean().optional().describe('Launch llama-server with --embeddings to serve \/v1\/embeddings.'),
+  "enable_jev": zod.boolean().optional().describe('Enable Jev \/ System One decision-model mode (serves POST \/v1\/systemone).'),
   "enable_mtp": zod.boolean().nullish().describe('Explicitly enable native MTP speculative decoding. When true the worker adds --spec-type draft-mtp to llama-server. null\/absent = disabled (no capability detection).\n'),
   "spec_draft_n_max": zod.number().nullish().describe('Maximum draft tokens for MTP speculative decoding (--spec-draft-n-max). Only valid when enable_mtp is true. Controls how many speculative tokens the draft model generates per generation step.\n'),
   "mmproj_file": zod.string().nullish().describe('Optional multimodal projector GGUF filename (maps to llama-server --mmproj).'),

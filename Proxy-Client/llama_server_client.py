@@ -9,6 +9,7 @@ Responsibilities:
       - chat       -> POST /v1/chat/completions
       - completion -> POST /v1/completions
       - embeddings -> POST /v1/embeddings
+      - systemone  -> POST /v1/systemone
   * Preserve backend error bodies distinctly (so the proxy can surface the
     real status/detail instead of a generic inference_error).
   * Non-streaming responses are mapped to the current worker result shape
@@ -204,11 +205,31 @@ def build_embeddings_body(payload: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
+def build_systemone_body(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Translate a "systemone" job into llama-server's /v1/systemone body.
+
+    The proxy's ``model`` alias is NOT the backend's model id, so it is omitted;
+    ``images``/``files`` are forwarded only when present. Systemone (decision
+    models) has no streaming form, so no ``stream`` field is added.
+    """
+    body: Dict[str, Any] = {
+        "state": payload.get("state"),
+        "questions": payload.get("questions"),
+    }
+    if payload.get("images") is not None:
+        body["images"] = payload["images"]
+    if payload.get("files") is not None:
+        body["files"] = payload["files"]
+    return body
+
+
 def backend_path_for_kind(kind: str) -> str:
     if kind == "chat":
         return "/v1/chat/completions"
     if kind == "embeddings":
         return "/v1/embeddings"
+    if kind == "systemone":
+        return "/v1/systemone"
     return "/v1/completions"
 
 
@@ -227,6 +248,11 @@ def normalize_completion_response(kind: str, data: Dict[str, Any]) -> Dict[str, 
     """Map a non-streaming backend response to the worker result shape."""
     choices = data.get("choices") or []
     usage = data.get("usage") or {}
+
+    if kind == "systemone":
+        # Decision-model response is passed through raw; the proxy formatter
+        # owns the final response shape.
+        return {"systemone": data}
 
     if kind == "embeddings":
         vectors = []
@@ -559,11 +585,13 @@ class LlamaServerClient:
             body = build_chat_body(payload)
         elif kind == "embeddings":
             body = build_embeddings_body(payload)
+        elif kind == "systemone":
+            body = build_systemone_body(payload)
         else:
             body = build_completion_body(payload)
-        # Embeddings have no streaming form; do not inject a stream field the
-        # backend does not expect.
-        if kind != "embeddings":
+        # Embeddings and systemone (decision models) have no streaming form; do
+        # not inject a stream field the backend does not expect.
+        if kind not in ("embeddings", "systemone"):
             body["stream"] = False
         if self._begin_request(job_id):
             self._active_job_id = None
@@ -606,6 +634,8 @@ class LlamaServerClient:
         kind = payload.get("kind", "chat")
         if kind == "embeddings":
             raise RuntimeError("embeddings jobs do not support streaming")
+        if kind == "systemone":
+            raise RuntimeError("systemone jobs do not support streaming")
         path = backend_path_for_kind(kind)
         body = build_chat_body(payload) if kind == "chat" else build_completion_body(payload)
         body["stream"] = True

@@ -42,6 +42,7 @@ from proxy_jobs import (
     finalize_usage,
     format_chat_completion,
     format_embeddings_response,
+    format_systemone_response,
     format_text_completion,
     normalize_generation_params,
     real_stream_generator,
@@ -314,6 +315,52 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 stream=False, duration_ms=(time.perf_counter() - t0) * 1000.0)
             raise
 
+    @router.post("/v1/systemone")
+    async def systemone(request: Request, authorization: Optional[str] = Header(None)):
+        t0 = time.perf_counter()
+        body: dict = {}
+        worker = None
+        try:
+            check_client_key(authorization)
+            body = await request.json()
+            model = body.get("model")
+            questions = body.get("questions")
+            if not model or questions is None:
+                raise HTTPException(status_code=400, detail=openai_error(
+                    "'model' and 'questions' are required.", "invalid_request_error"))
+
+            affinity = affinity_worker_id(request)
+            worker = route_or_503(model, affinity, reg)
+            payload = {
+                "kind": "systemone",
+                "model": model,
+                "state": body.get("state"),
+                "questions": questions,
+            }
+            if "images" in body:
+                payload["images"] = body.get("images")
+            if "files" in body:
+                payload["files"] = body.get("files")
+            job, result = await run_job_and_wait(worker, "systemone", payload, request, reg)
+            response_data = format_systemone_response(model, result)
+            log_proxy_request(
+                "/v1/systemone", "POST", body, response_data, 200,
+                worker.worker_id if worker else None, stream=False,
+                duration_ms=(time.perf_counter() - t0) * 1000.0)
+            return JSONResponse(response_data)
+        except HTTPException as e:
+            log_proxy_request(
+                "/v1/systemone", "POST", body, {"error": e.detail},
+                e.status_code, getattr(worker, "worker_id", None),
+                stream=False, duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+        except Exception as e:
+            log_proxy_request(
+                "/v1/systemone", "POST", body, {"error": str(e)}, 500,
+                getattr(worker, "worker_id", None),
+                stream=False, duration_ms=(time.perf_counter() - t0) * 1000.0)
+            raise
+
     @router.get("/v1/models")
     async def list_models(authorization: Optional[str] = Header(None)):
         t0 = time.perf_counter()
@@ -368,6 +415,7 @@ def create_router(registry: Optional[WorkerRegistry] = None) -> APIRouter:
                 "repo": meta.get("repo"),
                 "file": meta.get("file"),
                 "supports_embeddings": meta.get("supports_embeddings", False),
+                "supports_jev": meta.get("supports_jev", False),
             }
             if CONFIG.get("logging", {}).get("log_models_endpoint", False):
                 log_proxy_request(

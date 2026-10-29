@@ -63,6 +63,7 @@
     "request_timeout_seconds": null,
     "ctx_size": null,
     "embeddings": false,
+    "jev": false,
     "enable_mtp": false,
     "mmproj": null
   },

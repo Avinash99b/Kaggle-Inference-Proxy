@@ -59,7 +59,7 @@ async def _is_client_disconnected(request: Any) -> bool:
 @dataclass
 class Job:
     id: str
-    kind: str                                  # "chat", "completions", "embeddings"
+    kind: str                                  # "chat", "completions", "embeddings", "systemone"
     payload: dict                              # normalized job payload sent to worker
     worker_id: Optional[str] = None            # which worker this job was routed to
     created_at: float = field(default_factory=time.time)
@@ -230,6 +230,32 @@ def format_embeddings_response(model: str, result: dict) -> dict:
         "model": model,
         "usage": usage,
     }
+
+
+def format_systemone_response(model: str, result: dict) -> dict:
+    """Build a System One (/v1/systemone) response from a worker result.
+
+    The worker wraps the raw backend JSON as ``{"systemone": <backend_json>}``.
+    We faithfully pass that JSON through with ``model`` forced to the requested
+    alias. When the wrapper is absent the result itself is treated as the
+    backend JSON and reduced to the canonical ``model``/``answers``/``usage``
+    shape. Never raises on odd shapes.
+    """
+    if not isinstance(result, dict):
+        result = {}
+    raw = result.get("systemone")
+    if not isinstance(raw, dict):
+        # No wrapper: fall back to the canonical answer/usage shape.
+        answers = result.get("answers")
+        usage = result.get("usage")
+        return {
+            "model": model,
+            "answers": answers if isinstance(answers, dict) else {},
+            "usage": usage if isinstance(usage, dict) else {},
+        }
+    out = dict(raw)
+    out["model"] = model
+    return out
 
 
 async def fake_sse_stream(final_chunk_builder):

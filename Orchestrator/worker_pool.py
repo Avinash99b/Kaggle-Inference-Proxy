@@ -2665,7 +2665,7 @@ class Orchestrator:
             if not isinstance(config, dict):
                 raise HTTPException(status_code=400, detail=f"'{label}' must be a JSON object.")
 
-            for key in ("enable_embeddings",):
+            for key in ("enable_embeddings", "enable_jev"):
                 if key in config and not isinstance(config[key], bool):
                     raise HTTPException(status_code=400, detail=f"'{label}.{key}' must be a boolean.")
             if config.get("enable_mtp") is not None and not isinstance(config["enable_mtp"], bool):

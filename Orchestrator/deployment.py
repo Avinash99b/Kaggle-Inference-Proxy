@@ -267,6 +267,7 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
 
         deployment_config = deployment.config or {}
         enable_emb = bool(deployment_config.get("enable_embeddings"))
+        enable_jev = bool(deployment_config.get("enable_jev"))
         # Native llama-server MTP is explicit-only. Emit "1" only when the
         # operator explicitly enables it; otherwise leave it unset so the
         # worker/config decide (worker maps true -> --spec-type draft-mtp).
@@ -285,6 +286,7 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
             "WORKER_SECRET": str(config.proxy_shared_secret or ""),
             "HUGGINGFACE_TOKEN": str(config.hf_token or ""),
             "ENABLE_EMBEDDINGS": "1" if enable_emb else "0",
+            "ENABLE_JEV": "1" if enable_jev else "0",
             "ENABLE_MTP": enable_mtp_env,
         }
         # json.dumps provides safe quoting for every value (paths/tokens with
