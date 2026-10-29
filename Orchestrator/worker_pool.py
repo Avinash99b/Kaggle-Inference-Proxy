@@ -201,6 +201,12 @@ MAX_CAPACITY_RECONSIDERATION_ROUNDS = 3
 BULK_SYSTEMIC_SHORTFALL_REASON = "aborted by a systemic orchestrator failure"
 
 
+# A RUNNING observation is not sufficient proof of health: crash-looping Kaggle
+# kernels often stay up briefly before exiting. Require continuous RUNNING for
+# this window before clearing the persistent-restart failure streak.
+PERSISTENT_RESTART_HEALTHY_WINDOW_SECONDS = 300.0
+
+
 class WebSocketManager:
     """Tracks and broadcasts to connected WebSocket clients."""
 
@@ -1498,8 +1504,8 @@ class Orchestrator:
                             account = self.accounts.get(deployment.account_id)
                             deployment.notebook_status = await self.kaggle.get_notebook_status(deployment, account)
                             deployment.last_status_check = time.time()
-                            # A genuinely RUNNING persistent session clears its
-                            # auto-restart backoff (see _note_persistent_health).
+                            # Persistent restart backoff clears only after a sustained
+                            # RUNNING window (see _note_persistent_health).
                             self._note_persistent_health(deployment)
 
                             if old_status != deployment.notebook_status:
@@ -2306,20 +2312,35 @@ class Orchestrator:
         return deployment
 
     def _note_persistent_health(self, deployment: DeploymentState) -> bool:
-        """Clear persistent-restart backoff once a session is genuinely healthy.
+        """Reset restart backoff only after a sustained healthy running window.
 
-        A successful ``kernels_push`` proves only that Kaggle accepted the
-        upload, not that the workload can actually run. So the failure counter is
-        reset here — when the deployment is observed RUNNING — and nowhere else.
-        That keeps a crash-looping workload (bad model repo, OOM at startup,
-        broken script) on an escalating backoff instead of hammering Kaggle every
-        base interval forever.
+        A successful ``kernels_push`` proves only that Kaggle accepted the upload,
+        and a brief RUNNING state does not prove the workload stayed healthy. Track
+        the first observed RUNNING time and clear the failure streak only after the
+        deployment has remained RUNNING for the full stability window. Any non-
+        running observation breaks that window, preserving crash-loop backoff.
         """
         if not getattr(deployment, "is_persistent", False):
             return False
-        if deployment.notebook_status != "running":
-            return False
+
         changed = False
+        now = time.time()
+        if deployment.notebook_status != "running":
+            if getattr(deployment, "auto_restart_running_since", None) is not None:
+                deployment.auto_restart_running_since = None
+                self._dirty = True
+                changed = True
+            return changed
+
+        running_since = getattr(deployment, "auto_restart_running_since", None)
+        if running_since is None:
+            deployment.auto_restart_running_since = now
+            self._dirty = True
+            return True
+
+        if now - float(running_since) < PERSISTENT_RESTART_HEALTHY_WINDOW_SECONDS:
+            return False
+
         if getattr(deployment, "auto_restart_failures", 0):
             deployment.auto_restart_failures = 0
             changed = True
@@ -2475,11 +2496,9 @@ class Orchestrator:
             self._restarting_deployment_ids.add(dep_id)
             attempt_ts = time.time()
             deployment_account = self.accounts.get(deployment.account_id)
-            # Every attempt counts as a failure until health is observed
-            # (``_note_persistent_health`` resets this on RUNNING). A successful
-            # *upload* only proves Kaggle accepted the push — a workload that
-            # crashes seconds later must still escalate its backoff rather than
-            # re-push every base interval forever.
+            # Every attempt counts toward the failure streak until the workload
+            # remains RUNNING for the stability window. A successful upload or a
+            # brief RUNNING observation must not erase crash-loop backoff.
             failures = int(deployment.auto_restart_failures or 0) + 1
             deployment.auto_restart_failures = failures
             backoff = self._auto_restart_backoff_seconds(failures)

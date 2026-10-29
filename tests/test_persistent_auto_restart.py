@@ -48,7 +48,10 @@ from Orchestrator.config import (
     OrchestratorConfig,
 )
 from Orchestrator.state import StateManager
-from Orchestrator.worker_pool import Orchestrator
+from Orchestrator.worker_pool import (
+    Orchestrator,
+    PERSISTENT_RESTART_HEALTHY_WINDOW_SECONDS,
+)
 
 
 class _BaseAutoRestartTest(unittest.TestCase):
@@ -424,24 +427,40 @@ class TestRestartBackoff(_BaseAutoRestartTest):
         for actual, want in zip(backoffs, expected):
             self.assertAlmostEqual(actual, want, delta=5.0)
 
-    def test_healthy_running_resets_backoff(self):
+    def test_brief_running_observation_does_not_reset_backoff(self):
         self._account()
-        dep = self._deployment("dep-p", status="stopped", is_persistent=True)
+        dep = self._deployment("dep-p", status="created", is_persistent=True)
         dep.auto_restart_failures = 3
         dep.auto_restart_last_error = "boom"
         dep.auto_restart_next_at = time.time() + 500
 
         dep.notebook_status = "running"
         self.assertTrue(self.orch._note_persistent_health(dep))
+        self.assertIsNotNone(dep.auto_restart_running_since)
+        self.assertEqual(dep.auto_restart_failures, 3)
+        self.assertEqual(dep.auto_restart_last_error, "boom")
+        self.assertIsNotNone(dep.auto_restart_next_at)
+
+    def test_sustained_healthy_running_resets_backoff(self):
+        self._account()
+        dep = self._deployment("dep-p", status="running", is_persistent=True)
+        dep.auto_restart_failures = 3
+        dep.auto_restart_last_error = "boom"
+        dep.auto_restart_next_at = time.time() + 500
+        dep.auto_restart_running_since = time.time() - PERSISTENT_RESTART_HEALTHY_WINDOW_SECONDS - 1
+
+        self.assertTrue(self.orch._note_persistent_health(dep))
         self.assertEqual(dep.auto_restart_failures, 0)
         self.assertIsNone(dep.auto_restart_last_error)
         self.assertIsNone(dep.auto_restart_next_at)
 
-    def test_non_running_status_does_not_reset_backoff(self):
+    def test_non_running_status_breaks_health_window_without_resetting_backoff(self):
         self._account()
-        dep = self._deployment("dep-p", status="created", is_persistent=True)
+        dep = self._deployment("dep-p", status="error", is_persistent=True)
         dep.auto_restart_failures = 3
-        self.assertFalse(self.orch._note_persistent_health(dep))
+        dep.auto_restart_running_since = time.time() - 10
+        self.assertTrue(self.orch._note_persistent_health(dep))
+        self.assertIsNone(dep.auto_restart_running_since)
         self.assertEqual(dep.auto_restart_failures, 3)
 
     def test_backoff_cap(self):
@@ -706,7 +725,8 @@ class TestWatchdogWiring(_BaseAutoRestartTest):
         dep = self._deployment(
             "dep-rt", status="stopped", is_persistent=True,
             user_stopped=True, auto_restart_count=3,
-            auto_restart_last_at=111.0, auto_restart_next_at=222.0,
+            auto_restart_last_at=111.0, auto_restart_running_since=123.0,
+            auto_restart_next_at=222.0,
             auto_restart_failures=2, auto_restart_last_error="boom",
         )
         self.orch.save_state()
@@ -718,6 +738,7 @@ class TestWatchdogWiring(_BaseAutoRestartTest):
         self.assertTrue(loaded.user_stopped)
         self.assertEqual(loaded.auto_restart_count, 3)
         self.assertEqual(loaded.auto_restart_last_at, 111.0)
+        self.assertEqual(loaded.auto_restart_running_since, 123.0)
         self.assertEqual(loaded.auto_restart_next_at, 222.0)
         self.assertEqual(loaded.auto_restart_failures, 2)
         self.assertEqual(loaded.auto_restart_last_error, "boom")

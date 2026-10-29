@@ -402,10 +402,12 @@ class DeploymentState:
     # Successful automatic restarts (in-place kernel re-push) for this record.
     auto_restart_count: int = 0
     auto_restart_last_at: Optional[float] = None
+    # First observed RUNNING timestamp for the current continuous healthy window.
+    auto_restart_running_since: Optional[float] = None
     # Earliest wall-clock time another restart attempt may be made. Carries both
     # the minimum interval between attempts and the exponential failure backoff.
     auto_restart_next_at: Optional[float] = None
-    # Consecutive failed restart attempts (reset on a successful push).
+    # Consecutive restart attempts without a sustained healthy running window.
     auto_restart_failures: int = 0
     auto_restart_last_error: Optional[str] = None
     # True while the session-rotation coordinator owns this record's lifecycle
@@ -453,6 +455,7 @@ class DeploymentState:
         user_stopped: bool = False,
         auto_restart_count: int = 0,
         auto_restart_last_at: Optional[float] = None,
+        auto_restart_running_since: Optional[float] = None,
         auto_restart_next_at: Optional[float] = None,
         auto_restart_failures: int = 0,
         auto_restart_last_error: Optional[str] = None,
@@ -505,6 +508,7 @@ class DeploymentState:
         self.user_stopped = bool(user_stopped)
         self.auto_restart_count = int(auto_restart_count or 0)
         self.auto_restart_last_at = auto_restart_last_at
+        self.auto_restart_running_since = auto_restart_running_since
         self.auto_restart_next_at = auto_restart_next_at
         self.auto_restart_failures = int(auto_restart_failures or 0)
         self.auto_restart_last_error = auto_restart_last_error
