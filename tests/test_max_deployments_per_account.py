@@ -235,6 +235,9 @@ class TestMaxDeploymentsCapacityLifecycle(unittest.TestCase):
         self.orch = Orchestrator()
         self.orch.config = self.config
         self.orch.runtime_settings.max_deployments_per_account = 2
+        # A pinned llama-server SHA is required before any model deployment.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        self.config.llama_server_binary_sha256 = "a" * 64
 
         self.account = AccountState(
             username="acc-multi",
@@ -390,6 +393,9 @@ class TestMaxDeploymentsScalingAndRotation(unittest.TestCase):
         self.orch = Orchestrator()
         self.orch.config = self.config
         self.orch.runtime_settings.max_deployments_per_account = 2
+        # A pinned llama-server SHA is required before any model deployment.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        self.config.llama_server_binary_sha256 = "a" * 64
 
         self.account_a = AccountState(
             username="acc-a",
@@ -614,6 +620,9 @@ class TestMaxDeploymentsAdversarialRegressions(unittest.TestCase):
         orch = Orchestrator()
         orch.config = OrchestratorConfig(inference_client_file="/tmp/dummy")
         orch.runtime_settings.max_deployments_per_account = 1
+        # Pin the binary so the rejection under test is the capacity one.
+        orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        orch.config.llama_server_binary_sha256 = "a" * 64
 
         acc = AccountState(username="acc-nomut", kaggle_api_token="KGAT_tok")
         orch.accounts["acc-nomut"] = acc
@@ -720,6 +729,8 @@ class TestMaxDeploymentsAdversarialRegressions(unittest.TestCase):
         """7. Verify is_public toggle on creation and fallback to default_deployment_is_public setting."""
         orch = Orchestrator()
         orch.runtime_settings.max_deployments_per_account = 10
+        # A pinned llama-server SHA is required before any model deployment.
+        orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
         orch.generator = MagicMock()
         orch.generator.generate.return_value = {"cells": []}
         orch.kaggle = MagicMock()

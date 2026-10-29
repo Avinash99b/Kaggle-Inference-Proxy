@@ -121,6 +121,8 @@ export function SettingsTab() {
         deployment_reconcile_interval_seconds: d.deployment_reconcile_interval_seconds ?? 3600,
         max_deployments_per_account: d.max_deployments_per_account ?? 1,
         default_deployment_is_public: d.default_deployment_is_public ?? true,
+        llama_server_binary_url: d.llama_server_binary_url ?? '',
+        llama_server_binary_sha256: d.llama_server_binary_sha256 ?? '',
         quota_refresh_interval_minutes: q.quota_refresh_interval_minutes ?? 10.0,
         scheduled_auto_kill_enabled: s.scheduled_auto_kill_enabled ?? false,
         scheduled_auto_kill_time: s.scheduled_auto_kill_time ?? '03:00',
@@ -668,6 +670,64 @@ export function SettingsTab() {
                   Maximum concurrent active deployments permitted per Kaggle account (minimum 1).
                 </p>
               </div>
+            </div>
+
+            {/* Pinned llama-server binary (native worker download) */}
+            <div className="rounded-lg border border-border/60 bg-background/40 p-4 space-y-4">
+              <div className="flex items-center gap-2.5">
+                <Server className="w-4 h-4 text-primary" />
+                <div>
+                  <h4 className="text-sm font-semibold text-foreground">llama-server Binary (Pinned Version)</h4>
+                  <p className="text-xs text-muted-foreground">
+                    Download URL and SHA256 checksum of the native llama-server binary workers fetch at runtime. Pinned in Redis and restored on startup.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="orch-llama-server-url" className="text-xs font-medium text-foreground">llama-server Binary URL</Label>
+                <Input
+                  id="orch-llama-server-url"
+                  type="text"
+                  value={orchDraft.llama_server_binary_url ?? ''}
+                  onChange={(e) =>
+                    setOrchDraft({ ...orchDraft, llama_server_binary_url: e.target.value })
+                  }
+                  placeholder="https://files.example/llama-server-sm75"
+                  className="bg-background text-sm font-mono"
+                  data-testid="input-llama-server-url"
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Direct download URL for the pinned llama-server binary embedded into deployed notebooks.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="orch-llama-server-sha256" className="text-xs font-medium text-foreground">llama-server SHA256</Label>
+                <Input
+                  id="orch-llama-server-sha256"
+                  type="text"
+                  value={orchDraft.llama_server_binary_sha256 ?? ''}
+                  onChange={(e) =>
+                    setOrchDraft({ ...orchDraft, llama_server_binary_sha256: e.target.value })
+                  }
+                  placeholder="64-char hex sha256"
+                  className="bg-background text-sm font-mono"
+                  data-testid="input-llama-server-sha256"
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Required before deploying a model — deployments are refused until a SHA256 is pinned. Stored in Redis and restored on startup.
+                </p>
+              </div>
+
+              {!String(orchDraft.llama_server_binary_sha256 ?? '').trim() && (
+                <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2">
+                  <ShieldAlert className="w-3.5 h-3.5 text-amber-400 mt-0.5 shrink-0" />
+                  <p className="text-[11px] text-amber-300">
+                    No llama-server binary pinned — model deployments will be refused until you set a SHA256.
+                  </p>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-border/50">

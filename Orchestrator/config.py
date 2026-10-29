@@ -663,6 +663,12 @@ class OrchestratorRuntimeSettings:
     persistent_auto_restart_enabled: bool = True
     persistent_restart_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS
     persistent_restart_max_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS
+    # Pinned native llama-server binary URL + SHA256, injected into every model
+    # (LLM) deployment notebook. Empty SHA means "not configured yet", which
+    # blocks starting any model deployment until it is set in Orchestrator
+    # Settings (script/notebook workloads are unaffected).
+    llama_server_binary_url: str = ""
+    llama_server_binary_sha256: str = ""
 
 
 @dataclass
@@ -699,6 +705,8 @@ class OrchestratorConfig:
     persistent_auto_restart_enabled: bool = True
     persistent_restart_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_BACKOFF_SECONDS
     persistent_restart_max_backoff_seconds: float = DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS
+    llama_server_binary_url: str = ""
+    llama_server_binary_sha256: str = ""
 
 
 ###############################################################################
@@ -820,6 +828,8 @@ def load_orchestrator_config(config_env_var: str = CONFIG_ENV_VAR) -> Orchestrat
                     DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
                 )
             ),
+            llama_server_binary_url=str(config_dict.get("llama_server_binary_url", "") or ""),
+            llama_server_binary_sha256=str(config_dict.get("llama_server_binary_sha256", "") or ""),
         )
     except HTTPException:
         raise

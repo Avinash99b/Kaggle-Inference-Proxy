@@ -64,6 +64,9 @@ class _BaseAutoRestartTest(unittest.TestCase):
             inference_client_file="/tmp/dummy.py",
         )
         self.orch.runtime_settings.max_deployments_per_account = 5
+        # A pinned llama-server SHA is required before a model restart.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        self.orch.config.llama_server_binary_sha256 = "a" * 64
         self._tmpdir = tempfile.TemporaryDirectory()
         self.orch.state = StateManager(os.path.join(self._tmpdir.name, "state.json"))
         self.orch.generator = MagicMock()

@@ -78,7 +78,19 @@ def _seed_orch(max_per_account: int = 5) -> Orchestrator:
     orch = Orchestrator()
     orch.config = _config()
     orch.runtime_settings.max_deployments_per_account = max_per_account
+    _enable_model_deployments(orch)
     return orch
+
+
+def _enable_model_deployments(orch: Orchestrator) -> None:
+    """Pin a dummy llama-server binary so model deployments pass the gate.
+
+    ``create_deployment`` / ``create_bulk_deployment_job`` refuse a model
+    workload unless a SHA256 is configured in Orchestrator Settings.
+    """
+    orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+    if orch.config is not None:
+        orch.config.llama_server_binary_sha256 = "a" * 64
 
 
 def _add_account(orch: Orchestrator, username: str, quota: int, token: str = "KGAT_tok") -> AccountState:

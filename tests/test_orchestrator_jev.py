@@ -121,6 +121,9 @@ class TestJevConfigValidation(unittest.TestCase):
     def setUp(self):
         self.orch = Orchestrator()
         self.orch.config = _config()
+        # Model bulk deployments require a pinned llama-server SHA256.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        self.orch.config.llama_server_binary_sha256 = "a" * 64
         self.app = create_app(self.orch)
         self.client = TestClient(self.app)
         self.headers = {"Authorization": f"Bearer {SECRET}"}

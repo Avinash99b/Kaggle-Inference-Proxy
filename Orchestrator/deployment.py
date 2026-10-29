@@ -288,6 +288,8 @@ class ModelWorkloadLauncher(BaseWorkloadLauncher):
             "ENABLE_EMBEDDINGS": "1" if enable_emb else "0",
             "ENABLE_JEV": "1" if enable_jev else "0",
             "ENABLE_MTP": enable_mtp_env,
+            "LLAMA_SERVER_URL": str(getattr(config, "llama_server_binary_url", "") or ""),
+            "LLAMA_SERVER_SHA256": str(getattr(config, "llama_server_binary_sha256", "") or ""),
         }
         # json.dumps provides safe quoting for every value (paths/tokens with
         # quotes, backslashes, unicode, etc.) so the generated cell is always

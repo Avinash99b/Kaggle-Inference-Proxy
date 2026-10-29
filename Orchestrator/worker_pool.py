@@ -578,6 +578,12 @@ class Orchestrator:
                     "persistent_restart_max_backoff_seconds",
                     DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
                 ),
+                "llama_server_binary_url": getattr(
+                    self.runtime_settings, "llama_server_binary_url", ""
+                ),
+                "llama_server_binary_sha256": getattr(
+                    self.runtime_settings, "llama_server_binary_sha256", ""
+                ),
             },
             "quotas": {
                 "quota_refresh_interval_minutes": self.runtime_settings.quota_refresh_interval_minutes,
@@ -613,6 +619,28 @@ class Orchestrator:
                 flat_updates.update(v)
             else:
                 flat_updates[k] = v
+
+        # llama-server binary pin: a 64-hex SHA256 (or empty to clear) and an
+        # http(s) URL (or empty). Validate before applying anything so a
+        # malformed payload can never partially persist.
+        if "llama_server_binary_sha256" in flat_updates:
+            sha_val = flat_updates["llama_server_binary_sha256"]
+            sha_val = "" if sha_val is None else str(sha_val).strip()
+            if sha_val and not re.fullmatch(r"[0-9a-fA-F]{64}", sha_val):
+                raise HTTPException(
+                    status_code=400,
+                    detail="llama_server_binary_sha256 must be a 64-character hex SHA256 (or empty to clear).",
+                )
+            flat_updates["llama_server_binary_sha256"] = sha_val
+        if "llama_server_binary_url" in flat_updates:
+            url_val = flat_updates["llama_server_binary_url"]
+            url_val = "" if url_val is None else str(url_val).strip()
+            if url_val and not (url_val.startswith("http://") or url_val.startswith("https://")):
+                raise HTTPException(
+                    status_code=400,
+                    detail="llama_server_binary_url must be an http(s) URL (or empty).",
+                )
+            flat_updates["llama_server_binary_url"] = url_val
 
         for k, v in flat_updates.items():
             if not hasattr(self.runtime_settings, k) or v is None:
@@ -658,6 +686,14 @@ class Orchestrator:
             self.config.machine_shape = self.runtime_settings.machine_shape
         if "enable_tpu" in flat_updates and self.config:
             self.config.enable_tpu = self.runtime_settings.enable_tpu
+        if "llama_server_binary_url" in flat_updates and self.config:
+            self.config.llama_server_binary_url = getattr(
+                self.runtime_settings, "llama_server_binary_url", ""
+            )
+        if "llama_server_binary_sha256" in flat_updates and self.config:
+            self.config.llama_server_binary_sha256 = getattr(
+                self.runtime_settings, "llama_server_binary_sha256", ""
+            )
         if "scheduled_auto_kill_enabled" in flat_updates:
             self.scheduled_auto_kill_enabled = self.runtime_settings.scheduled_auto_kill_enabled
         if "scheduled_auto_kill_time" in flat_updates:
@@ -815,6 +851,12 @@ class Orchestrator:
                         DEFAULT_PERSISTENT_RESTART_MAX_BACKOFF_SECONDS,
                     )
                 ),
+                llama_server_binary_url=str(
+                    getattr(self.config, "llama_server_binary_url", "") or ""
+                ),
+                llama_server_binary_sha256=str(
+                    getattr(self.config, "llama_server_binary_sha256", "") or ""
+                ),
             )
 
             # Apply persisted runtime settings overlay if present
@@ -843,6 +885,12 @@ class Orchestrator:
             self.config.machine_shape = self.runtime_settings.machine_shape
             self.config.enable_tpu = self.runtime_settings.enable_tpu
             self.config.hf_token = self.runtime_settings.hf_token
+            self.config.llama_server_binary_url = getattr(
+                self.runtime_settings, "llama_server_binary_url", ""
+            )
+            self.config.llama_server_binary_sha256 = getattr(
+                self.runtime_settings, "llama_server_binary_sha256", ""
+            )
 
             self.generator = self._build_notebook_generator()
             self.hf = HuggingFaceService(self.runtime_settings.hf_token)
@@ -1705,6 +1753,25 @@ class Orchestrator:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             })
 
+    def _require_llama_server_pin(self) -> None:
+        """Refuse to start an LLM deployment until the binary pin is configured.
+
+        The llama-server binary URL/SHA256 are runtime settings persisted in
+        Redis. Without a pinned SHA256 the worker cannot verify the downloaded
+        binary, so model deployments are blocked until an operator sets it in
+        Orchestrator Settings. Script/notebook workloads never build this
+        notebook and are unaffected.
+        """
+        sha = (getattr(self.runtime_settings, "llama_server_binary_sha256", "") or "").strip()
+        if not sha:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "llama-server binary SHA256 is not set. Configure it in "
+                    "Orchestrator Settings before starting a model deployment."
+                ),
+            )
+
     async def create_deployment(
         self,
         account_id: str,
@@ -1752,6 +1819,7 @@ class Orchestrator:
                     status_code=400,
                     detail="Missing required fields for model workload: model_repo, model_file"
                 )
+            self._require_llama_server_pin()
             model_name = model_name or model_file
 
             if mmproj_file:
@@ -2216,6 +2284,11 @@ class Orchestrator:
                 status_code=400,
                 detail=f"Deployment '{deployment_id}' has no rebuildable workload definition to restart.",
             )
+
+        # A model restart re-injects the pinned llama-server binary, so the pin
+        # must still be configured (script/notebook restarts are exempt).
+        if (getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL) or WORKLOAD_TYPE_MODEL) == WORKLOAD_TYPE_MODEL:
+            self._require_llama_server_pin()
 
         account = self.accounts.get(deployment.account_id)
         if account is None:
@@ -2772,6 +2845,7 @@ class Orchestrator:
                     status_code=400,
                     detail="Missing required fields for model workload: model_repo, model_file"
                 )
+            self._require_llama_server_pin()
         elif workload_type == WORKLOAD_TYPE_SCRIPT:
             spec = workload_spec or {}
             script_src = spec.get("script_source") or spec.get("script")

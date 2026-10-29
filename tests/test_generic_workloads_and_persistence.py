@@ -694,6 +694,9 @@ class TestPersistentDeploymentLifecycle(unittest.IsolatedAsyncioTestCase):
             orchestrator_api_shared_secret="orch_secret",
             inference_client_file="/tmp/dummy.py",
         )
+        # A pinned llama-server SHA is required before any model deployment.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        self.orch.config.llama_server_binary_sha256 = "a" * 64
         self.orch.generator = NotebookGenerator("print('worker')")
         set_orchestrator(self.orch)
 

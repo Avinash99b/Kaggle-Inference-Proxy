@@ -66,6 +66,9 @@ class _BaseOrchTest(unittest.TestCase):
             inference_client_file="/tmp/dummy.py",
         )
         self.orch.runtime_settings.max_deployments_per_account = 5
+        # A pinned llama-server SHA is required before any model deployment.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        self.orch.config.llama_server_binary_sha256 = "a" * 64
         # Never touch the repo's real orchestrator_state.json.
         self._tmpdir = tempfile.TemporaryDirectory()
         self.orch.state = StateManager(os.path.join(self._tmpdir.name, "state.json"))

@@ -460,7 +460,9 @@ export const UpdateOrchestratorSettingsBody = zod.object({
   "default_deployment_is_public": zod.boolean().default(updateOrchestratorSettingsBodyDefaultDeploymentIsPublicDefault).describe('Whether new deployments default to public on Kaggle.'),
   "persistent_auto_restart_enabled": zod.boolean().default(updateOrchestratorSettingsBodyPersistentAutoRestartEnabledDefault).describe('Keep persistent deployments alive automatically. When enabled, a persistent deployment in a terminal state is restarted in place unless the user stopped it or deleted it.\n'),
   "persistent_restart_backoff_seconds": zod.number().min(updateOrchestratorSettingsBodyPersistentRestartBackoffSecondsMin).default(updateOrchestratorSettingsBodyPersistentRestartBackoffSecondsDefault).describe('Minimum delay between automatic restart attempts; doubles on each consecutive failure (see persistent_restart_max_backoff_seconds).\n'),
-  "persistent_restart_max_backoff_seconds": zod.number().min(updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsMin).default(updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsDefault).describe('Upper bound for the exponential auto-restart backoff.')
+  "persistent_restart_max_backoff_seconds": zod.number().min(updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsMin).default(updateOrchestratorSettingsBodyPersistentRestartMaxBackoffSecondsDefault).describe('Upper bound for the exponential auto-restart backoff.'),
+  "llama_server_binary_url": zod.string().optional().describe('Download URL of the pinned native llama-server binary that workers fetch at runtime. Persisted in Redis and restored on startup.\n'),
+  "llama_server_binary_sha256": zod.string().optional().describe('Expected SHA256 (64-char hex) of the pinned llama-server binary. Persisted in Redis and restored on startup. Required before a model deployment will start; deployments are refused while this is unset.\n')
 })
 
 export const UpdateOrchestratorSettingsResponse = zod.record(zod.string(), zod.unknown())

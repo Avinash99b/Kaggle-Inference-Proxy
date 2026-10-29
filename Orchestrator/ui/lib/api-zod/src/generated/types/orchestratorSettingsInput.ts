@@ -26,5 +26,9 @@ export interface OrchestratorSettingsInput {
      * @minimum 0
      */
   persistent_restart_max_backoff_seconds?: number;
+  /** Download URL of the pinned native llama-server binary that workers fetch at runtime. Persisted in Redis and restored on startup. */
+  llama_server_binary_url?: string;
+  /** Expected SHA256 (64-char hex) of the pinned llama-server binary. Persisted in Redis and restored on startup. Required before a model deployment will start; deployments are refused while this is unset. */
+  llama_server_binary_sha256?: string;
   [key: string]: unknown;
  }

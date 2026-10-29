@@ -73,6 +73,8 @@ class TestAccountDeploymentLifecycle(unittest.TestCase):
 
     def setUp(self):
         self.orch = Orchestrator()
+        # A pinned llama-server SHA is required before any model deployment.
+        self.orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
         set_orchestrator(self.orch)
 
         self.account1 = AccountState(

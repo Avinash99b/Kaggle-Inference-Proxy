@@ -80,6 +80,10 @@ class TestKaggleSessionRecovery(unittest.TestCase):
 
     def setUp(self):
         set_orchestrator(orch)
+        # Model deployments require a pinned llama-server SHA256.
+        orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+        if orch.config is not None:
+            orch.config.llama_server_binary_sha256 = "a" * 64
         self.mgr = KaggleSessionManager()
         self.account_healthy = AccountState(
             username="user2",
