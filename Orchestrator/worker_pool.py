@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -39,7 +39,6 @@ try:
         OrchestratorConfig,
         OrchestratorRuntimeSettings,
         NOTEBOOK_SLUG_PREFIX,
-        SESSIONS_ENV_VAR,
         _deployment_id_from_slug,
         _load_source_file,
         canonical_notebook_status,
@@ -82,7 +81,6 @@ try:
         KaggleAccountOperationError,
         KaggleClientSetupError,
         KaggleService,
-        KaggleSessionManager,
     )
     from Orchestrator.state import RedisStore, StateManager
     from Orchestrator.rotation import SessionLifetimeCalculator, SessionRotationCoordinator
@@ -93,7 +91,6 @@ except (ImportError, ValueError):
         OrchestratorConfig,
         OrchestratorRuntimeSettings,
         NOTEBOOK_SLUG_PREFIX,
-        SESSIONS_ENV_VAR,
         _deployment_id_from_slug,
         _load_source_file,
         canonical_notebook_status,
@@ -136,7 +133,6 @@ except (ImportError, ValueError):
         KaggleAccountOperationError,
         KaggleClientSetupError,
         KaggleService,
-        KaggleSessionManager,
     )
     from state import RedisStore, StateManager  # type: ignore
     from rotation import SessionLifetimeCalculator, SessionRotationCoordinator  # type: ignore
@@ -206,6 +202,37 @@ BULK_SYSTEMIC_SHORTFALL_REASON = "aborted by a systemic orchestrator failure"
 # this window before clearing the persistent-restart failure streak.
 PERSISTENT_RESTART_HEALTHY_WINDOW_SECONDS = 300.0
 
+# Explicit, documented eligible-status set for the persistent auto-restart
+# watchdog. A *persistent* deployment is eligible for auto-restart exactly when
+# it has reached a terminal state and the user has not explicitly stopped it:
+#
+#     is_terminal_deployment_status(status) and not user_stopped
+#
+# ``is_terminal_deployment_status`` is ``not is_active_deployment_status``, so
+# the eligible set is every non-active status:
+#   * the named terminal statuses in ``TERMINAL_DEPLOYMENT_STATUSES``
+#     ("stopped", "completed", "complete", "error") — mirrored here so the
+#     contract is a greppable constant that tests can assert on, and
+#   * every cancel-family status (CANCEL_REQUESTED / CANCEL_ACKNOWLEDGED / ...),
+#     which folds (via ``config._status_token``) to a token containing "cancel"
+#     and is terminal for capacity purposes.
+# Unknown/unrecognised statuses are deliberately NOT eligible: they still look
+# active (`is_active_deployment_status` returns True), so the watchdog waits for
+# the next poll instead of re-pushing a possibly-live worker.
+# The ONLY exclusions are an explicit user Stop (``user_stopped``) and a deleted
+# record (``purge_deployment`` removes it entirely).
+PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES = TERMINAL_DEPLOYMENT_STATUSES
+
+# Recorded on a deployment (and surfaced by the API/UI through the existing
+# ``auto_restart_last_error`` field) when a persistent deployment reaches a
+# terminal state but has no rebuildable workload definition. The watchdog
+# deliberately does NOT re-push it — there is nothing to rebuild — but it must
+# never abandon it *silently*.
+PERSISTENT_RESTART_UNREBUILDABLE_REASON = (
+    "cannot auto-restart: workload definition missing "
+    "(recovered record without model/spec)"
+)
+
 
 class WebSocketManager:
     """Tracks and broadcasts to connected WebSocket clients."""
@@ -256,8 +283,7 @@ class Orchestrator:
         self.http_client: Optional[Any] = None
         self.websocket = WebSocketManager()
         self.state = StateManager()
-        self.sessions = KaggleSessionManager()
-        self.kaggle = KaggleService(session_manager=self.sessions)
+        self.kaggle = KaggleService()
         self.hf = HuggingFaceService()
         self.generator: Optional[NotebookGenerator] = None
         self.rotation_coordinator: SessionRotationCoordinator = SessionRotationCoordinator()
@@ -287,6 +313,21 @@ class Orchestrator:
         # currently being attempted. Prevents an overlapping status-loop pass
         # from issuing a second concurrent re-push for the same deployment.
         self._restarting_deployment_ids: Set[str] = set()
+
+    @property
+    def redis(self) -> Optional[RedisStore]:
+        """The app-wide RedisStore, shared by accounts, quota, and deployments.
+
+        It lives on the KaggleService (the quota cache) so a single object is
+        shared by every consumer; this property is the orchestrator-facing
+        accessor and guarantees both stay in sync when the store is replaced
+        at startup or injected in tests.
+        """
+        return self.kaggle.redis
+
+    @redis.setter
+    def redis(self, store: Optional[RedisStore]) -> None:
+        self.kaggle.redis = store
 
     def _get_capacity_lock(self) -> asyncio.Lock:
         if self._capacity_lock is None:
@@ -460,7 +501,7 @@ class Orchestrator:
                 settings=settings_data,
                 revision=rev,
             )
-            if self.sessions.redis and self.sessions.redis.available:
+            if self.redis and self.redis.available:
                 deployment_ttl = None
                 try:
                     retention_days = float(
@@ -471,19 +512,19 @@ class Orchestrator:
                 if retention_days > 0:
                     deployment_ttl = int((retention_days + 1) * 86400)
                 try:
-                    if hasattr(self.sessions.redis, "save_deployments_batch"):
-                        self.sessions.redis.save_deployments_batch(
+                    if hasattr(self.redis, "save_deployments_batch"):
+                        self.redis.save_deployments_batch(
                             deployments_data, ttl=deployment_ttl
                         )
                     else:
                         for dep_id, dep_dict in deployments_data.items():
-                            self.sessions.redis.save_deployment(
+                            self.redis.save_deployment(
                                 dep_id, dep_dict, ttl=deployment_ttl
                             )
                 except Exception as e:
                     logger.warning(f"Failed to save deployment to Redis: {e}")
                 try:
-                    self.sessions.redis.set_json(
+                    self.redis.set_json(
                         "orchestrator:config:settings",
                         settings_data["runtime_settings"],
                         ttl=None
@@ -606,7 +647,7 @@ class Orchestrator:
                 "orchestrator_api_shared_secret_configured": bool(self.config and self.config.orchestrator_api_shared_secret),
                 "orchestrator_port": self.config.orchestrator_port if self.config else 5000,
                 "redis_url_configured": bool(self.config and self.config.redis_url),
-                "redis_available": bool(self.sessions.redis and self.sessions.redis.available),
+                "redis_available": bool(self.redis and self.redis.available),
             },
         }
 
@@ -758,11 +799,11 @@ class Orchestrator:
         Pre-populates each account's quota fields from the last snapshot
         persisted in Redis (when redis_url is configured).
         """
-        if self.sessions.redis is None:
+        if self.redis is None:
             return
         restored = 0
         for account in self.accounts.values():
-            quota = self.sessions.redis.load_quota(account.username)
+            quota = self.redis.load_quota(account.username)
             if not quota:
                 continue
             account.gpu_quota_total_seconds = quota.get("gpu_quota_total_seconds", 0) or 0
@@ -790,10 +831,10 @@ class Orchestrator:
                 )
 
             # 1. Initialize Redis connection early
-            self.sessions.redis = RedisStore(self.config.redis_url)
-            self.account_repo = AccountRepository(self.sessions.redis)
-            if self.sessions.redis.available:
-                logger.info("Redis persistence enabled for Kaggle sessions, quotas, and accounts.")
+            self.redis = RedisStore(self.config.redis_url)
+            self.account_repo = AccountRepository(self.redis)
+            if self.redis.available:
+                logger.info("Redis persistence enabled for quotas, accounts, and deployments.")
             else:
                 logger.info(
                     "No usable redis_url configured (or Redis offline); running with in-memory / local state persistence."
@@ -807,9 +848,9 @@ class Orchestrator:
 
             # 3. Initialize runtime settings (Redis -> local state -> config defaults)
             persisted_runtime_settings = None
-            if self.sessions.redis and self.sessions.redis.available:
+            if self.redis and self.redis.available:
                 try:
-                    persisted_runtime_settings = self.sessions.redis.get_json("orchestrator:config:settings")
+                    persisted_runtime_settings = self.redis.get_json("orchestrator:config:settings")
                 except Exception as e:
                     logger.warning(f"Failed to load settings from Redis: {e}")
 
@@ -917,30 +958,10 @@ class Orchestrator:
 
             self.save_state()
 
-            redis_loaded = self.sessions.load_sessions_from_redis(set(self.accounts.keys()))
-            missing = set(self.accounts.keys()) - redis_loaded
-            if missing:
-                fallback_loaded = self.sessions.load_fallback_for_missing(missing)
-                missing = missing - fallback_loaded
-
-            if missing:
-                logger.warning(
-                    f"{len(missing)} account(s) have no cached session: {sorted(missing)}. "
-                    f"Session login in orchestrator is disabled; seed sessions into Redis "
-                    f"via generate_kaggle_sessions_env.py (or add them through the GUI)."
-                )
-                for missing_acc in missing:
-                    self.sessions._mark_expired(missing_acc, "No cached session found on startup")
-            else:
-                logger.info(
-                    f"All {len(self.accounts)} account session(s) restored from storage/fallback; "
-                    f"no startup login needed."
-                )
-
             self._load_quotas_from_redis()
 
-            if self.sessions.redis and self.sessions.redis.available:
-                redis_deployments = self.sessions.redis.load_all_deployments()
+            if self.redis and self.redis.available:
+                redis_deployments = self.redis.load_all_deployments()
                 if redis_deployments:
                     for dep_id, dep_data in redis_deployments.items():
                         try:
@@ -988,7 +1009,7 @@ class Orchestrator:
         self.background_tasks = [task1, task2, task3]
 
     async def shutdown(self):
-        """Cleanup on process shutdown (closes background tasks, sessions, Redis)."""
+        """Cleanup on process shutdown (closes background tasks and Redis)."""
         # Ensure any pending asynchronous save finishes before shutdown
         if getattr(self, "_last_save_future", None) is not None:
             try:
@@ -1004,14 +1025,50 @@ class Orchestrator:
         if self.background_tasks:
             await asyncio.gather(*list(self.background_tasks), return_exceptions=True)
         try:
-            self.sessions.close()
-        except Exception as e:
-            logger.warning(f"Error during KaggleSessionManager shutdown: {e}")
-        try:
-            if self.sessions.redis is not None:
-                self.sessions.redis.close()
+            if self.redis is not None:
+                self.redis.close()
         except Exception as e:
             logger.warning(f"Error during RedisStore shutdown: {e}")
+
+    def _load_persisted_deployment(self, deployment_id: str) -> Optional[DeploymentState]:
+        """Load a single deployment record from the persisted (Redis) store.
+
+        Reconciliation uses this as a fallback when the in-memory registry has
+        no record. A record that is merely absent from memory (startup ordering,
+        state loss, or a create/rotate still in flight) must be restored with its
+        REAL metadata rather than replaced by a reconstructed placeholder.
+        Returns ``None`` when there is no persisted record (or Redis is
+        unavailable).
+        """
+        store = self.redis
+        if store is None or not getattr(store, "available", False):
+            return None
+        try:
+            dep_data = store.load_deployment(deployment_id)
+        except Exception as e:
+            logger.warning(
+                f"Reconciliation: failed to load persisted deployment "
+                f"{deployment_id} from Redis: {e}"
+            )
+            return None
+        if not dep_data:
+            return None
+        try:
+            allowed = {f.name for f in fields(DeploymentState)}
+            data = {k: v for k, v in dep_data.items() if k in allowed}
+            if "notebook_status" in data:
+                # Canonicalise a persisted raw Kaggle status (e.g.
+                # "CANCEL_ACKNOWLEDGED") exactly like startup loading does.
+                data["notebook_status"] = canonical_notebook_status(
+                    data["notebook_status"]
+                )
+            return DeploymentState(**data)
+        except Exception as e:
+            logger.warning(
+                f"Reconciliation: failed to deserialize persisted deployment "
+                f"{deployment_id}: {e}"
+            )
+            return None
 
     async def _reconcile_account_deployment(
         self, account: AccountState, prune_terminal: bool = True
@@ -1078,10 +1135,39 @@ class Orchestrator:
 
         for deployment_id, slug, nb in matches:
             matched_ids.add(deployment_id)
+            # A notebook whose deployment is being launched/restarted by THIS
+            # instance right now must not be touched: the in-memory record may
+            # not exist yet (create) or is mid-re-push (restart), and probing it
+            # here would fabricate a placeholder that then clobbers the real
+            # record installed microseconds later (the production race). We keep
+            # the id in ``matched_ids`` so the later "no longer exists on Kaggle"
+            # pass below cannot wrongly mark a live record completed.
+            in_flight = (
+                deployment_id in self._restarting_deployment_ids
+                or any(
+                    deployment_id in ids
+                    for ids in self._pending_reservations.values()
+                )
+            )
+            if in_flight:
+                logger.info(
+                    f"Reconciliation: skipping notebook {slug!r} on "
+                    f"{account.username} (deployment {deployment_id} is being "
+                    f"created/restarted by this instance; leaving it untouched)."
+                )
+                continue
             try:
                 notebook_url = f"https://www.kaggle.com/code/{account.username}/{slug}"
                 kaggle_last_run = nb.get("last_run_time")
                 existing = self.deployments.get(deployment_id)
+                if existing is None:
+                    # The in-memory registry may be empty while the record is
+                    # still persisted in Redis (startup ordering, a purged
+                    # in-memory entry, or a record created by another pass).
+                    # Always consult the persisted record BEFORE fabricating a
+                    # placeholder so real workload metadata (type/repo/file/
+                    # spec/is_persistent) is never silently lost.
+                    existing = self._load_persisted_deployment(deployment_id)
                 # Probe for status. When the record already exists, seed the
                 # probe with its current status so a transient Kaggle API
                 # failure preserves the known status instead of degrading it.
@@ -1152,18 +1238,45 @@ class Orchestrator:
                     ):
                         existing.started_at = kaggle_last_run
                     deployment = existing
+                    # A concurrent create/rotate may have replaced the record
+                    # since ``existing`` was captured. Never clobber the live
+                    # record with our (stale) reference.
+                    current = self.deployments.get(deployment_id)
+                    if current is not None and current is not existing:
+                        logger.info(
+                            f"Reconciliation: deployment {deployment_id} was "
+                            f"created/replaced concurrently; leaving the live "
+                            f"record untouched."
+                        )
+                        continue
                 else:
+                    # No in-memory AND no persisted record. A create/rotate may
+                    # still have installed a real record during the status probe;
+                    # never overwrite it with a reconstructed placeholder.
+                    if deployment_id in self.deployments:
+                        logger.info(
+                            f"Reconciliation: deployment {deployment_id} appeared "
+                            f"in local state while probing; not fabricating a "
+                            f"placeholder over it."
+                        )
+                        continue
                     logger.info(
                         f"Reconciliation: discovered orchestrator notebook {slug!r} on "
                         f"{account.username} missing from local state; reconstructing "
                         f"deployment {deployment_id}."
                     )
+                    # The local record is gone (e.g. a purge removed it while the
+                    # Kaggle delete failed with 403) but the notebook still
+                    # exists. Rebuild an EXPLICIT, honest identity: keep the real
+                    # notebook reference and never fabricate "unknown" metadata.
+                    # There is no workload spec to redeploy, so this is flagged
+                    # ``recovered_from_kaggle`` and the repo/file stay empty.
                     deployment = DeploymentState(
                         deployment_id=deployment_id,
                         account_id=account.username,
-                        model_name="unknown",
-                        model_repo="unknown",
-                        model_file="unknown",
+                        model_name=deployment_id,
+                        model_repo="",
+                        model_file="",
                         notebook_id=slug,
                         notebook_url=notebook_url,
                         notebook_status=live_status,
@@ -1172,6 +1285,7 @@ class Orchestrator:
                         started_at=kaggle_last_run,
                         error_message=None,
                         quota_reserved_seconds=0,
+                        recovered_from_kaggle=True,
                     )
 
                 self.deployments[deployment_id] = deployment
@@ -1340,32 +1454,20 @@ class Orchestrator:
             f"tracked across {len(self.accounts)} account(s), {changed} account(s) changed."
         )
 
-    async def refresh_quotas(
-        self,
-        force_login: bool = False,
-        manual_refresh: bool = False,
-    ) -> Dict[str, bool]:
+    async def refresh_quotas(self) -> Dict[str, bool]:
         """Refresh GPU quotas for all accounts concurrently (live via Kaggle API with Redis fallback)."""
         results_map: Dict[str, bool] = {}
 
         async def _refresh_single(account: AccountState):
             user = account.username
             try:
-                total, used, remaining, refresh_time = await self.kaggle.refresh_quota(
-                    account, force_login=force_login, manual_refresh=manual_refresh
-                )
+                total, used, remaining, refresh_time = await self.kaggle.refresh_quota(account)
 
                 account.gpu_quota_total_seconds = total
                 account.gpu_quota_used_seconds = used
                 account.gpu_quota_remaining_seconds = remaining
                 account.gpu_quota_refresh_time = refresh_time
                 account.last_quota_update = time.time()
-
-                snapshot = self.sessions.get_status_snapshot(user)
-                account.session_status = snapshot.get("status", account.session_status)
-                account.session_last_verified = snapshot.get("last_verified", account.session_last_verified)
-                account.session_next_reauth_after = snapshot.get("next_reauth_after", account.session_next_reauth_after)
-                account.session_last_auth_failure = snapshot.get("last_auth_failure", account.session_last_auth_failure)
 
                 logger.info(f"Updated quota for {user}: {account.gpu_quota_remaining_seconds}s remaining")
 
@@ -1491,23 +1593,29 @@ class Orchestrator:
         max_age_seconds = max_age_hours * 3600
         now = time.time()
 
-        expired_ids = [
-            d.deployment_id
-            for d in self.deployments.values()
-            if is_active_deployment_status(d.notebook_status)
-            and not is_deployment_kill_protected(d)
-            and (
-                (d.started_at is not None and (now - d.started_at) >= max_age_seconds)
-                or (d.created_at is not None and (now - d.created_at) >= max_age_seconds)
-            )
-        ]
+        # Expiry is measured on the SESSION clock (``started_at``), which is
+        # reset on every restart, with ``created_at`` only as a fallback when
+        # ``started_at`` is unknown. Using ``created_at`` as an alternative
+        # would immediately re-expire a deployment the user JUST restarted
+        # (fresh started_at, old created_at) — and would then log a bogus
+        # "0.0h old (limit 12.0h)".
+        expired: List[tuple] = []
+        for d in self.deployments.values():
+            if not is_active_deployment_status(d.notebook_status):
+                continue
+            if is_deployment_kill_protected(d):
+                continue
+            effective_start = d.started_at if d.started_at is not None else d.created_at
+            if effective_start is None:
+                continue
+            if (now - effective_start) >= max_age_seconds:
+                expired.append((d.deployment_id, effective_start))
 
-        for deployment_id in expired_ids:
+        for deployment_id, effective_start in expired:
             deployment = self.deployments.get(deployment_id)
             if deployment is None:
                 continue
-            effective_start = deployment.started_at if deployment.started_at is not None else deployment.created_at
-            age_hours = (now - effective_start) / 3600 if effective_start else max_age_hours
+            age_hours = (now - effective_start) / 3600
             logger.info(
                 f"Deployment {deployment_id} is {age_hours:.1f}h old "
                 f"(limit {max_age_hours}h); auto-deleting."
@@ -2068,8 +2176,8 @@ class Orchestrator:
         self._dirty = True
         self._unindex_deployment(deployment_id, getattr(deployment, "account_id", None) if deployment else None)
         try:
-            if self.sessions.redis and self.sessions.redis.available:
-                self.sessions.redis.delete_deployment(deployment_id)
+            if self.redis and self.redis.available:
+                self.redis.delete_deployment(deployment_id)
         except Exception as e:
             logger.warning(f"Failed to delete deployment {deployment_id} from Redis: {e}")
         if deployment is not None:
@@ -2514,7 +2622,10 @@ class Orchestrator:
         # 2. It is being deleted, or a restart is already in flight.
         if dep_id in self._purging_deployment_ids or dep_id in self._restarting_deployment_ids:
             return False
-        # 3. Only terminal states need repairing.
+        # 3. Only terminal states need repairing. This is the explicit eligible
+        #    set: any non-active status (see PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES)
+        #    qualifies — including "completed"/"complete" — as long as the record
+        #    still exists and the user has not stopped it.
         if not is_terminal_deployment_status(deployment.notebook_status):
             return False
         # 4. Rotation owns its own respawn/retire paths.
@@ -2525,9 +2636,44 @@ class Orchestrator:
         if next_at is not None and now < float(next_at):
             return False
         # 6. Nothing to rebuild from (e.g. a record reconstructed from Kaggle).
+        #    Keep it down (no spin/loop) but never silently: record an
+        #    operator-visible reason and throttle the warning.
         if not self._can_rebuild_notebook(deployment):
+            self._note_unrebuildable_terminal(deployment, now)
             return False
         return True
+
+    def _note_unrebuildable_terminal(self, deployment: DeploymentState, now: float) -> None:
+        """Record why an unrebuildable persistent record is *not* being restarted.
+
+        A persistent deployment in a terminal state that has no rebuildable
+        workload definition (e.g. a record recovered from Kaggle alone, or a
+        rotation promotion cloned from placeholder metadata) can never be brought
+        back. ``_should_auto_restart`` therefore keeps returning ``False`` for it
+        — no spin/loop — but it must not abandon it silently. The existing
+        ``auto_restart_last_error`` field is surfaced by the API/UI and carries
+        the reason; ``auto_restart_next_at`` is pushed forward so the warning is
+        throttled instead of emitted on every status cycle. The failure streak is
+        deliberately NOT advanced: no restart was actually attempted.
+        """
+        reason = PERSISTENT_RESTART_UNREBUILDABLE_REASON
+        changed = False
+        if getattr(deployment, "auto_restart_last_error", None) != reason:
+            deployment.auto_restart_last_error = reason
+            changed = True
+        backoff = self._auto_restart_backoff_seconds(1)
+        next_at = now + max(backoff, 1.0)
+        current_next = getattr(deployment, "auto_restart_next_at", None)
+        if current_next is None or float(current_next) < next_at:
+            deployment.auto_restart_next_at = next_at
+            changed = True
+        if changed:
+            self._dirty = True
+        logger.warning(
+            f"[PERSISTENT_AUTORESTART] Deployment {deployment.deployment_id} "
+            f"(account {deployment.account_id}) is {deployment.notebook_status!r} "
+            f"but {reason}; not restarting."
+        )
 
     async def _auto_restart_persistent_deployments(self) -> None:
         """Never-stay-down watchdog for persistent deployments.

@@ -25,6 +25,7 @@ import {
   Cpu,
   Activity,
   Repeat,
+  AlertCircle,
 } from 'lucide-react';
 
 export interface DeploymentDetailDialogProps {
@@ -206,6 +207,22 @@ export function DeploymentDetailDialog({
               )}
               {dep.rotation_status && <Row label="Rotation">{dep.rotation_status}</Row>}
             </div>
+
+            {dep.recovered_from_kaggle && (
+              <div
+                className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-400"
+                data-testid="notice-recovered-from-kaggle"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  <span className="font-semibold">Recovered from Kaggle.</span>{' '}
+                  This record was reconstructed from the live notebook because its
+                  local state was lost, so its workload spec (repo/file/source) is
+                  unavailable. It cannot be restarted in place — redeploy it with a
+                  full specification instead.
+                </span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2">
               <DetailChip

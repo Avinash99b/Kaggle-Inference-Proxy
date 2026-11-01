@@ -2,7 +2,7 @@
 state.py
 
 Persistence layer for Kaggle Inference Orchestrator:
-- RedisStore: Redis-backed session, quota, and deployment cache.
+- RedisStore: Redis-backed quota and deployment cache.
 - StateManager: Local orchestrator_state.json persistence.
 """
 
@@ -33,8 +33,6 @@ try:
         DEPLOYMENT_REDIS_TTL_SECONDS,
         QUOTA_REDIS_KEY_PREFIX,
         QUOTA_REDIS_TTL_SECONDS,
-        SESSION_REDIS_KEY_PREFIX,
-        SESSION_REDIS_TTL_SECONDS,
         REDIS_KEY_SUFFIX,
         STATE_FILE,
         _json_safe_default,
@@ -49,8 +47,6 @@ except (ImportError, ValueError):
         DEPLOYMENT_REDIS_TTL_SECONDS,
         QUOTA_REDIS_KEY_PREFIX,
         QUOTA_REDIS_TTL_SECONDS,
-        SESSION_REDIS_KEY_PREFIX,
-        SESSION_REDIS_TTL_SECONDS,
         REDIS_KEY_SUFFIX,
         STATE_FILE,
         _json_safe_default,
@@ -63,14 +59,13 @@ logger = logging.getLogger(__name__)
 
 class RedisStore:
     """
-    Minimal Redis-backed JSON key/value store for Kaggle login sessions
-    (Playwright storage_state) and quota snapshots, so a restarted
-    orchestrator reuses its last known sessions instead of logging into
-    every account headlessly again.
+    Minimal Redis-backed JSON key/value store for Kaggle quota snapshots,
+    accounts, and deployment records, so a restarted orchestrator reuses its
+    last known state instead of starting cold.
 
     Fully optional: when no `redis_url` is configured (or Redis is
     unreachable/absent) every operation is a graceful no-op and the
-    orchestrator falls back to the in-memory startup-login model.
+    orchestrator falls back to local state persistence.
     """
 
     def __init__(self, url: Optional[str] = None):
@@ -110,10 +105,6 @@ class RedisStore:
         return self._connect() is not None
 
     # -- key namespaces ---------------------------------------------------
-
-    @staticmethod
-    def session_key(account_id: str) -> str:
-        return f"{SESSION_REDIS_KEY_PREFIX}:{account_id}"
 
     @staticmethod
     def quota_key(account_id: str) -> str:
@@ -167,7 +158,7 @@ class RedisStore:
             logger.warning(f"RedisStore: get {key} failed: {e}")
             return None
 
-    def set_json(self, key: str, value: Any, ttl: Optional[int] = SESSION_REDIS_TTL_SECONDS) -> bool:
+    def set_json(self, key: str, value: Any, ttl: Optional[int] = None) -> bool:
         client = self._connect()
         if client is None:
             return False
@@ -198,6 +189,38 @@ class RedisStore:
     def accounts_key() -> str:
         return f"orchestrator-accounts-{REDIS_KEY_SUFFIX}"
 
+    @staticmethod
+    def accounts_initialized_key() -> str:
+        """Key holding the one-way 'accounts seeded into Redis' marker (no TTL)."""
+        return f"orchestrator-accounts-initialized-{REDIS_KEY_SUFFIX}"
+
+    def accounts_key_exists(self) -> bool:
+        """True when an accounts list is actually present in Redis.
+
+        Checks the primary key and the legacy ``account_creds`` key. An empty
+        list counts as present: it is the persisted result of deleting every
+        account and must not be confused with "never initialized".
+        """
+        if self.get(self.accounts_key()) is not None:
+            return True
+        return self.get("account_creds") is not None
+
+    def accounts_initialized(self) -> bool:
+        """True once accounts have been seeded into Redis at least once.
+
+        The explicit marker is preferred, but the mere presence of an accounts
+        key (even storing an empty list) is also treated as initialization so
+        the first start after this change does not re-import the legacy config
+        even though the marker was written by a previous version.
+        """
+        if self.get(self.accounts_initialized_key()) is not None:
+            return True
+        return self.accounts_key_exists()
+
+    def mark_accounts_initialized(self) -> None:
+        """Records that accounts have been initialized in Redis (no TTL)."""
+        self.set(self.accounts_initialized_key(), "1", ttl=None)
+
     def save_account_creds(self, creds: Any) -> bool:
         """Seeds account credentials list into Redis key 'account_creds' (no TTL)."""
         return self.set_json("account_creds", creds, ttl=None)
@@ -210,6 +233,10 @@ class RedisStore:
         """Saves account credentials list into Redis under both primary key and legacy account_creds (no TTL)."""
         ok1 = self.set_json(self.accounts_key(), accounts, ttl=None)
         ok2 = self.set_json("account_creds", accounts, ttl=None)
+        if ok1 or ok2:
+            # Recording the accounts list is itself proof of initialization:
+            # from now on the legacy static config must never be re-imported.
+            self.mark_accounts_initialized()
         return ok1 or ok2
 
     def load_accounts(self) -> Optional[List[dict]]:
@@ -222,17 +249,6 @@ class RedisStore:
         elif isinstance(data, dict):
             return list(data.values())
         return None
-
-    # -- sessions ----------------------------------------------------------
-
-    def load_session(self, account_id: str) -> Optional[dict]:
-        return self.get_json(self.session_key(account_id))
-
-    def save_session(self, account_id: str, session: dict) -> bool:
-        return self.set_json(self.session_key(account_id), session)
-
-    def delete_session(self, account_id: str) -> bool:
-        return self.delete(self.session_key(account_id))
 
     # -- quotas -------------------------------------------------------------
 
@@ -347,10 +363,16 @@ class StateManager:
         self._save_lock = threading.Lock()
         self._last_written_revision: int = 0
 
-    def load(self) -> Tuple[Dict[str, AccountState], Dict[str, DeploymentState], dict]:
-        """Loads state; quota fields are always reset, never trusted from disk."""
+    def load(self) -> Tuple[Optional[Dict[str, AccountState]], Dict[str, DeploymentState], dict]:
+        """Loads state; quota fields are always reset, never trusted from disk.
+
+        The accounts component is ``None`` when no local state file exists, so
+        callers can distinguish "no local state at all" from "the state file
+        exists but every account was deleted" (an empty dict). Deployments and
+        settings always come back as dicts.
+        """
         if not self.state_file.exists():
-            return {}, {}, {}
+            return None, {}, {}
 
         try:
             with open(self.state_file, 'r') as f:
@@ -370,10 +392,6 @@ class StateManager:
                 account_data["last_quota_update"] = 0
                 account_data.setdefault("kaggle_api_token", "")
                 account_data.setdefault("enabled", True)
-                account_data["session_status"] = "unknown"
-                account_data["session_last_verified"] = None
-                account_data["session_next_reauth_after"] = None
-                account_data["session_last_auth_failure"] = None
 
                 account_fields = {f.name for f in fields(AccountState)}
                 dep_fields = {f.name for f in fields(DeploymentState)}

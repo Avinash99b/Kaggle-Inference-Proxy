@@ -38,7 +38,6 @@ import {
   Network,
   Activity,
   Save,
-  Circle,
   ScrollText,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -459,31 +458,6 @@ export function SettingsTab() {
                                 Active
                               </Badge>
                             )}
-                            {acc.session_status === 'ok' ? (
-                              <Badge
-                                variant="outline"
-                                className="text-[10px] font-medium bg-green-500/10 text-green-500 border-green-500/30"
-                              >
-                                <Circle className="w-1.5 h-1.5 mr-1 fill-current text-green-500" />
-                                Logged In
-                              </Badge>
-                            ) : acc.session_status === 'SESSION_EXPIRED' ? (
-                              <Badge
-                                variant="destructive"
-                                className="text-[10px] font-medium"
-                              >
-                                <Circle className="w-1.5 h-1.5 mr-1 fill-current" />
-                                Logged Out
-                              </Badge>
-                            ) : (
-                              <Badge
-                                variant="secondary"
-                                className="text-[10px] font-medium text-muted-foreground bg-muted/60 border-border/40"
-                              >
-                                <Circle className="w-1.5 h-1.5 mr-1 fill-current text-muted-foreground" />
-                                No Session
-                              </Badge>
-                            )}
                           </div>
                           <p className="text-xs text-muted-foreground font-mono mt-0.5">
                             Login: {acc.username || '—'}
@@ -534,16 +508,7 @@ export function SettingsTab() {
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between text-[10px] text-muted-foreground font-mono pt-1">
-                        <span>
-                          Session: {acc.session_status === 'ok' ? (
-                            <span className="text-green-500 font-medium">Logged In</span>
-                          ) : acc.session_status === 'SESSION_EXPIRED' ? (
-                            <span className="text-destructive-text font-medium">Logged Out</span>
-                          ) : (
-                            <span className="text-muted-foreground">No Session</span>
-                          )}
-                        </span>
+                      <div className="flex items-center justify-end text-[10px] text-muted-foreground font-mono pt-1">
                         <span>Remaining: {formatDuration(acc.gpu_quota_remaining_seconds || 0)}</span>
                       </div>
                     </div>

@@ -65,7 +65,7 @@
 * **The Cost:** In `save_state()`, the orchestrator iterates over all deployments and writes each one individually to Redis:
   ```python
   for dep_id, deployment in self.deployments.items():
-      self.sessions.redis.save_deployment(dep_id, asdict(deployment), ttl=deployment_ttl)
+      self.redis.save_deployment(dep_id, asdict(deployment), ttl=deployment_ttl)
   ```
   `save_deployment` calls `client.set(key, json.dumps(...), ex=ttl)` synchronously.
 * **Why It Matters:** For 50 deployments, this executes 50 individual synchronous TCP round-trips to Redis on the event loop. At 1–2ms per RTT, this adds 50–100ms of synchronous socket stalls every time `save_state()` runs (every 30s + on every state transition).
@@ -195,7 +195,6 @@
 * `Orchestrator/worker_pool.py` (all 2,740 lines)
 * `Orchestrator/server.py` (all 1,422 lines)
 * `Orchestrator/orchestrator.py` (all 210 lines)
-* `Orchestrator/generate_kaggle_sessions_env.py` (entrypoint inspected)
 * `Orchestrator/test.py` (smoke harness inspected)
 * `Orchestrator/ui/` (dashboard polling hooks and refetch intervals inspected)
 

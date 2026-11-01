@@ -94,10 +94,6 @@ def account_to_safe_dict(
         "gpu_quota_remaining_seconds": getattr(account, "gpu_quota_remaining_seconds", 0) or 0,
         "gpu_quota_refresh_time": getattr(account, "gpu_quota_refresh_time", "") or "",
         "last_quota_update": getattr(account, "last_quota_update", 0) or 0,
-        "session_status": getattr(account, "session_status", "unknown"),
-        "session_last_verified": getattr(account, "session_last_verified", None),
-        "session_next_reauth_after": getattr(account, "session_next_reauth_after", None),
-        "session_last_auth_failure": getattr(account, "session_last_auth_failure", None),
         "has_deployment": has_active,
         "deployment_id": primary_id,
         "active_deployment_id": primary_id,
@@ -146,13 +142,28 @@ class AccountRepository:
             return False
 
     def load_from_redis(self) -> Optional[List[dict]]:
-        """Load account credentials from Redis."""
+        """Load account credentials from Redis.
+
+        Returns ``None`` when Redis is unavailable or has never been
+        initialized. Returns an (possibly empty) list when the accounts key is
+        present: an intentionally empty list must be distinguishable from
+        "never initialized", otherwise the legacy config would be re-imported
+        and deleted accounts would reappear.
+        """
         if not self.redis or not self.redis.available:
             return None
         try:
             data = self.redis.load_accounts()
-            if data and isinstance(data, list):
+            if isinstance(data, list):
                 return data
+            if isinstance(data, dict):
+                return list(data.values())
+            if self.redis.accounts_initialized():
+                # Initialization marker present but the accounts key is
+                # missing/malformed: treat it as an authoritative empty set
+                # rather than "never initialized", so stale local state cannot
+                # resurrect a deleted account.
+                return []
         except Exception as e:
             logger.warning(f"Error loading accounts from Redis: {e}")
         return None
@@ -164,10 +175,29 @@ class AccountRepository:
     ) -> List[dict]:
         """
         Idempotently migrate accounts from legacy static config into Redis.
-        If accounts already exist in Redis, preserves them and does NOT overwrite.
+
+        Once Redis has been initialized (marker set, or an accounts key present
+        even if it holds an empty list) it is authoritative and the legacy
+        config is NEVER re-imported. Re-importing on every startup is what
+        resurrected deleted accounts (and re-enabled disabled ones). First-time
+        seeding on a genuinely fresh Redis keeps the historical behavior and
+        then records the initialization marker. Existing Redis accounts are
+        never overwritten and their ``enabled`` flag is never changed.
         """
+        redis_available = bool(self.redis and self.redis.available)
+
+        if redis_available and self.redis.accounts_initialized():
+            if existing_redis_accounts is None:
+                loaded = self.redis.load_accounts()
+                existing_redis_accounts = loaded if isinstance(loaded, list) else []
+            logger.info(
+                f"Redis accounts already initialized ({len(existing_redis_accounts)} account(s)); "
+                f"preserving Redis accounts and skipping legacy migration."
+            )
+            return existing_redis_accounts
+
         if not legacy_accounts:
-            return existing_redis_accounts or []
+            return existing_redis_accounts if existing_redis_accounts is not None else []
 
         # Validate legacy structure
         validated_legacy: List[dict] = []
@@ -185,7 +215,7 @@ class AccountRepository:
             })
 
         if not validated_legacy:
-            return existing_redis_accounts or []
+            return existing_redis_accounts if existing_redis_accounts is not None else []
 
         # Check if Redis already has accounts
         if existing_redis_accounts:
@@ -199,7 +229,7 @@ class AccountRepository:
             if new_accounts:
                 logger.info(f"Adding {len(new_accounts)} previously unmigrated account(s) to Redis.")
                 merged = list(existing_redis_accounts) + new_accounts
-                if self.redis and self.redis.available:
+                if redis_available:
                     self.redis.save_accounts(merged)
                 return merged
             return existing_redis_accounts
@@ -208,7 +238,7 @@ class AccountRepository:
         logger.info(
             f"Migrating {len(validated_legacy)} account(s) from legacy configuration into Redis..."
         )
-        if self.redis and self.redis.available:
+        if redis_available:
             self.redis.save_accounts(validated_legacy)
             logger.info("Legacy accounts successfully migrated to Redis.")
         return validated_legacy
@@ -220,20 +250,45 @@ class AccountRepository:
     ) -> Dict[str, AccountState]:
         """
         Restores accounts on startup according to the hierarchy:
-        1. Redis accounts (primary source of truth)
-        2. Idempotent legacy config migration (if Redis was empty)
-        3. Fallback to state manager in-memory / disk cache (if Redis unavailable)
+        1. Redis accounts (primary source of truth) -- once Redis has been
+           initialized, the legacy static config is never re-imported (doing so
+           resurrected intentionally deleted accounts on every restart).
+        2. Idempotent legacy config migration, only when Redis is reachable but
+           has never been seeded.
+        3. When Redis is unavailable, prefer the local disk state
+           (`fallback_accounts`), which reflects explicit deletions; only fall
+           back to the in-memory legacy list when there is no local state at
+           all. A present-but-empty local state (``{}``) means "all accounts
+           were deleted" and is authoritative, so the legacy config is not
+           re-imported; only ``None`` (no local state file) permits the legacy
+           import.
         """
+        redis_available = bool(self.redis and self.redis.available)
         redis_accounts = self.load_from_redis()
 
-        # Handle legacy migration if needed
-        active_creds_list: List[dict] = []
-        if legacy_accounts_config:
+        # 1. Redis unavailable: local disk state is authoritative when present.
+        if not redis_available:
+            if fallback_accounts is not None:
+                logger.info(
+                    f"Redis unavailable. Using {len(fallback_accounts)} account(s) from local state."
+                )
+                return dict(fallback_accounts)
             active_creds_list = self.migrate_legacy_accounts_if_needed(
-                legacy_accounts_config, redis_accounts
+                legacy_accounts_config or [], None
             )
+            redis_authoritative = False
         elif redis_accounts is not None:
+            # 2. Redis reachable and initialized (an empty list counts): it is
+            # authoritative, so the legacy config must not be consulted and a
+            # stale local state must never resurrect a deleted account.
             active_creds_list = redis_accounts
+            redis_authoritative = True
+        else:
+            # 3. Redis reachable but never seeded: one-time legacy migration.
+            active_creds_list = self.migrate_legacy_accounts_if_needed(
+                legacy_accounts_config or [], None
+            )
+            redis_authoritative = False
 
         accounts: Dict[str, AccountState] = {}
 
@@ -244,7 +299,7 @@ class AccountRepository:
                 if not user:
                     continue
 
-                # Preserve quota/session info from fallback if present
+                # Preserve quota/deployment info from fallback if present
                 existing = (fallback_accounts or {}).get(user)
                 accounts[user] = AccountState(
                     username=user,
@@ -256,19 +311,15 @@ class AccountRepository:
                     last_quota_update=existing.last_quota_update if existing else 0,
                     deployment=existing.deployment if (existing and existing.deployment and is_active_deployment_status(getattr(existing.deployment, "notebook_status", None))) else None,
                     active_deployment_ids=list(existing.active_deployment_ids) if existing else None,
-                    session_status=existing.session_status if existing else "unknown",
-                    session_last_verified=existing.session_last_verified if existing else None,
-                    session_next_reauth_after=existing.session_next_reauth_after if existing else None,
-                    session_last_auth_failure=existing.session_last_auth_failure if existing else None,
                     enabled=bool(item.get("enabled", getattr(existing, "enabled", True) if existing else True)),
                 )
             logger.info(f"Successfully restored {len(accounts)} account(s).")
-        elif fallback_accounts:
+        elif fallback_accounts and not redis_authoritative:
             logger.info(
                 f"No Redis accounts found. Using {len(fallback_accounts)} account(s) from local state."
             )
             accounts = dict(fallback_accounts)
-            if self.redis and self.redis.available:
+            if redis_available:
                 self.persist_to_redis(accounts)
         else:
             logger.info("No existing accounts found; starting with empty accounts list.")
@@ -335,13 +386,12 @@ class AccountRepository:
                 account.username = new_name
                 current_accounts[new_name] = account
                 username = new_name
-                # Clean up legacy Redis session/quota keys for the old name
+                # Clean up legacy Redis quota key for the old name
                 if self.redis and self.redis.available:
                     try:
-                        self.redis.delete_session(old_name)
                         self.redis.delete_quota(old_name)
                     except Exception as e:
-                        logger.warning(f"Failed to clean up old Redis session/quota for {old_name}: {e}")
+                        logger.warning(f"Failed to clean up old Redis quota for {old_name}: {e}")
 
         # Only update API token if a new non-empty value different from the unchanged sentinel is provided
         if "kaggle_api_token" in update_data:
@@ -384,12 +434,11 @@ class AccountRepository:
             account_deployments_index.pop(username, None)
         self.persist_to_redis(current_accounts)
 
-        # Clean up Redis session and quota if available
+        # Clean up Redis quota cache if available
         if self.redis and self.redis.available:
             try:
-                self.redis.delete_session(username)
                 self.redis.delete_quota(username)
             except Exception as e:
-                logger.warning(f"Failed to delete session/quota for {username} from Redis: {e}")
+                logger.warning(f"Failed to delete quota for {username} from Redis: {e}")
 
         return True

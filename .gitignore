@@ -13,5 +13,7 @@ proxy_server.log
 orchestrator_state.json
 session-*.md
 proxy_server.log
+# Northflank log exports dropped into the repo root (large, local-only)
+northflank-kaggle-proxy-llama-cpp-*.json
 .opencode
 /opencode.json

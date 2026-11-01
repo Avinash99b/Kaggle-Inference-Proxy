@@ -492,14 +492,12 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
 
     def test_live_quota_view_and_redis_save(self):
         """Verify api.quota_view parsing and Redis saving with time.time()."""
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
+        from Orchestrator.kaggle_auth import KaggleService
         from datetime import datetime, timedelta, timezone
 
         mock_redis = MagicMock()
         mock_redis.available = True
-        mgr = KaggleSessionManager()
-        mgr.redis = mock_redis
-        service = KaggleService(session_manager=mgr)
+        service = KaggleService(redis_store=mock_redis)
 
         mock_quota_resp = MagicMock()
         mock_quota_resp.quota_refresh_time = datetime(2026, 10, 3, 0, 0, 0, tzinfo=timezone.utc)
@@ -531,8 +529,8 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
 
     def test_upload_notebook_metadata_is_public(self):
         """Verify kernels_push kernel-metadata.json is generated with is_private=False."""
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
-        service = KaggleService(session_manager=KaggleSessionManager())
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
 
         acc = AccountState(
             username="test-acc",
@@ -569,8 +567,8 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
 
     def test_upload_notebook_metadata_is_private_when_configured(self):
         """Verify kernels_push kernel-metadata.json sets is_private=True when is_public=False."""
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
-        service = KaggleService(session_manager=KaggleSessionManager())
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
 
         acc = AccountState(
             username="test-acc",

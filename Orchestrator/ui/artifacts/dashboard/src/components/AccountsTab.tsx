@@ -95,44 +95,6 @@ function SessionCell({ deployment }: SessionCellProps) {
 }
 
 // ---------------------------------------------------------------------------
-// Session Auth Badge
-// ---------------------------------------------------------------------------
-
-function renderSessionAuthBadge(sessionStatus?: string) {
-  if (sessionStatus === 'ok') {
-    return (
-      <Badge
-        variant="outline"
-        className="bg-green-500/10 text-green-500 border-green-500/30 text-[11px] font-medium shadow-sm"
-      >
-        <Circle className="w-1.5 h-1.5 mr-1.5 fill-current text-green-500" />
-        Logged In
-      </Badge>
-    );
-  }
-  if (sessionStatus === 'SESSION_EXPIRED') {
-    return (
-      <Badge
-        variant="destructive"
-        className="text-[11px] font-medium shadow-sm"
-      >
-        <Circle className="w-1.5 h-1.5 mr-1.5 fill-current" />
-        Logged Out
-      </Badge>
-    );
-  }
-  return (
-    <Badge
-      variant="secondary"
-      className="text-[11px] font-medium bg-muted/60 text-muted-foreground border border-border/40 shadow-sm"
-    >
-      <Circle className="w-1.5 h-1.5 mr-1.5 fill-current text-muted-foreground" />
-      No Session
-    </Badge>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // AccountsTab
 // ---------------------------------------------------------------------------
 
@@ -231,7 +193,6 @@ export function AccountsTab() {
             <TableRow className="hover:bg-transparent border-border/60">
               <TableHead className="font-medium text-foreground">Account Name</TableHead>
               <TableHead className="font-medium text-foreground">Status</TableHead>
-              <TableHead className="font-medium text-foreground">Session Auth</TableHead>
               {hasAnySessions && (
                 <TableHead className="font-medium text-foreground">Active Run ({sessionLimitHours}h cap)</TableHead>
               )}
@@ -246,7 +207,6 @@ export function AccountsTab() {
                 <TableRow key={i} className="border-border/60">
                   <TableCell><Skeleton className="h-5 w-24" /></TableCell>
                   <TableCell><Skeleton className="h-5 w-16" /></TableCell>
-                  <TableCell><Skeleton className="h-5 w-20" /></TableCell>
                   {hasAnySessions && <TableCell><Skeleton className="h-5 w-28" /></TableCell>}
                   <TableCell><Skeleton className="h-5 w-12" /></TableCell>
                   <TableCell><Skeleton className="h-5 w-32" /></TableCell>
@@ -255,7 +215,7 @@ export function AccountsTab() {
               ))
             ) : sortedAccounts.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={hasAnySessions ? 7 : 6} className="h-40 text-center text-muted-foreground">
+                <TableCell colSpan={hasAnySessions ? 6 : 5} className="h-40 text-center text-muted-foreground">
                   <div className="flex flex-col items-center justify-center gap-2.5">
                     <div className="bg-muted/60 p-3 rounded-full">
                       <Users className="w-6 h-6 text-muted-foreground/60" />
@@ -298,10 +258,6 @@ export function AccountsTab() {
                         <Circle className={cn('w-2 h-2 mr-1.5 fill-current', isOnline ? 'text-green-500' : 'text-muted-foreground')} />
                         {isOnline ? 'Online' : 'Offline'}
                       </Badge>
-                    </TableCell>
-
-                    <TableCell>
-                      {renderSessionAuthBadge(account.session_status)}
                     </TableCell>
 
                     {hasAnySessions && (

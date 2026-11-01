@@ -741,6 +741,9 @@ export function DeploymentsTab() {
             const canRestart = ['stopped', 'error', 'completed'].includes(notebookStatus);
             const isSelected = selected.has(dep.deployment_id);
             const isDownloading = downloadingId === dep.deployment_id;
+            // A record reconstructed from Kaggle alone has no workload spec and
+            // cannot be restarted/redeployed in place.
+            const isRecovered = !!dep.recovered_from_kaggle;
 
             return (
               <Card
@@ -810,6 +813,11 @@ export function DeploymentsTab() {
                   <CardTitle className="text-base truncate text-foreground flex items-center justify-between" title={dep.model_name || ''}>
                     <span className="truncate">{dep.model_name || 'Workload'}</span>
                     <div className="flex items-center gap-1 shrink-0 ml-2">
+                      {isRecovered && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/20" title="Recovered from Kaggle (no workload spec)">
+                          recovered
+                        </span>
+                      )}
                       {dep.workload_type && dep.workload_type !== 'model' && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-primary/10 text-primary border border-primary/20">
                           {dep.workload_type}
@@ -832,7 +840,9 @@ export function DeploymentsTab() {
                     </div>
                   </CardTitle>
                   <CardDescription className="text-xs font-mono truncate text-muted-foreground" title={dep.model_repo || ''}>
-                    {dep.model_repo || dep.workload_type || 'workload'}
+                    {isRecovered
+                      ? 'Recovered from Kaggle (no workload spec)'
+                      : (dep.model_repo || dep.workload_type || 'workload')}
                   </CardDescription>
                 </CardHeader>
 
@@ -1019,8 +1029,12 @@ export function DeploymentsTab() {
                       size="sm"
                       className="flex-shrink-0 border-border/50"
                       onClick={() => handleRestart(dep)}
-                      disabled={isRestarting}
-                      title="Re-push the same Kaggle kernel (keeps this deployment id)"
+                      disabled={isRestarting || isRecovered}
+                      title={
+                        isRecovered
+                          ? 'Recovered from Kaggle (no workload spec) — nothing to rebuild; redeploy with a full spec instead'
+                          : 'Re-push the same Kaggle kernel (keeps this deployment id)'
+                      }
                       aria-label={`Restart deployment ${dep.model_name || dep.deployment_id}`}
                       data-testid={`button-restart-${dep.deployment_id}`}
                     >

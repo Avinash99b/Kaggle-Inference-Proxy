@@ -402,7 +402,7 @@ class TestSettingsApiEndpoints(unittest.TestCase):
         self.redis_store = RedisStore()
         self.redis_store._client = self.fake_redis
         self.redis_store._disabled = False
-        self.orch.sessions.redis = self.redis_store
+        self.orch.redis = self.redis_store
         self.orch.account_repo = AccountRepository(self.redis_store)
         self.orch.accounts = {}
 

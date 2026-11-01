@@ -33,8 +33,7 @@ The bootstrap configuration requires only:
 All other operational parameters have safe defaults and are managed at runtime.
 
 **Kaggle quota source:** live GPU quota is read from the Kaggle CLI/API via each
-account's `kaggle_api_token` (`kaggle_auth.py` / `KaggleService.quota_view`);
-the Orchestrator no longer depends on any Android session-seeding client.
+account's `kaggle_api_token` (`kaggle_auth.py` / `KaggleService.quota_view`).
 
 ### 2. Orchestrator Accounts Management & Redis Storage
 

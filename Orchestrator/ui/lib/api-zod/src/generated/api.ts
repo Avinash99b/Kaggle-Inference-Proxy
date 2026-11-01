@@ -41,11 +41,7 @@ export const ListAccountsResponse = zod.object({
   "at_capacity": zod.boolean().optional().describe('True when active_deployment_count >= max_deployments.'),
   "deployment_id": zod.string().nullish(),
   "active_deployment_id": zod.string().nullish(),
-  "active_deployment_ids": zod.array(zod.string()).optional(),
-  "session_status": zod.string().optional(),
-  "session_last_verified": zod.string().nullish(),
-  "session_next_reauth_after": zod.string().nullish(),
-  "session_last_auth_failure": zod.string().nullish()
+  "active_deployment_ids": zod.array(zod.string()).optional()
 }))
 })
 
@@ -110,6 +106,7 @@ export const ListDeploymentsResponse = zod.object({
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
   "is_public": zod.boolean().optional().describe('Whether the Kaggle notebook is public'),
+  "recovered_from_kaggle": zod.boolean().optional().describe('True when this record was reconstructed from Kaggle alone (its local state was lost\/purged while the notebook still exists). Such a record keeps its real notebook identity but has NO workload spec, so it cannot be redeployed and must be shown as recovered rather than as a normal deployment with \"unknown\" metadata.\n'),
   "rotation_status": zod.string().optional(),
   "rotation_target_id": zod.string().nullish(),
   "rotation_strategy": zod.string().nullish(),
@@ -224,6 +221,7 @@ export const GetDeploymentResponse = zod.object({
   "keep_alive": zod.boolean().optional(),
   "is_persistent": zod.boolean().optional(),
   "is_public": zod.boolean().optional().describe('Whether the Kaggle notebook is public'),
+  "recovered_from_kaggle": zod.boolean().optional().describe('True when this record was reconstructed from Kaggle alone (its local state was lost\/purged while the notebook still exists). Such a record keeps its real notebook identity but has NO workload spec, so it cannot be redeployed and must be shown as recovered rather than as a normal deployment with \"unknown\" metadata.\n'),
   "rotation_status": zod.string().optional(),
   "rotation_target_id": zod.string().nullish(),
   "rotation_strategy": zod.string().nullish(),

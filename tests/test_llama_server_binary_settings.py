@@ -109,7 +109,7 @@ class _RedisBackedSettingsTest(unittest.TestCase):
         self.redis_store = RedisStore()
         self.redis_store._client = self.fake_redis
         self.redis_store._disabled = False
-        self.orch.sessions.redis = self.redis_store
+        self.orch.redis = self.redis_store
         self.app = create_app(self.orch)
         self.client = TestClient(self.app)
         self.headers = {"Authorization": f"Bearer {SECRET}"}

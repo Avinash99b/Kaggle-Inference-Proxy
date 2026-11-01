@@ -3,7 +3,7 @@ Orchestrator package.
 
 Modular architecture:
 - config: Constants, dataclasses (DeploymentState, AccountState, OrchestratorConfig), loading helpers.
-- kaggle_auth: KaggleSessionManager, KaggleService, KaggleSessionError.
+- kaggle_auth: KaggleService.
 - deployment: NotebookGenerator, HuggingFaceService, newline splitting.
 - state: RedisStore, StateManager.
 - worker_pool: Orchestrator core service, WebSocketManager.
@@ -12,18 +12,13 @@ Modular architecture:
 
 from .config import (
     CONFIG_ENV_VAR,
-    SESSIONS_ENV_VAR,
     STATE_FILE,
     KERNELS_WORKDIR,
     NOTEBOOK_SLUG_PREFIX,
     VALID_MACHINE_SHAPES,
     WS_CLOSE_POLICY_VIOLATION,
-    REAUTH_MIN_DAYS,
-    REAUTH_MAX_DAYS,
     REDIS_KEY_SUFFIX,
-    SESSION_REDIS_KEY_PREFIX,
     QUOTA_REDIS_KEY_PREFIX,
-    SESSION_REDIS_TTL_SECONDS,
     QUOTA_REDIS_TTL_SECONDS,
     DEPLOYMENT_REDIS_TTL_SECONDS,
     DEPLOYMENT_REDIS_KEY_PREFIX,
@@ -62,8 +57,6 @@ from .deployment import (
 )
 
 from .kaggle_auth import (
-    KaggleSessionError,
-    KaggleSessionManager,
     KaggleService,
 )
 
@@ -106,18 +99,13 @@ from .ui import (
 
 __all__ = [
     "CONFIG_ENV_VAR",
-    "SESSIONS_ENV_VAR",
     "STATE_FILE",
     "KERNELS_WORKDIR",
     "NOTEBOOK_SLUG_PREFIX",
     "VALID_MACHINE_SHAPES",
     "WS_CLOSE_POLICY_VIOLATION",
-    "REAUTH_MIN_DAYS",
-    "REAUTH_MAX_DAYS",
     "REDIS_KEY_SUFFIX",
-    "SESSION_REDIS_KEY_PREFIX",
     "QUOTA_REDIS_KEY_PREFIX",
-    "SESSION_REDIS_TTL_SECONDS",
     "QUOTA_REDIS_TTL_SECONDS",
     "DEPLOYMENT_REDIS_TTL_SECONDS",
     "DEPLOYMENT_REDIS_KEY_PREFIX",
@@ -144,8 +132,6 @@ __all__ = [
     "NotebookGenerator",
     "HuggingFaceService",
     "_lines_with_newlines",
-    "KaggleSessionError",
-    "KaggleSessionManager",
     "KaggleService",
     "WebSocketManager",
     "Orchestrator",

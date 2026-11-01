@@ -1,27 +1,22 @@
 """
 kaggle_auth.py
 
-Kaggle authentication, API integration, and session management:
-- KaggleSessionError: Raised for session-auth issues.
-- KaggleSessionManager: Storage_state and session manager for Kaggle accounts.
+Kaggle authentication and API integration:
 - KaggleService: Official Kaggle API client (kernel push/status/delete/list) with lazy per-call auth.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import json
 import logging
 import os
-import random
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException
 
@@ -36,15 +31,10 @@ try:
         AccountState,
         DeploymentState,
         OrchestratorConfig,
-        KAGGLE_BASE,
         KERNELS_WORKDIR,
         NOTEBOOK_SLUG_PREFIX,
-        REAUTH_MAX_DAYS,
-        REAUTH_MIN_DAYS,
-        SESSIONS_ENV_VAR,
         VALID_MACHINE_SHAPES,
         canonical_notebook_status,
-        _parse_iso8601,
     )
     from Orchestrator.state import RedisStore
 except (ImportError, ValueError):
@@ -52,23 +42,14 @@ except (ImportError, ValueError):
         AccountState,
         DeploymentState,
         OrchestratorConfig,
-        KAGGLE_BASE,
         KERNELS_WORKDIR,
         NOTEBOOK_SLUG_PREFIX,
-        REAUTH_MAX_DAYS,
-        REAUTH_MIN_DAYS,
-        SESSIONS_ENV_VAR,
         VALID_MACHINE_SHAPES,
         canonical_notebook_status,
-        _parse_iso8601,
     )
     from state import RedisStore  # type: ignore
 
 logger = logging.getLogger(__name__)
-
-
-class KaggleSessionError(Exception):
-    """Raised internally for session-auth problems; always caught and handled."""
 
 
 class KaggleClientSetupError(RuntimeError):
@@ -101,410 +82,6 @@ class KaggleAccountOperationError(Exception):
         self.account_id = account_id
 
 
-class KaggleSessionManager:
-    """
-    Owns every account's storage_state in memory.
-    """
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._sessions: Dict[str, dict] = {}
-        self._loaded = False
-        self.redis: Optional[RedisStore] = None
-
-    def close(self):
-        pass
-
-    # -- Loading -------------------------------------------------------
-
-    def load_from_env(self) -> None:
-        """
-        Decodes KAGGLE_SESSIONS_JSON (or the on-disk fallback file) and
-        fully replaces self._sessions with its contents.
-        """
-        raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
-
-        if raw_env_value:
-            try:
-                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
-            except (binascii.Error, ValueError) as e:
-                raise RuntimeError(f"{SESSIONS_ENV_VAR} is not valid base64: {e}")
-
-            try:
-                payload = json.loads(decoded_bytes.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                raise RuntimeError(f"{SESSIONS_ENV_VAR} did not decode to valid JSON: {e}")
-        else:
-            file_path = os.environ.get("KAGGLE_SESSIONS_PATH", "/app/kaggle_sessions.json")
-            if not os.path.exists(file_path):
-                raise RuntimeError(
-                    f"Neither {SESSIONS_ENV_VAR} env var nor file {file_path} is set. Generate it locally with "
-                    f"generate_kaggle_sessions_env.py and set it before starting the "
-                    f"orchestrator -- the server no longer logs into Kaggle on its own "
-                    f"for quota refreshes."
-                )
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                raise RuntimeError(f"File {file_path} did not decode to valid JSON: {e}")
-
-        if not isinstance(payload, dict):
-            raise RuntimeError(f"{SESSIONS_ENV_VAR} must decode to a JSON object.")
-
-        accounts = payload.get("accounts")
-        if not isinstance(accounts, dict) or not accounts:
-            raise RuntimeError(
-                f"{SESSIONS_ENV_VAR} is missing a non-empty 'accounts' object."
-            )
-
-        sessions: Dict[str, dict] = {}
-        for account_id, entry in accounts.items():
-            if not isinstance(entry, dict) or "storage_state" not in entry:
-                raise RuntimeError(
-                    f"{SESSIONS_ENV_VAR}.accounts[{account_id!r}] is missing "
-                    f"required field 'storage_state'."
-                )
-            storage_state = entry["storage_state"]
-            if not isinstance(storage_state, dict):
-                raise RuntimeError(
-                    f"{SESSIONS_ENV_VAR}.accounts[{account_id!r}].storage_state "
-                    f"must be a JSON object (a Playwright storage_state)."
-                )
-
-            next_reauth_after = entry.get("next_reauth_after") or self._format_iso(
-                self._random_reauth_deadline()
-            )
-
-            sessions[account_id] = {
-                "storage_state": storage_state,
-                "generated_at": entry.get("generated_at"),
-                "last_verified": entry.get("last_verified"),
-                "next_reauth_after": next_reauth_after,
-                "last_auth_failure": entry.get("last_auth_failure"),
-                "status": "ok",
-            }
-
-        with self._lock:
-            self._sessions = sessions
-            self._loaded = True
-
-        logger.info(
-            f"KaggleSessionManager: loaded {len(sessions)} account session(s) from "
-            f"{SESSIONS_ENV_VAR} (decoded once; kept in memory only)."
-        )
-
-    def load_sessions_from_redis(self, account_ids: Set[str]) -> Set[str]:
-        """
-        Loads persisted sessions for `account_ids` from Redis (if a
-        RedisStore is configured).
-        """
-        if self.redis is None:
-            return set()
-
-        restored: Set[str] = set()
-        for account_id in account_ids:
-            entry = self.redis.load_session(account_id)
-            if not isinstance(entry, dict) or "storage_state" not in entry:
-                continue
-            storage_state = entry["storage_state"]
-            if not isinstance(storage_state, dict):
-                continue
-            with self._lock:
-                self._sessions[account_id] = {
-                    "storage_state": storage_state,
-                    "generated_at": entry.get("generated_at"),
-                    "last_verified": entry.get("last_verified"),
-                    "next_reauth_after": entry.get("next_reauth_after")
-                    or self._format_iso(self._random_reauth_deadline()),
-                    "last_auth_failure": entry.get("last_auth_failure"),
-                    "status": entry.get("status", "ok"),
-                }
-                self._loaded = True
-            restored.add(account_id)
-
-        if restored:
-            logger.info(
-                f"KaggleSessionManager: restored {len(restored)} session(s) from Redis: "
-                f"{sorted(restored)}"
-            )
-        return restored
-
-    def _persist_session(self, account_id: str) -> None:
-        """Writes the current in-memory session for `account_id` back to Redis."""
-        if self.redis is None:
-            return
-        with self._lock:
-            entry = self._sessions.get(account_id)
-            if entry is None:
-                return
-            session_copy = dict(entry)
-        self.redis.save_session(account_id, session_copy)
-
-    @property
-    def loaded(self) -> bool:
-        return self._loaded
-
-    def has_session(self, account_id: str) -> bool:
-        with self._lock:
-            return account_id in self._sessions
-
-    def get_status_snapshot(self, account_id: str) -> dict:
-        """Read-only snapshot for API/logging surfaces; never mutated by the caller."""
-        with self._lock:
-            entry = self._sessions.get(account_id)
-            if not entry:
-                return {
-                    "status": "unknown",
-                    "last_verified": None,
-                    "next_reauth_after": None,
-                    "last_auth_failure": None,
-                }
-            return {
-                "status": entry.get("status", "unknown"),
-                "last_verified": entry.get("last_verified"),
-                "next_reauth_after": entry.get("next_reauth_after"),
-                "last_auth_failure": entry.get("last_auth_failure"),
-            }
-
-    # -- Random reauth scheduling ---------------------------------------
-
-    @staticmethod
-    def _random_reauth_deadline(now: Optional[datetime] = None) -> datetime:
-        now = now or datetime.now(timezone.utc)
-        days = random.uniform(REAUTH_MIN_DAYS, REAUTH_MAX_DAYS)
-        return now + timedelta(days=days)
-
-    @staticmethod
-    def _format_iso(dt: datetime) -> str:
-        return dt.astimezone(timezone.utc).isoformat()
-
-    def reload_session_from_sources(self, account_id: str) -> bool:
-        """
-        Attempts to reload a fresh storage_state for `account_id` from
-        persistent sources (Redis first, then fallback file / env var).
-        """
-        # 1. Try Redis
-        if self.redis and self.redis.available:
-            try:
-                redis_entry = self.redis.load_session(account_id)
-                if isinstance(redis_entry, dict) and "storage_state" in redis_entry:
-                    storage_state = redis_entry["storage_state"]
-                    if isinstance(storage_state, dict):
-                        with self._lock:
-                            curr = self._sessions.get(account_id)
-                            if (
-                                not curr
-                                or redis_entry.get("generated_at") != curr.get("generated_at")
-                                or (redis_entry.get("status") == "ok" and curr.get("status") != "ok")
-                                or curr.get("status") == "SESSION_EXPIRED"
-                            ):
-                                self._sessions[account_id] = {
-                                    "storage_state": storage_state,
-                                    "generated_at": redis_entry.get("generated_at"),
-                                    "last_verified": redis_entry.get("last_verified"),
-                                    "next_reauth_after": redis_entry.get("next_reauth_after")
-                                    or self._format_iso(self._random_reauth_deadline()),
-                                    "last_auth_failure": redis_entry.get("last_auth_failure"),
-                                    "status": redis_entry.get("status", "ok"),
-                                }
-                                self._loaded = True
-                                logger.info(f"[SESSION_RELOAD] account={account_id} source=redis result=found")
-                                return True
-            except Exception as e:
-                logger.warning(f"Failed reloading session for {account_id} from Redis: {e}")
-
-        # 2. Try Fallback file / env var
-        raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
-        file_path = os.environ.get("KAGGLE_SESSIONS_PATH", "/app/kaggle_sessions.json")
-        payload = None
-        source_label = None
-
-        if raw_env_value:
-            try:
-                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
-                payload = json.loads(decoded_bytes.decode("utf-8"))
-                source_label = "environment"
-            except Exception:
-                pass
-        elif os.path.exists(file_path):
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
-                source_label = "fallback_file"
-            except Exception:
-                pass
-
-        if isinstance(payload, dict) and "accounts" in payload:
-            accounts_dict = payload.get("accounts", {})
-            if isinstance(accounts_dict, dict) and account_id in accounts_dict:
-                entry = accounts_dict[account_id]
-                if isinstance(entry, dict) and "storage_state" in entry:
-                    storage_state = entry["storage_state"]
-                    if isinstance(storage_state, dict):
-                        with self._lock:
-                            curr = self._sessions.get(account_id)
-                            if (
-                                not curr
-                                or entry.get("generated_at") != curr.get("generated_at")
-                                or curr.get("status") == "SESSION_EXPIRED"
-                            ):
-                                next_reauth_after = entry.get("next_reauth_after") or self._format_iso(
-                                    self._random_reauth_deadline()
-                                )
-                                self._sessions[account_id] = {
-                                    "storage_state": storage_state,
-                                    "generated_at": entry.get("generated_at"),
-                                    "last_verified": entry.get("last_verified"),
-                                    "next_reauth_after": next_reauth_after,
-                                    "last_auth_failure": entry.get("last_auth_failure"),
-                                    "status": "ok",
-                                }
-                                self._loaded = True
-                        self._persist_session(account_id)
-                        logger.info(f"[SESSION_RELOAD] account={account_id} source={source_label} result=found")
-                        return True
-
-        logger.info(f"[SESSION_RELOAD] account={account_id} source=none result=not_found")
-        return False
-
-    def get_quota(
-        self,
-        account: AccountState,
-        force_login: bool = False,
-        manual_refresh: bool = False,
-    ) -> Optional[dict]:
-        """Reads quota snapshot from Redis if available."""
-        if self.redis and self.redis.available:
-            return self.redis.load_quota(account.account_id)
-        return None
-
-    def load_fallback_for_missing(self, missing_account_ids: Set[str]) -> Set[str]:
-        """Loads KAGGLE_SESSIONS_JSON fallback for missing account sessions."""
-        if not missing_account_ids:
-            return set()
-
-        raw_env_value = os.environ.get(SESSIONS_ENV_VAR)
-        file_path = os.environ.get("KAGGLE_SESSIONS_PATH", "/app/kaggle_sessions.json")
-
-        if raw_env_value:
-            source_label = f"{SESSIONS_ENV_VAR} env var"
-            try:
-                decoded_bytes = base64.b64decode(raw_env_value, validate=True)
-            except (binascii.Error, ValueError) as e:
-                raise RuntimeError(f"{SESSIONS_ENV_VAR} is not valid base64: {e}")
-            try:
-                payload = json.loads(decoded_bytes.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                raise RuntimeError(f"{SESSIONS_ENV_VAR} did not decode to valid JSON: {e}")
-        elif os.path.exists(file_path):
-            source_label = f"file {file_path}"
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                raise RuntimeError(f"File {file_path} did not decode to valid JSON: {e}")
-        else:
-            logger.info(
-                f"KaggleSessionManager: no {SESSIONS_ENV_VAR} env var or fallback file "
-                f"found; {len(missing_account_ids)} account(s) without a startup-login "
-                f"session will have no session at all: {sorted(missing_account_ids)}"
-            )
-            return set()
-
-        if not isinstance(payload, dict):
-            raise RuntimeError(f"{source_label} must decode to a JSON object.")
-
-        accounts = payload.get("accounts")
-        if not isinstance(accounts, dict) or not accounts:
-            raise RuntimeError(f"{source_label} is missing a non-empty 'accounts' object.")
-
-        filled: Set[str] = set()
-        with self._lock:
-            for account_id in missing_account_ids:
-                entry = accounts.get(account_id)
-                if not isinstance(entry, dict) or "storage_state" not in entry:
-                    continue
-                storage_state = entry["storage_state"]
-                if not isinstance(storage_state, dict):
-                    continue
-
-                next_reauth_after = entry.get("next_reauth_after") or self._format_iso(
-                    self._random_reauth_deadline()
-                )
-                self._sessions[account_id] = {
-                    "storage_state": storage_state,
-                    "generated_at": entry.get("generated_at"),
-                    "last_verified": entry.get("last_verified"),
-                    "next_reauth_after": next_reauth_after,
-                    "last_auth_failure": entry.get("last_auth_failure"),
-                    "status": "ok",
-                }
-                self._loaded = True
-                filled.add(account_id)
-
-        if filled:
-            logger.info(
-                f"KaggleSessionManager: filled in {len(filled)} account(s) from "
-                f"{source_label} fallback: {sorted(filled)}"
-            )
-        still_missing = missing_account_ids - filled
-        if still_missing:
-            logger.warning(
-                f"KaggleSessionManager: {len(still_missing)} account(s) have no session "
-                f"at all (startup login failed/skipped and no fallback entry exists): "
-                f"{sorted(still_missing)}"
-            )
-        return filled
-
-    def _mark_verified(self, account_id: str) -> None:
-        with self._lock:
-            entry = self._sessions.get(account_id)
-            if entry is not None:
-                old_status = entry.get("status")
-                entry["status"] = "ok"
-                entry["last_verified"] = self._format_iso(datetime.now(timezone.utc))
-                entry["last_auth_failure"] = None
-                if old_status != "ok":
-                    logger.info(f"[ACCOUNT_STATE] account={account_id} old={old_status} new=ACTIVE")
-        self._persist_session(account_id)
-
-    def _mark_expired(self, account_id: str, error_detail: str) -> None:
-        with self._lock:
-            entry = self._sessions.get(account_id)
-            orig_gen_at = entry.get("generated_at") if entry is not None else None
-            now_iso = self._format_iso(datetime.now(timezone.utc))
-            if entry is None:
-                entry = {
-                    "storage_state": None,
-                    "generated_at": None,
-                    "last_verified": None,
-                    "next_reauth_after": None,
-                    "last_auth_failure": now_iso,
-                    "status": "SESSION_EXPIRED",
-                }
-                self._sessions[account_id] = entry
-                old_status = "none"
-            else:
-                old_status = entry.get("status")
-                entry["status"] = "SESSION_EXPIRED"
-                entry["last_auth_failure"] = now_iso
-
-            if old_status != "SESSION_EXPIRED":
-                logger.warning(f"[ACCOUNT_STATE] account={account_id} old={old_status} new=SESSION_EXPIRED")
-
-        skip_persist = False
-        if self.redis and self.redis.available:
-            redis_entry = self.redis.load_session(account_id)
-            if isinstance(redis_entry, dict):
-                if redis_entry.get("status") == "ok" and redis_entry.get("generated_at") != orig_gen_at:
-                    skip_persist = True
-
-        if not skip_persist:
-            self._persist_session(account_id)
-        logger.error(f"KaggleSessionManager: marking {account_id} SESSION_EXPIRED: {error_detail}")
-
-
 class KaggleService:
     """
     Kaggle API integration, lazy-loaded per call.
@@ -512,12 +89,14 @@ class KaggleService:
 
     _KAGGLE_MODULE_PREFIXES = ("kaggle", "kagglesdk")
 
-    def __init__(self, session_manager: Optional[KaggleSessionManager] = None):
+    def __init__(self, redis_store: Optional[RedisStore] = None):
         self._kaggle_env_lock = threading.Lock()
         self._account_locks: Dict[str, threading.Lock] = {}
         self._account_locks_guard = threading.Lock()
         self._client_cache: Dict[str, tuple[str, Any]] = {}
-        self.session_manager = session_manager
+        # The app-wide RedisStore, used only as a cache for live quota snapshots
+        # (and their fallback on API failure). None means "no Redis configured".
+        self.redis = redis_store
 
     def _get_account_lock(self, username: str) -> threading.Lock:
         with self._account_locks_guard:
@@ -633,8 +212,6 @@ class KaggleService:
     async def refresh_quota(
         self,
         account: AccountState,
-        force_login: bool = False,
-        manual_refresh: bool = False,
     ) -> tuple[int, int, int, str]:
         """
         Fetches live GPU quota directly from Kaggle API using api.quota_view(),
@@ -694,9 +271,9 @@ class KaggleService:
                         )
 
                         # Update Redis cache if available
-                        if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
+                        if self.redis and self.redis.available:
                             try:
-                                self.session_manager.redis.save_quota(account.username, {
+                                self.redis.save_quota(account.username, {
                                     "gpu_quota_total_seconds": total_sec,
                                     "gpu_quota_used_seconds": used_sec,
                                     "gpu_quota_remaining_seconds": remaining_sec,
@@ -711,9 +288,9 @@ class KaggleService:
                 logger.info(f"Direct Kaggle quota_view for account {account.username} not available or failed: {e}. Falling back to cached snapshot.")
 
         # 2. Fallback to Redis snapshot
-        if self.session_manager and self.session_manager.redis and self.session_manager.redis.available:
+        if self.redis and self.redis.available:
             try:
-                quota = self.session_manager.redis.load_quota(account.username)
+                quota = self.redis.load_quota(account.username)
                 if isinstance(quota, dict):
                     total = _to_sec(quota.get("gpu_quota_total_seconds", 0))
                     used = _to_sec(quota.get("gpu_quota_used_seconds", 0))

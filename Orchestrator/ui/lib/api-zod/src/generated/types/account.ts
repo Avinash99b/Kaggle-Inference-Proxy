@@ -31,11 +31,4 @@ export interface Account {
   /** @nullable */
   active_deployment_id?: string | null;
   active_deployment_ids?: string[];
-  session_status?: string;
-  /** @nullable */
-  session_last_verified?: string | null;
-  /** @nullable */
-  session_next_reauth_after?: string | null;
-  /** @nullable */
-  session_last_auth_failure?: string | null;
 }

@@ -378,8 +378,8 @@ class TestReconciliationDiscovery(_BaseOrchTest):
 
     def test_list_notebooks_api_failure_raises_not_empty(self):
         """KaggleService.list_notebooks must signal failure, not return []."""
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
-        service = KaggleService(session_manager=KaggleSessionManager())
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
         acc = AccountState(username="acc-x", kaggle_api_token="KGAT_tok")
 
         ctx = MagicMock()
@@ -556,13 +556,13 @@ class TestCriticRegressions(_BaseOrchTest):
                                created_at=time.time() - 11 * 86400)
         fake_redis = MagicMock()
         fake_redis.available = True
-        self.orch.sessions.redis = fake_redis
+        self.orch.redis = fake_redis
         self.orch._purge_stale_deployment_records()
         fake_redis.delete_deployment.assert_called_once_with("dep-redis")
 
     def test_get_notebook_status_transient_failure_preserves_status(self):
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
-        service = KaggleService(session_manager=KaggleSessionManager())
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
         acc = AccountState(username="acc-x", kaggle_api_token="KGAT_tok")
         dep = DeploymentState(deployment_id="d", account_id="acc-x",
                               notebook_id="nb", notebook_status="running")
@@ -575,8 +575,8 @@ class TestCriticRegressions(_BaseOrchTest):
         self.assertEqual(res, "running")
 
     def test_get_notebook_status_404_is_stopped(self):
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
-        service = KaggleService(session_manager=KaggleSessionManager())
+        from Orchestrator.kaggle_auth import KaggleService
+        service = KaggleService()
         acc = AccountState(username="acc-x", kaggle_api_token="KGAT_tok")
         dep = DeploymentState(deployment_id="d", account_id="acc-x",
                               notebook_id="nb", notebook_status="running")

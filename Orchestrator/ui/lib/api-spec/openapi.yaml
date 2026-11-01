@@ -904,20 +904,6 @@ components:
           type: array
           items:
             type: string
-        session_status:
-          type: string
-        session_last_verified:
-          type:
-          - string
-          - 'null'
-        session_next_reauth_after:
-          type:
-          - string
-          - 'null'
-        session_last_auth_failure:
-          type:
-          - string
-          - 'null'
       required:
       - username
       - gpu_quota_total_seconds
@@ -1014,6 +1000,14 @@ components:
         is_public:
           type: boolean
           description: Whether the Kaggle notebook is public
+        recovered_from_kaggle:
+          type: boolean
+          description: >
+            True when this record was reconstructed from Kaggle alone (its local
+            state was lost/purged while the notebook still exists). Such a record
+            keeps its real notebook identity but has NO workload spec, so it
+            cannot be redeployed and must be shown as recovered rather than as a
+            normal deployment with "unknown" metadata.
         rotation_status:
           type: string
         rotation_target_id:

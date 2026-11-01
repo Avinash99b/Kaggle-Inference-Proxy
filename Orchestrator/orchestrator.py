@@ -23,18 +23,13 @@ import uvicorn
 try:
     from Orchestrator.config import (
         CONFIG_ENV_VAR,
-        SESSIONS_ENV_VAR,
         STATE_FILE,
         KERNELS_WORKDIR,
         NOTEBOOK_SLUG_PREFIX,
         VALID_MACHINE_SHAPES,
         WS_CLOSE_POLICY_VIOLATION,
-        REAUTH_MIN_DAYS,
-        REAUTH_MAX_DAYS,
         REDIS_KEY_SUFFIX,
-        SESSION_REDIS_KEY_PREFIX,
         QUOTA_REDIS_KEY_PREFIX,
-        SESSION_REDIS_TTL_SECONDS,
         QUOTA_REDIS_TTL_SECONDS,
         DEPLOYMENT_REDIS_TTL_SECONDS,
         DEPLOYMENT_REDIS_KEY_PREFIX,
@@ -62,8 +57,6 @@ try:
         _lines_with_newlines,
     )
     from Orchestrator.kaggle_auth import (
-        KaggleSessionError,
-        KaggleSessionManager,
         KaggleService,
     )
     from Orchestrator.worker_pool import (
@@ -107,18 +100,13 @@ try:
 except (ImportError, ValueError):
     from config import (  # type: ignore
         CONFIG_ENV_VAR,
-        SESSIONS_ENV_VAR,
         STATE_FILE,
         KERNELS_WORKDIR,
         NOTEBOOK_SLUG_PREFIX,
         VALID_MACHINE_SHAPES,
         WS_CLOSE_POLICY_VIOLATION,
-        REAUTH_MIN_DAYS,
-        REAUTH_MAX_DAYS,
         REDIS_KEY_SUFFIX,
-        SESSION_REDIS_KEY_PREFIX,
         QUOTA_REDIS_KEY_PREFIX,
-        SESSION_REDIS_TTL_SECONDS,
         QUOTA_REDIS_TTL_SECONDS,
         DEPLOYMENT_REDIS_TTL_SECONDS,
         DEPLOYMENT_REDIS_KEY_PREFIX,
@@ -146,8 +134,6 @@ except (ImportError, ValueError):
         _lines_with_newlines,
     )
     from kaggle_auth import (  # type: ignore
-        KaggleSessionError,
-        KaggleSessionManager,
         KaggleService,
     )
     from worker_pool import (  # type: ignore
@@ -198,18 +184,13 @@ app = create_app(orch)
 
 __all__ = [
     "CONFIG_ENV_VAR",
-    "SESSIONS_ENV_VAR",
     "STATE_FILE",
     "KERNELS_WORKDIR",
     "NOTEBOOK_SLUG_PREFIX",
     "VALID_MACHINE_SHAPES",
     "WS_CLOSE_POLICY_VIOLATION",
-    "REAUTH_MIN_DAYS",
-    "REAUTH_MAX_DAYS",
     "REDIS_KEY_SUFFIX",
-    "SESSION_REDIS_KEY_PREFIX",
     "QUOTA_REDIS_KEY_PREFIX",
-    "SESSION_REDIS_TTL_SECONDS",
     "QUOTA_REDIS_TTL_SECONDS",
     "DEPLOYMENT_REDIS_TTL_SECONDS",
     "DEPLOYMENT_REDIS_KEY_PREFIX",
@@ -231,8 +212,6 @@ __all__ = [
     "NotebookGenerator",
     "HuggingFaceService",
     "_lines_with_newlines",
-    "KaggleSessionError",
-    "KaggleSessionManager",
     "KaggleService",
     "WebSocketManager",
     "Orchestrator",

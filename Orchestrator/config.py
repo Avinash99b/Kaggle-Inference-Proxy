@@ -44,7 +44,6 @@ configure_logging(os.environ.get("LOG_LEVEL", "INFO"))
 ###############################################################################
 
 CONFIG_ENV_VAR = "ORCHESTRATOR_CONFIG"
-SESSIONS_ENV_VAR = "KAGGLE_SESSIONS_JSON"
 STATE_FILE = "orchestrator_state.json"
 KERNELS_WORKDIR = "/tmp/orchestrator_kernels"
 
@@ -58,9 +57,6 @@ VALID_MACHINE_SHAPES = {
 }
 
 WS_CLOSE_POLICY_VIOLATION = 1008
-
-REAUTH_MIN_DAYS = 2.0
-REAUTH_MAX_DAYS = 5.0
 
 DEFAULT_ROTATION_THRESHOLD_MINUTES = 45.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 300.0
@@ -109,6 +105,19 @@ VALID_WORKLOAD_TYPES = {
 # Anything NOT in this set is considered active (creating/created/running/idle/
 # unknown transitional states).
 TERMINAL_DEPLOYMENT_STATUSES = frozenset({"stopped", "completed", "complete", "error"})
+
+# Persistent auto-restart eligibility is defined in terms of this vocabulary: a
+# *persistent* deployment is eligible for watchdog auto-restart exactly when
+# ``is_terminal_deployment_status(status)`` is true AND ``user_stopped`` is
+# false. Because ``is_terminal_deployment_status`` is ``not
+# is_active_deployment_status``, the eligible set is every non-active status —
+# the four named terminal statuses above ("stopped", "completed", "complete",
+# "error") plus every cancel-family status (CANCEL_REQUESTED /
+# CANCEL_ACKNOWLEDGED / ...), which is terminal for capacity. Unknown statuses
+# are NOT eligible (they still look active). The only exclusions are an explicit
+# user Stop (``user_stopped``) and a deleted record. See
+# ``worker_pool.PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES`` for the explicit
+# constant and ``Orchestrator._should_auto_restart`` for the enforcement.
 
 # Default number of concurrent active deployments allowed per Kaggle account.
 # 1 preserves the historical single-deployment-per-account behavior.
@@ -213,9 +222,7 @@ VALID_ROTATION_STRATEGIES = {
 }
 
 REDIS_KEY_SUFFIX = os.environ.get("REDIS_KEY_SUFFIX", "llama-cpp")
-SESSION_REDIS_KEY_PREFIX = f"kaggle-session-{REDIS_KEY_SUFFIX}"
 QUOTA_REDIS_KEY_PREFIX = f"kaggle-quota-{REDIS_KEY_SUFFIX}"
-SESSION_REDIS_TTL_SECONDS = 7 * 24 * 3600
 QUOTA_REDIS_TTL_SECONDS = 7 * 24 * 3600
 DEPLOYMENT_REDIS_TTL_SECONDS = 7 * 24 * 3600
 DEPLOYMENT_REDIS_KEY_PREFIX = f"orchestrator-deployment-{REDIS_KEY_SUFFIX}"
@@ -414,6 +421,13 @@ class DeploymentState:
     # (e.g. a rotation replacement that has not been handed over yet). The
     # auto-restart watchdog never touches a rotation-managed record.
     rotation_managed: bool = False
+    # True for a record reconstructed from Kaggle alone: its local state was
+    # lost/purged while the notebook still exists on Kaggle, so there is NO
+    # workload spec to redeploy. Such a record keeps its real notebook identity
+    # but is surfaced explicitly as recovered (and is never silently presented
+    # as a normal, restartable deployment). ``model_repo``/``model_file`` stay
+    # empty rather than being filled with the legacy "unknown" placeholder.
+    recovered_from_kaggle: bool = False
 
     def __init__(
         self,
@@ -460,6 +474,7 @@ class DeploymentState:
         auto_restart_failures: int = 0,
         auto_restart_last_error: Optional[str] = None,
         rotation_managed: bool = False,
+        recovered_from_kaggle: bool = False,
         account_id: Optional[str] = None,
         **kwargs: Any,
     ):
@@ -513,6 +528,7 @@ class DeploymentState:
         self.auto_restart_failures = int(auto_restart_failures or 0)
         self.auto_restart_last_error = auto_restart_last_error
         self.rotation_managed = bool(rotation_managed)
+        self.recovered_from_kaggle = bool(recovered_from_kaggle)
 
     @property
     def account_id(self) -> str:
@@ -543,10 +559,6 @@ class AccountState:
     # Orchestrator from the deployments registry; persisted for convenience and
     # used to derive active_deployment_id compatibility.
     active_deployment_ids: List[str] = field(default_factory=list)
-    session_status: str = "unknown"  # "ok" | "SESSION_EXPIRED" | "unknown"
-    session_last_verified: Optional[str] = None
-    session_next_reauth_after: Optional[str] = None
-    session_last_auth_failure: Optional[str] = None
     enabled: bool = True
 
     def __init__(
@@ -560,10 +572,6 @@ class AccountState:
         last_quota_update: float = 0,
         deployment: Optional[DeploymentState] = None,
         active_deployment_ids: Optional[List[str]] = None,
-        session_status: str = "unknown",
-        session_last_verified: Optional[str] = None,
-        session_next_reauth_after: Optional[str] = None,
-        session_last_auth_failure: Optional[str] = None,
         enabled: bool = True,
         account_id: Optional[str] = None,
         kaggle_username: Optional[str] = None,
@@ -586,10 +594,6 @@ class AccountState:
             ):
                 ids.append(deployment.deployment_id)
         self.active_deployment_ids = ids
-        self.session_status = session_status
-        self.session_last_verified = session_last_verified
-        self.session_next_reauth_after = session_next_reauth_after
-        self.session_last_auth_failure = session_last_auth_failure
         self.enabled = enabled
 
     @property

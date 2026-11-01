@@ -173,9 +173,9 @@ async def list_accounts():
 
 
 async def refresh_all_accounts():
-    """Refresh quotas and sessions for all accounts."""
+    """Refresh quotas for all accounts."""
     orch = get_orchestrator()
-    results_map = await orch.refresh_quotas(manual_refresh=True)
+    results_map = await orch.refresh_quotas()
     orch.state.save(orch.accounts, orch.deployments)
     succeeded = [acc for acc, ok in results_map.items() if ok]
     failed = [acc for acc, ok in results_map.items() if not ok]
@@ -188,25 +188,19 @@ async def refresh_all_accounts():
 
 
 async def refresh_account(account_id: str):
-    """Refresh quota and session for a single account from live API / Redis."""
+    """Refresh quota for a single account from live API / Redis."""
     orch = get_orchestrator()
     if account_id not in orch.accounts:
         raise HTTPException(status_code=404, detail="Account not found")
 
     account = orch.accounts[account_id]
-    total, used, remaining, refresh_time = await orch.kaggle.refresh_quota(account, manual_refresh=True)
+    total, used, remaining, refresh_time = await orch.kaggle.refresh_quota(account)
 
     account.gpu_quota_total_seconds = total
     account.gpu_quota_used_seconds = used
     account.gpu_quota_remaining_seconds = remaining
     account.gpu_quota_refresh_time = refresh_time
     account.last_quota_update = time.time()
-
-    snapshot = orch.sessions.get_status_snapshot(account.username)
-    account.session_status = snapshot.get("status", account.session_status)
-    account.session_last_verified = snapshot.get("last_verified", account.session_last_verified)
-    account.session_next_reauth_after = snapshot.get("next_reauth_after", account.session_next_reauth_after)
-    account.session_last_auth_failure = snapshot.get("last_auth_failure", account.session_last_auth_failure)
 
     logger.info(f"Updated quota for {account.username}: {remaining}s remaining")
 
@@ -308,12 +302,13 @@ def _deployment_list_dict(d: Any) -> Dict[str, Any]:
     prefill; ``workload_spec`` (entire notebook/source) is intentionally
     excluded and fetched lazily from the detail endpoint.
     """
+    meta = _honest_deployment_metadata(d)
     return {
         "deployment_id": d.deployment_id,
         "account_id": d.account_id,
-        "model_name": d.model_name,
-        "model_repo": d.model_repo,
-        "model_file": d.model_file,
+        "model_name": meta["model_name"],
+        "model_repo": meta["model_repo"],
+        "model_file": meta["model_file"],
         "mmproj_file": d.mmproj_file,
         "notebook_id": d.notebook_id,
         "notebook_url": d.notebook_url,
@@ -336,6 +331,9 @@ def _deployment_list_dict(d: Any) -> Dict[str, Any]:
         "rotation_strategy": getattr(d, "rotation_strategy", "drain"),
         "rotation_threshold_minutes": getattr(d, "rotation_threshold_minutes", 45.0),
         "last_rotation_result": getattr(d, "last_rotation_result", None),
+        # Explicit signal that this record was reconstructed from Kaggle alone
+        # (no workload spec); the UI renders it instead of "unknown / unknown".
+        "recovered_from_kaggle": meta["recovered_from_kaggle"],
         # Persistent auto-restart state (never-stay-down watchdog).
         "user_stopped": getattr(d, "user_stopped", False),
         "auto_restart_count": getattr(d, "auto_restart_count", 0),
@@ -343,6 +341,49 @@ def _deployment_list_dict(d: Any) -> Dict[str, Any]:
         "auto_restart_next_at": getattr(d, "auto_restart_next_at", None),
         "auto_restart_failures": getattr(d, "auto_restart_failures", 0),
         "auto_restart_last_error": getattr(d, "auto_restart_last_error", None),
+    }
+
+
+def _honest_deployment_metadata(d: Any) -> Dict[str, Any]:
+    """Normalize a deployment's identity so the API/UI never renders the legacy
+    ``unknown`` placeholder, and surface the explicit recovered signal.
+
+    A record reconstructed from Kaggle alone carries no workload spec. Rather
+    than fabricating ``model_name/model_repo/model_file = "unknown"`` it is
+    flagged ``recovered_from_kaggle`` with empty repo/file and a display name
+    derived from the deployment id. Legacy records already persisted with
+    ``"unknown"`` metadata are normalized here too, so no data migration is
+    required. Genuinely missing upstream data stays explicit (empty + flag)
+    instead of being silently presented as a normal deployment.
+    """
+
+    def _clean(value: Any) -> str:
+        text = (value or "").strip()
+        return "" if text.lower() == "unknown" else text
+
+    model_name = _clean(getattr(d, "model_name", ""))
+    model_repo = _clean(getattr(d, "model_repo", ""))
+    model_file = _clean(getattr(d, "model_file", ""))
+    workload_type = getattr(d, "workload_type", "model") or "model"
+    workload_spec = getattr(d, "workload_spec", None)
+    recovered = bool(getattr(d, "recovered_from_kaggle", False))
+    if (
+        not recovered
+        and workload_type == "model"
+        and not model_repo
+        and not model_file
+        and not workload_spec
+    ):
+        # A model deployment with no repo/file spec cannot be redeployed; treat
+        # it as recovered/missing-metadata rather than as a normal deployment.
+        recovered = True
+    if recovered and not model_name:
+        model_name = getattr(d, "deployment_id", "") or ""
+    return {
+        "model_name": model_name,
+        "model_repo": model_repo,
+        "model_file": model_file,
+        "recovered_from_kaggle": recovered,
     }
 
 
@@ -856,10 +897,6 @@ async def health():
         1 for d in orch.deployments.values()
         if d.notebook_status == "idle"
     )
-    sessions_expired = sum(
-        1 for a in orch.accounts.values()
-        if a.session_status == "SESSION_EXPIRED"
-    )
 
     return {
         "status": "ok",
@@ -867,7 +904,6 @@ async def health():
         "deployments_running": deployments_running,
         "deployments_idle": deployments_idle,
         "total_deployments": len(orch.deployments),
-        "sessions_expired": sessions_expired,
     }
 
 
@@ -888,7 +924,6 @@ async def dashboard_json():
             "total_deployments": len(orch.deployments),
             "running_deployments": sum(1 for d in orch.deployments.values() if d.notebook_status == "running"),
             "idle_deployments": sum(1 for d in orch.deployments.values() if d.notebook_status == "idle"),
-            "sessions_expired": sum(1 for a in orch.accounts.values() if a.session_status == "SESSION_EXPIRED"),
         }
     }
 

@@ -39,8 +39,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DASHBOARD_PATH=/app/dashboard/dist/public \
-    ORCHESTRATOR_CONFIG_PATH=/app/orchestrator_config.json \
-    KAGGLE_SESSIONS_PATH=/app/kaggle_sessions.json
+    ORCHESTRATOR_CONFIG_PATH=/app/orchestrator_config.json
 
 WORKDIR /app
 

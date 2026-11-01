@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import logging
 import sys
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 # Alias in sys.modules for dual-import compatibility
 if __name__ == "rotation":
@@ -30,6 +30,8 @@ try:
         ROTATION_STRATEGY_DRAIN,
         ROTATION_STRATEGY_STOP_THEN_START,
         WORKLOAD_TYPE_MODEL,
+        WORKLOAD_TYPE_SCRIPT,
+        WORKLOAD_TYPE_NOTEBOOK,
         is_active_deployment_status,
         is_terminal_deployment_status,
     )
@@ -43,6 +45,8 @@ except (ImportError, ValueError):
         ROTATION_STRATEGY_DRAIN,
         ROTATION_STRATEGY_STOP_THEN_START,
         WORKLOAD_TYPE_MODEL,
+        WORKLOAD_TYPE_SCRIPT,
+        WORKLOAD_TYPE_NOTEBOOK,
         is_active_deployment_status,
         is_terminal_deployment_status,
     )
@@ -51,6 +55,38 @@ logger = logging.getLogger(__name__)
 
 MAX_ROTATION_ATTEMPTS = 3
 PROVISIONING_TIMEOUT_SECONDS = 900.0  # 15 minutes
+
+
+def workload_is_rebuildable(deployment: Any) -> bool:
+    """Whether ``deployment`` has enough source material to rebuild its notebook.
+
+    This is a deliberately small, pure duplicate of
+    ``Orchestrator.worker_pool.Orchestrator._can_rebuild_notebook`` (importing
+    worker_pool here would be a circular import). A rotation replacement is
+    *cloned from its parent* — same model repo/file or workload spec — so a
+    parent that cannot be rebuilt can only ever produce a replacement that the
+    auto-restart watchdog must abandon once it reaches a terminal state. The
+    rotation coordinator uses this to refuse to rotate/promote such a parent.
+    """
+    workload_type = getattr(deployment, "workload_type", WORKLOAD_TYPE_MODEL) or WORKLOAD_TYPE_MODEL
+    if workload_type == WORKLOAD_TYPE_MODEL:
+        repo = (getattr(deployment, "model_repo", "") or "").strip()
+        model_file = (getattr(deployment, "model_file", "") or "").strip()
+        return bool(repo and model_file and repo != "unknown" and model_file != "unknown")
+    spec = getattr(deployment, "workload_spec", None)
+    if not isinstance(spec, dict):
+        return False
+    if workload_type == WORKLOAD_TYPE_SCRIPT:
+        return bool(spec.get("script_source") or spec.get("script"))
+    if workload_type == WORKLOAD_TYPE_NOTEBOOK:
+        return bool(spec.get("notebook_json") or spec.get("notebook"))
+    return False
+
+
+def _rotation_rebuild_checker(orchestrator: Any) -> Callable[[Any], bool]:
+    """Prefer the orchestrator's rebuildability notion, fall back to the pure copy."""
+    checker = getattr(orchestrator, "_can_rebuild_notebook", None)
+    return checker if callable(checker) else workload_is_rebuildable
 
 
 class SessionLifetimeCalculator:
@@ -92,9 +128,19 @@ class SessionLifetimeCalculator:
         account: Optional[AccountState] = None,
         now: Optional[float] = None,
         session_limit_hours: float = 11.0,
+        can_rebuild: Optional[Callable[[Any], bool]] = None,
     ) -> bool:
         """
         Determines whether a persistent deployment should initiate session rotation.
+
+        ``can_rebuild`` is the caller's rebuildability predicate (normally the
+        orchestrator's ``_can_rebuild_notebook``). When provided, an
+        unrebuildable parent is never rotated: its replacement is cloned from it
+        and would be a canonical persistent record the auto-restart watchdog has
+        to abandon. The rotation coordinator always supplies this predicate;
+        callers that omit it (e.g. pure lifetime calculations) get the lifetime
+        answer only. Pass ``can_rebuild=lambda _d: True`` to test lifetime
+        eligibility alone, or ``workload_is_rebuildable`` for the pure check.
         """
         if not getattr(deployment, "is_persistent", False):
             return False
@@ -123,7 +169,22 @@ class SessionLifetimeCalculator:
         threshold_mins = deployment.rotation_threshold_minutes or DEFAULT_ROTATION_THRESHOLD_MINUTES
         threshold_seconds = threshold_mins * 60.0
 
-        return remaining <= threshold_seconds
+        if remaining > threshold_seconds:
+            return False
+
+        # The session is due for rotation — but never rotate a parent that has no
+        # workload definition to clone. Doing so would create a canonical
+        # persistent record the watchdog could never respawn.
+        if can_rebuild is not None and not can_rebuild(deployment):
+            logger.warning(
+                f"[PERSISTENT_ROTATION] Rotation is due for deployment "
+                f"{deployment.deployment_id} but its workload definition is "
+                f"missing (unrebuildable); skipping rotation so no canonical "
+                f"record is created that the watchdog cannot respawn."
+            )
+            return False
+
+        return True
 
 
 class SessionRotationCoordinator:
@@ -142,10 +203,10 @@ class SessionRotationCoordinator:
         if deployment_id in self._local_locks:
             return False
 
-        if orchestrator.sessions.redis and orchestrator.sessions.redis.available:
+        if orchestrator.redis and orchestrator.redis.available:
             try:
                 lock_key = f"lock:rotation:{deployment_id}"
-                client = orchestrator.sessions.redis._connect()
+                client = orchestrator.redis._connect()
                 if client is not None:
                     acquired = client.set(lock_key, str(time.time()), nx=True, ex=ROTATION_LOCK_TTL_SECONDS)
                     if not acquired:
@@ -159,10 +220,10 @@ class SessionRotationCoordinator:
     def _release_rotation_lock(self, deployment_id: str, orchestrator: Any) -> None:
         """Releases the rotation lock."""
         self._local_locks.discard(deployment_id)
-        if orchestrator.sessions.redis and orchestrator.sessions.redis.available:
+        if orchestrator.redis and orchestrator.redis.available:
             try:
                 lock_key = f"lock:rotation:{deployment_id}"
-                orchestrator.sessions.redis.delete(lock_key)
+                orchestrator.redis.delete(lock_key)
             except Exception as e:
                 logger.warning(f"Failed to delete Redis rotation lock for {deployment_id}: {e}")
 
@@ -237,12 +298,16 @@ class SessionRotationCoordinator:
                 account = orchestrator.accounts.get(deployment.account_id)
                 status = getattr(deployment, "rotation_status", "none")
 
-                # Phase 1: Trigger Rotation when threshold reached
+                # Phase 1: Trigger Rotation when threshold reached. The
+                # orchestrator's rebuildability notion is threaded through so a
+                # parent that can never be rebuilt (and would therefore produce a
+                # canonical record the watchdog must abandon) is never rotated.
                 if status in ("none", "active") and SessionLifetimeCalculator.is_rotation_due(
                     deployment=deployment,
                     account=account,
                     now=now,
                     session_limit_hours=session_limit_hours,
+                    can_rebuild=_rotation_rebuild_checker(orchestrator),
                 ):
                     if self._acquire_rotation_lock(deployment.deployment_id, orchestrator):
                         await self._start_rotation(deployment, orchestrator)
@@ -263,6 +328,21 @@ class SessionRotationCoordinator:
     async def _start_rotation(self, deployment: DeploymentState, orchestrator: Any) -> None:
         """Initiates a new rotation cycle for the given deployment."""
         deployment_id = deployment.deployment_id
+
+        # Defensive guard: never promote an unrebuildable parent into a canonical
+        # persistent record. ``is_rotation_due`` already refuses this in the
+        # normal path; this covers any direct caller and releases the lock
+        # acquired before we were entered.
+        if not _rotation_rebuild_checker(orchestrator)(deployment):
+            logger.warning(
+                f"[PERSISTENT_ROTATION] Refusing to start rotation for "
+                f"{deployment_id}: its workload definition is missing "
+                f"(unrebuildable), so the promoted clone could never be "
+                f"respawned by the watchdog."
+            )
+            self._release_rotation_lock(deployment_id, orchestrator)
+            return
+
         deployment.rotation_status = "triggered"
         deployment.rotation_started_at = time.time()
         deployment.rotation_attempt += 1

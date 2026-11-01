@@ -8,6 +8,12 @@ keep running. Any terminal state it reaches — stopped, completed, cancelled,
 errored, or anything else — is repaired by re-pushing the SAME kernel in place
 (same deployment id / worker id / account).
 
+The eligible terminal-status set is explicit (not implicit): a persistent
+deployment is eligible exactly when ``is_terminal_deployment_status(status)`` is
+true — "stopped", "completed", "complete", "error" and every cancel-family
+status — and ``user_stopped`` is false. See
+``PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES``.
+
 The only two exceptions are:
 
 1. the user stopped it from the orchestrator UI (``user_stopped`` latch), and
@@ -15,7 +21,10 @@ The only two exceptions are:
    left to restart).
 
 Rotation-managed sessions are handled by the rotation coordinator, never by the
-watchdog, so the two can never race into duplicate sessions.
+watchdog, so the two can never race into duplicate sessions. Rotation itself
+refuses to rotate/promote a parent that has no rebuildable workload definition,
+because its replacement would be a canonical persistent record the watchdog must
+abandon.
 """
 
 import asyncio
@@ -46,11 +55,16 @@ from Orchestrator.config import (
     DeploymentState,
     NOTEBOOK_SLUG_PREFIX,
     OrchestratorConfig,
+    TERMINAL_DEPLOYMENT_STATUSES,
+    is_terminal_deployment_status,
 )
+from Orchestrator.rotation import SessionLifetimeCalculator, workload_is_rebuildable
 from Orchestrator.state import StateManager
 from Orchestrator.worker_pool import (
-    Orchestrator,
+    PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES,
     PERSISTENT_RESTART_HEALTHY_WINDOW_SECONDS,
+    PERSISTENT_RESTART_UNREBUILDABLE_REASON,
+    Orchestrator,
 )
 
 
@@ -152,6 +166,23 @@ class TestPersistentAlwaysRestarted(_BaseAutoRestartTest):
         for i in range(len(statuses)):
             self.assertEqual(self.orch.deployments[f"dep-{i}"].notebook_status, "created")
 
+    def test_completed_and_complete_are_respawned(self):
+        """Regression: a persistent deployment that reaches ``completed`` (or the
+        raw Kaggle ``complete``) must be brought back in place — this is exactly
+        the production failure where a rotation-promoted replacement sat at
+        ``completed`` and was never respawned."""
+        self._account()
+        a = self._deployment("dep-completed", status="completed", is_persistent=True)
+        b = self._deployment("dep-complete", status="complete", is_persistent=True)
+
+        self._run_watchdog()
+
+        self.assertEqual(self.orch.kaggle.upload_notebook.await_count, 2)
+        self.assertEqual(a.notebook_status, "created")
+        self.assertEqual(b.notebook_status, "created")
+        self.assertEqual(a.auto_restart_count, 1)
+        self.assertEqual(b.auto_restart_count, 1)
+
     def test_unrecognised_status_is_left_alone(self):
         """A brand-new/unknown Kaggle state is *not* assumed dead.
 
@@ -220,6 +251,18 @@ class TestUserStopSuppressesRestart(_BaseAutoRestartTest):
         self._run_watchdog()
         self.orch.kaggle.upload_notebook.assert_not_awaited()
         self.assertEqual(dep.notebook_status, "stopped")
+
+    def test_user_stopped_completed_is_never_respawned(self):
+        self._account()
+        dep = self._deployment(
+            "dep-usc", status="completed", is_persistent=True, user_stopped=True
+        )
+        self._run_watchdog()
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+        # A user stop is honoured silently: no operator warning/reason is
+        # manufactured for it.
+        self.assertIsNone(dep.auto_restart_last_error)
+        self.assertIsNone(dep.auto_restart_next_at)
 
     def test_stop_deployment_latches_user_intent_and_does_not_restart(self):
         acc = self._account()
@@ -355,6 +398,196 @@ class TestRotationManagedNotRestarted(_BaseAutoRestartTest):
         self.orch.kaggle.upload_notebook.assert_awaited_once()
         self.assertEqual(dep.notebook_status, "created")
 
+    def test_rotation_promoted_replacement_respawned_after_parent_retires(self):
+        """Model the exact production sequence for dep-...-256d65.
+
+        Parent persistent + rebuildable -> replacement created with
+        ``rotation_managed=True`` -> healthy handover clears the flag -> parent
+        retires (``rotation_status="completed"`` + ``rotation_target_id`` set) ->
+        the promoted replacement reaches ``completed`` -> the watchdog respawns
+        it in place. While the parent is still draining, the watchdog must stay
+        out of rotation's way.
+        """
+        self._account()
+        parent = self._deployment(
+            "dep-parent", status="stopped", is_persistent=True,
+            rotation_status="draining", rotation_target_id="dep-repl",
+        )
+        repl = self._deployment(
+            "dep-repl", status="completed", is_persistent=True, rotation_managed=False,
+        )
+
+        # Handover done, old session still draining: rotation still owns the
+        # replacement, so the watchdog must not touch it yet.
+        self._run_watchdog()
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+
+        # Parent retires: rotation is over and the promoted replacement is the
+        # canonical live session (this is where it sat unhandled in production).
+        parent.rotation_status = "completed"
+        self._run_watchdog()
+
+        self.orch.kaggle.upload_notebook.assert_awaited_once()
+        pushed_dep = self.orch.kaggle.upload_notebook.await_args.args[2]
+        self.assertIs(pushed_dep, repl)
+        self.assertEqual(repl.notebook_status, "created")
+        self.assertEqual(repl.deployment_id, "dep-repl")
+        self.assertEqual(repl.auto_restart_count, 1)
+
+
+# --------------------------------------------------------------------------- #
+# 4b. Unrebuildable persistent terminal records are never dropped silently.
+# --------------------------------------------------------------------------- #
+
+class TestUnrebuildablePersistentNotSilentlyDropped(_BaseAutoRestartTest):
+    def _unrebuildable(self, dep_id="dep-unknown", status="completed"):
+        # A record recovered from Kaggle alone, or a rotation promotion cloned
+        # from placeholder metadata: no real workload definition.
+        return self._deployment(
+            dep_id, status=status, is_persistent=True,
+            model_repo="unknown", model_file="unknown",
+        )
+
+    def test_reason_recorded_and_warning_emitted(self):
+        self._account()
+        dep = self._unrebuildable()
+
+        with self.assertLogs("Orchestrator.worker_pool", level="WARNING") as cm:
+            self._run_watchdog()
+
+        # No restart is attempted (there is nothing to rebuild)...
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+        # ...but it is NOT silent: the operator sees an explicit reason.
+        self.assertEqual(dep.auto_restart_last_error, PERSISTENT_RESTART_UNREBUILDABLE_REASON)
+        self.assertIn("cannot auto-restart", dep.auto_restart_last_error)
+        self.assertIsNotNone(dep.auto_restart_next_at)
+        self.assertGreater(dep.auto_restart_next_at, time.time())
+        # No attempt -> no failure streak, no success count.
+        self.assertEqual(dep.auto_restart_failures, 0)
+        self.assertEqual(dep.auto_restart_count, 0)
+        self.assertTrue(any(dep.deployment_id in msg for msg in cm.output))
+        self.assertTrue(any("cannot auto-restart" in msg for msg in cm.output))
+
+    def test_warning_is_throttled_not_every_cycle(self):
+        self._account()
+        dep = self._unrebuildable("dep-unknown-throttle")
+
+        self._run_watchdog()  # first pass records the reason
+        first_next_at = dep.auto_restart_next_at
+        self.assertIsNotNone(first_next_at)
+
+        # A second immediate pass is inside the backoff window: no new attempt
+        # AND no repeated warning (no tight spin).
+        with self.assertNoLogs("Orchestrator.worker_pool", level="WARNING"):
+            self._run_watchdog()
+
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+        self.assertEqual(dep.auto_restart_next_at, first_next_at)
+        self.assertEqual(dep.auto_restart_last_error, PERSISTENT_RESTART_UNREBUILDABLE_REASON)
+
+    def test_does_not_bump_failure_streak(self):
+        self._account()
+        dep = self._unrebuildable("dep-unknown-streak")
+        # A genuinely crash-looping record may already carry a streak; the
+        # unrebuildable path must not advance it (nothing was attempted).
+        dep.auto_restart_failures = 2
+
+        self._run_watchdog()
+
+        self.assertEqual(dep.auto_restart_failures, 2)
+        self.assertEqual(dep.auto_restart_count, 0)
+
+    def test_user_stopped_unrebuildable_is_silent(self):
+        self._account()
+        dep = self._unrebuildable("dep-unknown-stopped")
+        dep.user_stopped = True
+
+        with self.assertNoLogs("Orchestrator.worker_pool", level="WARNING"):
+            self._run_watchdog()
+
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+        self.assertIsNone(dep.auto_restart_last_error)
+
+
+# --------------------------------------------------------------------------- #
+# 4c. Rotation never promotes an unrebuildable parent into a canonical record.
+# --------------------------------------------------------------------------- #
+
+class TestRotationRefusesUnrebuildableParent(_BaseAutoRestartTest):
+    def test_is_rotation_due_false_for_unrebuildable_parent(self):
+        now = time.time()
+        dep = self._deployment(
+            "dep-unreb", status="running", is_persistent=True,
+            model_repo="unknown", model_file="unknown",
+            started_at=now - (11 * 3600 - 1200),  # 20 min remaining (< 45m threshold)
+            created_at=now - (11 * 3600 - 1200),
+            rotation_threshold_minutes=45.0,
+        )
+        self.assertFalse(workload_is_rebuildable(dep))
+        with self.assertLogs("Orchestrator.rotation", level="WARNING") as cm:
+            due = SessionLifetimeCalculator.is_rotation_due(
+                dep, None, now=now, session_limit_hours=11.0,
+                can_rebuild=workload_is_rebuildable,
+            )
+        self.assertFalse(due)
+        self.assertTrue(any("skipping rotation" in msg for msg in cm.output))
+
+    def test_evaluate_does_not_trigger_rotation_for_unrebuildable_parent(self):
+        self._account()
+        now = time.time()
+        dep = self._deployment(
+            "dep-unreb2", status="running", is_persistent=True,
+            model_repo="unknown", model_file="unknown",
+            started_at=now - (11 * 3600 - 1200),
+            created_at=now - (11 * 3600 - 1200),
+            rotation_threshold_minutes=45.0,
+        )
+
+        with self.assertLogs("Orchestrator.rotation", level="WARNING"):
+            asyncio.run(self.orch.rotation_coordinator.evaluate_deployments(self.orch))
+
+        self.assertEqual(dep.rotation_status, "none")
+        self.assertIsNone(dep.rotation_target_id)
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+
+    def test_start_rotation_refuses_unrebuildable_parent(self):
+        self._account()
+        dep = self._deployment(
+            "dep-unreb3", status="running", is_persistent=True,
+            model_repo="unknown", model_file="unknown",
+        )
+
+        with self.assertLogs("Orchestrator.rotation", level="WARNING") as cm:
+            asyncio.run(self.orch.rotation_coordinator._start_rotation(dep, self.orch))
+
+        self.assertEqual(dep.rotation_status, "none")
+        self.assertIsNone(dep.rotation_target_id)
+        self.orch.kaggle.upload_notebook.assert_not_awaited()
+        self.assertTrue(any("Refusing to start rotation" in msg for msg in cm.output))
+
+    def test_evaluate_still_rotates_a_rebuildable_parent(self):
+        """Guard the guard: a real (rebuildable) parent still rotates."""
+        acc = self._account("acc-1")
+        self.orch.accounts["acc-2"] = AccountState(
+            username="acc-2", kaggle_api_token="KGAT_tok2",
+            gpu_quota_remaining_seconds=100000,
+        )
+        now = time.time()
+        dep = self._deployment(
+            "dep-real", status="running", is_persistent=True,
+            model_repo="r/r", model_file="m.gguf",
+            started_at=now - (11 * 3600 - 1200),
+            created_at=now - (11 * 3600 - 1200),
+            rotation_threshold_minutes=45.0,
+        )
+
+        asyncio.run(self.orch.rotation_coordinator.evaluate_deployments(self.orch))
+
+        # The rebuildable parent was accepted by the rotation path (a replacement
+        # was provisioned / validation started), NOT refused.
+        self.assertIn(dep.rotation_status, ("validating", "triggered", "provisioning"))
+        self.assertIsNotNone(dep.rotation_target_id)
+
 
 # --------------------------------------------------------------------------- #
 # 5. Throttling / backoff.
@@ -405,6 +638,21 @@ class TestRestartBackoff(_BaseAutoRestartTest):
         # Immediately terminal again -> throttled by the backoff window.
         dep.notebook_status = "stopped"
         self._run_watchdog()
+        self.assertEqual(dep.auto_restart_count, 1)
+
+    def test_completed_within_backoff_window_is_not_repushed(self):
+        """A terminal state reached again inside the backoff window is throttled:
+        no second push for the same window."""
+        self._account()
+        dep = self._deployment("dep-window", status="completed", is_persistent=True)
+        self._run_watchdog()
+        self.assertEqual(self.orch.kaggle.upload_notebook.await_count, 1)
+        self.assertGreater(dep.auto_restart_next_at, time.time())
+
+        # The workload completes again immediately; the window still holds.
+        dep.notebook_status = "completed"
+        self._run_watchdog()
+        self.assertEqual(self.orch.kaggle.upload_notebook.await_count, 1)
         self.assertEqual(dep.auto_restart_count, 1)
 
     def test_crash_loop_escalates_backoff_even_when_upload_succeeds(self):
@@ -745,6 +993,39 @@ class TestWatchdogWiring(_BaseAutoRestartTest):
         self.assertEqual(loaded.auto_restart_next_at, 222.0)
         self.assertEqual(loaded.auto_restart_failures, 2)
         self.assertEqual(loaded.auto_restart_last_error, "boom")
+
+
+class TestEligibleTerminalStatusesDocumented(unittest.TestCase):
+    """The eligible terminal-status set is explicit and documented, not implicit."""
+
+    def test_eligible_constant_contains_the_terminal_vocabulary(self):
+        for status in ("stopped", "completed", "complete", "error"):
+            self.assertIn(status, PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES)
+        self.assertIn("completed", PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES)
+        self.assertEqual(
+            set(PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES),
+            set(TERMINAL_DEPLOYMENT_STATUSES),
+        )
+
+    def test_cancel_family_is_eligible_via_the_predicate(self):
+        # The constant mirrors the *named* terminal vocabulary; the cancel family
+        # is eligible through the same predicate the watchdog uses.
+        for status in ("CANCEL_REQUESTED", "CANCEL_ACKNOWLEDGED", "cancelled"):
+            self.assertTrue(is_terminal_deployment_status(status))
+        self.assertTrue(is_terminal_deployment_status("completed"))
+
+    def test_unknown_status_is_not_eligible(self):
+        self.assertFalse(is_terminal_deployment_status("some_new_kaggle_state"))
+        self.assertNotIn("some_new_kaggle_state", PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES)
+
+    def test_worker_pool_documents_the_eligibility_contract(self):
+        path = os.path.join(
+            os.path.dirname(__file__), "..", "Orchestrator", "worker_pool.py",
+        )
+        with open(path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("PERSISTENT_AUTO_RESTART_ELIGIBLE_STATUSES", src)
+        self.assertIn("and not user_stopped", src)
 
 
 class TestDashboardSurface(unittest.TestCase):

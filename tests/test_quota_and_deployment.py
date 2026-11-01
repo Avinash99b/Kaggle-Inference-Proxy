@@ -1,19 +1,15 @@
 """
-tests/test_kaggle_session_recovery.py
+tests/test_quota_and_deployment.py
 ================================================================================
-Regression test suite for Kaggle session management and Redis quota handling:
-1. Quota is read from Redis snapshot (purely informational).
-2. Quota falls back to defaults without network errors when Redis is absent.
-3. Stale session is dynamically recovered from Redis.
-4. Stale session is dynamically recovered from fallback file.
-5. Session state transitions (_mark_expired, _mark_verified).
-6. refresh_account loads from Redis and never raises 502.
-7. refresh_all_accounts updates accounts and broadcasts.
-8. create_deployment succeeds even with zero or insufficient quota.
-9. _failover_idle_deployment does not exclude accounts with 0 quota.
-10. scale_deployments does not filter out accounts with 0 quota.
-11. The Redis accounts_seeded monitor was removed with the deleted seeders.
-12. KaggleSessionManager contains no Playwright or browser objects.
+Regression tests for Redis quota handling and non-blocking deployment behavior:
+1. Quota is read from a Redis snapshot (purely informational).
+2. Quota falls back to account values without network errors when Redis is absent.
+3. refresh_account loads from Redis and never raises 502.
+4. refresh_all_accounts updates accounts and broadcasts.
+5. create_deployment succeeds even with zero or insufficient quota.
+6. _failover_idle_deployment does not exclude accounts with 0 quota.
+7. scale_deployments does not filter out accounts with 0 quota.
+8. The Redis accounts_seeded monitor was removed with the deleted seeders.
 """
 
 import asyncio
@@ -21,7 +17,6 @@ import base64
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -59,13 +54,10 @@ os.environ.setdefault("ORCHESTRATOR_CONFIG", base64.b64encode(json.dumps({
     ]
 }).encode("utf-8")).decode("utf-8"))
 
-from fastapi import HTTPException
 from Orchestrator.orchestrator import (
     AccountState,
     DeploymentState,
     KaggleService,
-    KaggleSessionError,
-    KaggleSessionManager,
     Orchestrator,
     refresh_account,
     refresh_all_accounts,
@@ -75,8 +67,8 @@ from Orchestrator.orchestrator import (
 )
 
 
-class TestKaggleSessionRecovery(unittest.TestCase):
-    """Test suite covering session loading, Redis quota snapshots, and non-blocking quota behavior."""
+class TestQuotaAndDeployment(unittest.TestCase):
+    """Quota snapshots are informational and never gate deployment."""
 
     def setUp(self):
         set_orchestrator(orch)
@@ -84,7 +76,15 @@ class TestKaggleSessionRecovery(unittest.TestCase):
         orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
         if orch.config is not None:
             orch.config.llama_server_binary_sha256 = "a" * 64
-        self.mgr = KaggleSessionManager()
+        # Isolate from registry/quota state left behind by other tests in this
+        # process: the account capacity check reads orch.deployments, so a
+        # deployment created by an earlier test would otherwise make an account
+        # look full and silently skip scaling/failover.
+        orch.accounts = {}
+        orch.deployments = {}
+        orch._account_deployments = {}
+        orch._pending_reservations = {}
+        orch.redis = None
         self.account_healthy = AccountState(
             username="user2",
             kaggle_api_token="KGAT_test3",
@@ -104,21 +104,8 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             last_quota_update=0,
         )
 
-    def tearDown(self):
-        self.mgr.close()
-
-    def test_1_no_playwright_objects_in_session_manager(self):
-        """Test 1: KaggleSessionManager contains no Playwright threads or browser objects."""
-        self.assertFalse(hasattr(self.mgr, "_playwright"))
-        self.assertFalse(hasattr(self.mgr, "_browser"))
-        self.assertFalse(hasattr(self.mgr, "_browser_lock"))
-        self.assertFalse(hasattr(self.mgr, "_pw_executor"))
-        self.assertFalse(hasattr(self.mgr, "_ensure_playwright"))
-        self.assertFalse(hasattr(self.mgr, "_run_on_playwright_thread"))
-        self.assertFalse(hasattr(self.mgr, "_try_quota_with_storage_state"))
-
-    def test_2_quota_read_from_redis_snapshot(self):
-        """Test 2: KaggleService.refresh_quota reads quota directly from Redis snapshot."""
+    def test_quota_read_from_redis_snapshot(self):
+        """KaggleService.refresh_quota reads quota directly from a Redis snapshot."""
         mock_redis = MagicMock()
         mock_redis.available = True
         mock_redis.load_quota.return_value = {
@@ -128,8 +115,7 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             "gpu_quota_refresh_time": "2026-09-30T00:00:00Z",
             "last_quota_update": time.time(),
         }
-        self.mgr.redis = mock_redis
-        service = KaggleService(session_manager=self.mgr)
+        service = KaggleService(redis_store=mock_redis)
 
         total, used, remaining, refresh_time = asyncio.run(service.refresh_quota(self.account_healthy))
         self.assertEqual(total, 108000)
@@ -138,10 +124,9 @@ class TestKaggleSessionRecovery(unittest.TestCase):
         self.assertEqual(refresh_time, "2026-09-30T00:00:00Z")
         mock_redis.load_quota.assert_called_once_with("user2")
 
-    def test_3_quota_falls_back_without_error_when_redis_unavailable(self):
-        """Test 3: KaggleService.refresh_quota returns account values when Redis has no snapshot."""
-        self.mgr.redis = None
-        service = KaggleService(session_manager=self.mgr)
+    def test_quota_falls_back_without_error_when_redis_unavailable(self):
+        """KaggleService.refresh_quota returns account values when Redis has no snapshot."""
+        service = KaggleService()
 
         total, used, remaining, refresh_time = asyncio.run(service.refresh_quota(self.account_healthy))
         self.assertEqual(total, 108000)
@@ -149,86 +134,8 @@ class TestKaggleSessionRecovery(unittest.TestCase):
         self.assertEqual(remaining, 108000)
         self.assertEqual(refresh_time, "")
 
-    def test_4_expired_session_recovered_from_redis(self):
-        """Test 4: In-memory session reloaded when Redis has fresh session."""
-        old_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale_token"}]}
-        new_storage = {"cookies": [{"name": "ka_sessionid", "value": "fresh_redis_token"}]}
-        self.mgr._sessions["user1"] = {
-            "storage_state": old_storage,
-            "generated_at": "2026-09-10T00:00:00+00:00",
-            "status": "SESSION_EXPIRED",
-        }
-
-        mock_redis = MagicMock()
-        mock_redis.available = True
-        mock_redis.load_session.return_value = {
-            "storage_state": new_storage,
-            "generated_at": "2026-09-19T01:00:00+00:00",
-            "status": "ok",
-        }
-        self.mgr.redis = mock_redis
-
-        reloaded = self.mgr.reload_session_from_sources("user1")
-        self.assertTrue(reloaded)
-        self.assertEqual(self.mgr._sessions["user1"]["storage_state"], new_storage)
-        self.assertEqual(self.mgr._sessions["user1"]["status"], "ok")
-
-    def test_5_expired_session_recovered_from_fallback_file(self):
-        """Test 5: In-memory session reloaded from fallback file."""
-        old_storage = {"cookies": [{"name": "ka_sessionid", "value": "stale_token"}]}
-        fresh_storage = {"cookies": [{"name": "ka_sessionid", "value": "fresh_file_token"}]}
-        self.mgr._sessions["user3"] = {
-            "storage_state": old_storage,
-            "generated_at": "2026-09-10T00:00:00+00:00",
-            "status": "SESSION_EXPIRED",
-        }
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
-            json.dump({
-                "version": 1,
-                "accounts": {
-                    "user3": {
-                        "storage_state": fresh_storage,
-                        "generated_at": "2026-09-19T02:00:00+00:00",
-                    }
-                }
-            }, tf)
-            fallback_path = tf.name
-
-        try:
-            with patch.dict(os.environ, {"KAGGLE_SESSIONS_PATH": fallback_path}):
-                reloaded = self.mgr.reload_session_from_sources("user3")
-                self.assertTrue(reloaded)
-                self.assertEqual(self.mgr._sessions["user3"]["storage_state"], fresh_storage)
-                self.assertEqual(self.mgr._sessions["user3"]["status"], "ok")
-        finally:
-            if os.path.exists(fallback_path):
-                os.remove(fallback_path)
-
-    def test_6_state_transitions(self):
-        """Test 6: SESSION_EXPIRED cleanly transitions to ok via _mark_verified."""
-        self.mgr._sessions["user1"] = {
-            "storage_state": {"cookies": []},
-            "generated_at": "2026-09-10T00:00:00+00:00",
-            "status": "SESSION_EXPIRED",
-        }
-        mock_redis = MagicMock()
-        mock_redis.available = True
-        self.mgr.redis = mock_redis
-
-        self.mgr._mark_verified("user1")
-        snap = self.mgr.get_status_snapshot("user1")
-        self.assertEqual(snap["status"], "ok")
-        self.assertIsNotNone(snap["last_verified"])
-        mock_redis.save_session.assert_called_with("user1", self.mgr._sessions["user1"])
-
-        self.mgr._mark_expired("user1", "test error")
-        snap = self.mgr.get_status_snapshot("user1")
-        self.assertEqual(snap["status"], "SESSION_EXPIRED")
-        self.assertIsNotNone(snap["last_auth_failure"])
-
-    def test_7_refresh_account_never_raises_502(self):
-        """Test 7: refresh_account loads quota from Redis, updates state, and never raises 502."""
+    def test_refresh_account_never_raises_502(self):
+        """refresh_account loads quota from Redis, updates state, and never raises 502."""
         orch.accounts["user1"] = self.account_zero_quota
         mock_redis = MagicMock()
         mock_redis.available = True
@@ -239,15 +146,15 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             "gpu_quota_refresh_time": "",
             "last_quota_update": time.time(),
         }
-        orch.sessions.redis = mock_redis
+        orch.redis = mock_redis
 
         result = asyncio.run(refresh_account("user1"))
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["gpu_quota_remaining_seconds"], 107000)
         self.assertEqual(orch.accounts["user1"].gpu_quota_remaining_seconds, 107000)
 
-    def test_8_refresh_all_accounts_succeeds_from_redis(self):
-        """Test 8: refresh_all_accounts refreshes all accounts from Redis snapshots."""
+    def test_refresh_all_accounts_succeeds_from_redis(self):
+        """refresh_all_accounts refreshes all accounts from Redis snapshots."""
         orch.accounts = {
             "user1": self.account_zero_quota,
             "user2": self.account_healthy,
@@ -255,15 +162,15 @@ class TestKaggleSessionRecovery(unittest.TestCase):
         mock_redis = MagicMock()
         mock_redis.available = True
         mock_redis.load_quota.return_value = None
-        orch.sessions.redis = mock_redis
+        orch.redis = mock_redis
 
         result = asyncio.run(refresh_all_accounts())
         self.assertEqual(result["status"], "completed")
         self.assertIn("user1", result["succeeded"])
         self.assertIn("user2", result["succeeded"])
 
-    def test_9_create_deployment_succeeds_even_with_zero_quota(self):
-        """Test 9: create_deployment succeeds even when account quota is 0.
+    def test_create_deployment_succeeds_even_with_zero_quota(self):
+        """create_deployment succeeds even when account quota is 0.
 
         Quota is never reserved or used as a gate: new records always carry
         quota_reserved_seconds == 0, and a zero-quota account is NOT blocked.
@@ -295,8 +202,8 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             self.assertEqual(self.account_zero_quota.gpu_quota_remaining_seconds, 0)
             mock_upload.assert_called_once()
 
-    def test_10_failover_candidate_accounts_not_blocked_by_quota(self):
-        """Test 10: _failover_idle_deployment does not exclude candidate accounts with 0 quota."""
+    def test_failover_candidate_accounts_not_blocked_by_quota(self):
+        """_failover_idle_deployment does not exclude candidate accounts with 0 quota."""
         old_dep = DeploymentState(
             deployment_id="dep-old",
             account_id="user_busy",
@@ -341,8 +248,8 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             call_kwargs = mock_create.call_args.kwargs
             self.assertEqual(call_kwargs["account_id"], "user1")
 
-    def test_11_scale_deployments_not_blocked_by_quota(self):
-        """Test 11: scale_deployments includes available accounts even if remaining quota is 0."""
+    def test_scale_deployments_not_blocked_by_quota(self):
+        """scale_deployments includes available accounts even if remaining quota is 0."""
         orch.accounts = {
             "user1": self.account_zero_quota,
         }
@@ -374,8 +281,8 @@ class TestKaggleSessionRecovery(unittest.TestCase):
             self.assertIn("dep-scale", res["created_deployments"])
             mock_create.assert_called_once()
 
-    def test_12_accounts_seeded_monitor_removed(self):
-        """Test 12: the Redis accounts_seeded monitor is gone (seeder deleted).
+    def test_accounts_seeded_monitor_removed(self):
+        """The Redis accounts_seeded monitor is gone (seeder deleted).
 
         Background tasks must no longer include the accounts_seeded monitor,
         and the method must not exist on the Orchestrator.

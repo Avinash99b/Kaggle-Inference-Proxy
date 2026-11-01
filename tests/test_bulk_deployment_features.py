@@ -917,12 +917,12 @@ class TestUploadFailureClassification(unittest.TestCase):
         self.assertEqual(spy.call_count, 1)
 
     def test_local_disk_write_failure_is_systemic(self):
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
+        from Orchestrator.kaggle_auth import KaggleService
 
         _add_account(self.orch, "acc-disk", quota=100)
         self.orch.generator = MagicMock()
         self.orch.generator.generate.return_value = {"cells": []}
-        self.orch.kaggle = KaggleService(session_manager=KaggleSessionManager())
+        self.orch.kaggle = KaggleService()
 
         def _boom(*args, **kwargs):
             raise OSError("read-only file system")
@@ -945,8 +945,8 @@ class TestKaggleUploadErrorTyping(unittest.TestCase):
     """kaggle_auth.upload_notebook classifies failures with typed exceptions."""
 
     def _service(self):
-        from Orchestrator.kaggle_auth import KaggleService, KaggleSessionManager
-        return KaggleService(session_manager=KaggleSessionManager())
+        from Orchestrator.kaggle_auth import KaggleService
+        return KaggleService()
 
     def _deployment(self):
         return DeploymentState(deployment_id="dep-typing", account_id="acc-x")

@@ -44,6 +44,8 @@ export interface Deployment {
   is_persistent?: boolean;
   /** Whether the Kaggle notebook is public */
   is_public?: boolean;
+  /** True when this record was reconstructed from Kaggle alone (its local state was lost/purged while the notebook still exists). Such a record keeps its real notebook identity but has NO workload spec, so it cannot be redeployed and must be shown as recovered rather than as a normal deployment with "unknown" metadata. */
+  recovered_from_kaggle?: boolean;
   rotation_status?: string;
   /** @nullable */
   rotation_target_id?: string | null;
