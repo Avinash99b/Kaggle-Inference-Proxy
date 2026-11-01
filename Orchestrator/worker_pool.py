@@ -139,6 +139,12 @@ except (ImportError, ValueError):
 
 logger = logging.getLogger(__name__)
 
+# Last quota ``remaining`` value that was logged at INFO per account. Used to
+# keep the per-cycle "Updated quota for X" line quiet when nothing meaningful
+# changed. Module-level on purpose: it is process-local logging state, NOT a
+# dataclass field, so it is never serialized with ``AccountState``.
+_quota_remaining_last_logged: Dict[str, int] = {}
+
 
 class AccountDeploymentError(HTTPException):
     """A deployment failure scoped to a single Kaggle account.
@@ -1106,7 +1112,9 @@ class Orchestrator:
         try:
             notebooks = await self.kaggle.list_notebooks(account)
         except Exception as e:
-            logger.error(
+            # ``list_notebooks`` already emitted the single ERROR line (with
+            # HTTP status/body). This wrapper is DEBUG to avoid triplicating.
+            logger.debug(
                 f"Reconciliation: failed to list notebooks for account "
                 f"{account.username}: {e}. Leaving existing local state untouched."
             )
@@ -1213,13 +1221,18 @@ class Orchestrator:
                     # purge/recreate loop for records the user can never age
                     # out). External existence of a live/active notebook still
                     # always wins.
-                    logger.info(
+                    logger.debug(
                         f"Reconciliation: finished notebook {slug!r} on "
                         f"{account.username} is past retention "
                         f"({retention_days}d); not recreating record."
                     )
                     matched_ids.discard(deployment_id)
                     continue
+
+                # Capture the pre-sweep status so the "Reconciled deployment"
+                # line can be INFO only on an actual transition (and DEBUG on a
+                # routine no-op sweep).
+                previous_status = existing.notebook_status if existing is not None else None
 
                 if existing:
                     existing.notebook_id = slug
@@ -1322,7 +1335,16 @@ class Orchestrator:
                         f"the {max_age_hours}h age limit but is protected (lock/persistent); keeping alive."
                     )
 
-                logger.info(f"Reconciled deployment: {deployment_id} (status={deployment.notebook_status})")
+                if previous_status is not None and previous_status == deployment.notebook_status:
+                    logger.debug(
+                        f"Reconciled deployment: {deployment_id} "
+                        f"(status={deployment.notebook_status}, unchanged)"
+                    )
+                else:
+                    logger.info(
+                        f"Reconciled deployment: {deployment_id} "
+                        f"(status={deployment.notebook_status})"
+                    )
             except Exception as e:
                 logger.error(
                     f"Reconciliation: failed to recover deployment for notebook "
@@ -1390,7 +1412,7 @@ class Orchestrator:
                 )
 
         if not matches:
-            logger.info(f"Account {account.username} has no active deployments on Kaggle.")
+            logger.debug(f"Account {account.username} has no active deployments on Kaggle.")
 
         self._refresh_account_deployment_ids(account)
         return list(account.active_deployment_ids)
@@ -1469,7 +1491,28 @@ class Orchestrator:
                 account.gpu_quota_refresh_time = refresh_time
                 account.last_quota_update = time.time()
 
-                logger.info(f"Updated quota for {user}: {account.gpu_quota_remaining_seconds}s remaining")
+                # The quota loop runs every ~10 min per account; logging the
+                # same value every cycle was the single largest source of log
+                # noise. INFO only when the value changed meaningfully (first
+                # observation, >= 60s delta, or availability flipping), DEBUG
+                # otherwise. The stored baseline is updated only on a meaningful
+                # change so slow drift still crosses the threshold eventually.
+                previous = _quota_remaining_last_logged.get(user)
+                changed_meaningfully = (
+                    previous is None
+                    or abs(remaining - previous) >= 60
+                    or (previous <= 0 < remaining)
+                    or (previous > 0 and remaining <= 0)
+                )
+                if changed_meaningfully:
+                    _quota_remaining_last_logged[user] = remaining
+                    logger.info(
+                        "Updated quota for %s: %ss remaining", user, remaining
+                    )
+                else:
+                    logger.debug(
+                        "Updated quota for %s: %ss remaining (unchanged)", user, remaining
+                    )
 
                 await self.websocket.broadcast({
                     "event": "quota_update",
@@ -3664,3 +3707,33 @@ class Orchestrator:
                     logger.warning(f"Failed to use workload_spec notebook for {deployment_id}: {e}")
 
         raise HTTPException(status_code=404, detail="Notebook file is not available for this deployment")
+
+    async def get_notebook_download_async(self, deployment: DeploymentState) -> Tuple[str, bytes]:
+        """Like :meth:`get_notebook_download`, but prefers the *executed* notebook.
+
+        For a terminal deployment (completed/errored/stopped/cancelled) the user
+        wants to see the run output, so try to fetch the notebook as executed on
+        Kaggle first. Any failure to obtain it (missing account/token, permission
+        denied, no output, timeout) silently falls back to the local
+        source/regenerated notebook, so the endpoint contract is unchanged.
+        """
+        if is_terminal_deployment_status(deployment.notebook_status):
+            account = self.accounts.get(deployment.account_id)
+            payload: Optional[bytes] = None
+            try:
+                payload = await self.kaggle.download_notebook_output(deployment, account)
+            except Exception as e:
+                # ``download_notebook_output`` already swallows expected failures;
+                # this guards against anything unforeseen so the download never
+                # 500s when the local source is still available.
+                logger.warning(
+                    f"Kaggle notebook output fetch failed for deployment "
+                    f"{deployment.deployment_id}: {e}; falling back to local notebook."
+                )
+            if payload:
+                filename = self._sanitize_notebook_filename(
+                    deployment.model_name or deployment.deployment_id
+                )
+                return filename, payload
+
+        return self.get_notebook_download(deployment)

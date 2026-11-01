@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import sys
+
+# Logging is configured by ``config.configure_logging`` (basicConfig, force=True)
+# at import time above, so the entrypoint messages below are not lost.
+logger = logging.getLogger(__name__)
 
 # Alias in sys.modules for dual-import compatibility
 if __name__ == "orchestrator":
@@ -258,10 +263,12 @@ if __name__ == "__main__":
         config_dict = json.loads(base64.b64decode(raw_env_value).decode("utf-8")) if raw_env_value else {}
         port = config_dict.get("orchestrator_port", 5000)
     except Exception as e:
-        print(f"Warning: Could not read {CONFIG_ENV_VAR}, using default port 5000: {e}")
+        logger.warning(
+            "Could not read %s, using default port 5000: %s", CONFIG_ENV_VAR, e
+        )
         port = 5000
 
-    print(f"Starting Kaggle Orchestrator on port {port}...")
+    logger.info("Starting Kaggle Orchestrator on port %s...", port)
     uvicorn.run(
         "orchestrator:app",
         host="0.0.0.0",

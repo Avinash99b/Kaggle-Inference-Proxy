@@ -51,6 +51,44 @@ except (ImportError, ValueError):
 
 logger = logging.getLogger(__name__)
 
+# Per-account throttle state for the "live quota_view failed, falling back to
+# cache" message. Keyed by username -> (last_warned_monotonic, error_text).
+# Module-level (NOT a dataclass field) so it is never serialized with the
+# account state; it is process-local logging state only.
+_QUOTA_FALLBACK_WARN_INTERVAL_SECONDS = 1800.0
+_quota_fallback_last_warned: Dict[str, tuple] = {}
+
+
+def _log_quota_fallback(username: str, error: Exception) -> None:
+    """Logs the quota-view fallback once per account.
+
+    A bad/expired token would otherwise print this every quota poll (~10 min)
+    forever. Warn at most once per ``_QUOTA_FALLBACK_WARN_INTERVAL_SECONDS``,
+    or immediately when the error text changes (a new failure mode); everything
+    else is DEBUG. The token itself is never logged.
+    """
+    now = time.monotonic()
+    err_text = str(error)
+    prev = _quota_fallback_last_warned.get(username)
+    if (
+        prev is None
+        or prev[1] != err_text
+        or (now - prev[0]) >= _QUOTA_FALLBACK_WARN_INTERVAL_SECONDS
+    ):
+        _quota_fallback_last_warned[username] = (now, err_text)
+        logger.warning(
+            "Direct Kaggle quota_view for account %s not available or failed: %s. "
+            "Falling back to cached snapshot.",
+            username,
+            err_text,
+        )
+    else:
+        logger.debug(
+            "Direct Kaggle quota_view for account %s still failing; falling back "
+            "to cached snapshot.",
+            username,
+        )
+
 
 class KaggleClientSetupError(RuntimeError):
     """Raised when the *shared* Kaggle client cannot be imported/constructed.
@@ -115,16 +153,16 @@ class KaggleService:
         return int(round(float(s) * 3600))
 
     @staticmethod
-    def _log_http_error_detail(e: Exception, context: str):
+    def _log_http_error_detail(e: Exception, context: str, level: int = logging.ERROR):
         """Logs the response body, since requests' default HTTPError str hides it."""
         response = getattr(e, "response", None)
         if response is not None:
             try:
-                logger.error(f"{context}: HTTP {response.status_code} body: {response.text[:2000]}")
+                logger.log(level, f"{context}: HTTP {response.status_code} body: {response.text[:2000]}")
             except Exception:
-                logger.error(f"{context}: HTTP error but response body could not be read")
+                logger.log(level, f"{context}: HTTP error but response body could not be read")
         else:
-            logger.error(f"{context}: {e!r} (no .response attribute)")
+            logger.log(level, f"{context}: {e!r} (no .response attribute)")
 
     def _purge_kaggle_modules(self):
         """Drops cached kaggle/kagglesdk modules and cached API clients."""
@@ -265,7 +303,7 @@ class KaggleService:
                         ref_time = getattr(quota_resp, "quota_refresh_time", None) or getattr(quota_resp, "quotaRefreshTime", None)
                         ref_time_str = ref_time.isoformat() if hasattr(ref_time, "isoformat") else str(ref_time or "")
 
-                        logger.info(
+                        logger.debug(
                             f"[QUOTA_VIEW] Live quota for {account.username}: "
                             f"total={total_sec}s, used={used_sec}s, remaining={remaining_sec}s, refreshAt={ref_time_str}"
                         )
@@ -285,7 +323,7 @@ class KaggleService:
 
                         return total_sec, used_sec, remaining_sec, ref_time_str
             except Exception as e:
-                logger.info(f"Direct Kaggle quota_view for account {account.username} not available or failed: {e}. Falling back to cached snapshot.")
+                _log_quota_fallback(account.username, e)
 
         # 2. Fallback to Redis snapshot
         if self.redis and self.redis.available:
@@ -404,6 +442,112 @@ class KaggleService:
 
         return await asyncio.get_event_loop().run_in_executor(None, _push)
 
+    async def download_notebook_output(
+        self,
+        deployment: DeploymentState,
+        account: Optional[AccountState] = None,
+    ) -> Optional[bytes]:
+        """Fetches a deployment's *executed* notebook (with run outputs) from Kaggle.
+
+        The on-disk notebook written during upload is the *source* form and
+        carries no cell outputs; when a deployment has reached a terminal state
+        the user wants to see what the run produced, which only ``kernels_output``
+        can provide.
+
+        Best-effort only — returns ``None`` (never raises) when the executed
+        notebook cannot be retrieved: no ``notebook_id``, no usable account
+        token, Kaggle denies access (403 is common), there are no output files,
+        or none of them is a ``.ipynb``. Files are cached under
+        ``<KERNELS_WORKDIR>/<deployment_id>/kaggle_output`` and reused
+        (``force=False``), so repeated clicks do not re-download.
+        """
+        notebook_id = getattr(deployment, "notebook_id", None)
+        if not notebook_id:
+            return None
+        if account is None or not getattr(account, "kaggle_api_token", None):
+            return None
+
+        deployment_id = deployment.deployment_id
+        # ``notebook_id`` is our own generated slug, but it is interpolated into
+        # a filesystem path, so keep the filename component safe regardless.
+        safe_notebook_id = os.path.basename(str(notebook_id))
+        kernel_ref = f"{account.username}/{notebook_id}"
+        output_dir = os.path.join(KERNELS_WORKDIR, deployment_id, "kaggle_output")
+
+        def _fetch():
+            with self._authenticated_api(account) as api:
+                return api.kernels_output(kernel_ref, output_dir, force=False)
+
+        try:
+            await asyncio.get_event_loop().run_in_executor(None, _fetch)
+        except Exception as e:
+            self._log_http_error_detail(
+                e, f"kernels_output failed for {kernel_ref} (deployment {deployment_id})"
+            )
+            status_code = getattr(getattr(e, "response", None), "status_code", None)
+            logger.warning(
+                f"download_notebook_output: could not fetch Kaggle output for deployment "
+                f"{deployment_id} (notebook {notebook_id}, HTTP {status_code}): {e}"
+            )
+            return None
+
+        notebook_path = self._select_output_notebook(output_dir, safe_notebook_id)
+        if notebook_path is None:
+            logger.warning(
+                f"download_notebook_output: no .ipynb in Kaggle output for deployment "
+                f"{deployment_id} (notebook {notebook_id})."
+            )
+            return None
+
+        try:
+            with open(notebook_path, "rb") as f:
+                payload = f.read()
+        except OSError as e:
+            logger.warning(
+                f"download_notebook_output: failed to read {notebook_path} for "
+                f"deployment {deployment_id}: {e}"
+            )
+            return None
+
+        logger.info(
+            f"download_notebook_output: served executed notebook "
+            f"'{os.path.basename(notebook_path)}' for deployment {deployment_id}."
+        )
+        return payload
+
+    @staticmethod
+    def _select_output_notebook(output_dir: str, notebook_id: str) -> Optional[str]:
+        """Picks the executed notebook from a Kaggle ``kernels_output`` directory.
+
+        Prefers ``<notebook_id>.ipynb``; otherwise the only ``*.ipynb``;
+        otherwise the largest one (most likely the executed notebook rather than
+        a small helper notebook).
+        """
+        preferred = os.path.join(output_dir, f"{notebook_id}.ipynb")
+        if os.path.isfile(preferred):
+            return preferred
+        try:
+            files = [
+                os.path.join(output_dir, name)
+                for name in os.listdir(output_dir)
+                if name.lower().endswith(".ipynb")
+            ]
+        except OSError:
+            return None
+        files = [p for p in files if os.path.isfile(p)]
+        if not files:
+            return None
+        if len(files) == 1:
+            return files[0]
+
+        def _size(p: str) -> int:
+            try:
+                return os.path.getsize(p)
+            except OSError:
+                return -1
+
+        return max(files, key=_size)
+
     async def get_notebook_last_run_time(
         self, notebook_slug: str, account: AccountState
     ) -> Optional[float]:
@@ -443,14 +587,27 @@ class KaggleService:
         try:
             raw_status = await asyncio.get_event_loop().run_in_executor(None, _status)
         except Exception as e:
-            self._log_http_error_detail(e, f"kernels_status failed for {deployment.notebook_id}")
             status_code = getattr(getattr(e, "response", None), "status_code", None)
             if status_code == 404 or "not found" in str(e).lower() or "404" in str(e):
-                # The kernel genuinely does not exist anymore.
+                # The kernel genuinely does not exist anymore. This is an
+                # *expected* outcome (deleted/expired kernels), so it must not
+                # be logged as an error with the HTTP-body detail dump — a
+                # single info line records the transition to "stopped".
+                logger.info(
+                    f"Notebook {deployment.notebook_id} is gone on Kaggle "
+                    f"(HTTP {status_code}); treating status as stopped."
+                )
                 return "stopped"
             # Transient API failure: do NOT report "error" (a terminal status) —
             # that would evict a healthy worker from active tracking. Preserve
-            # the last known status and let the next poll retry.
+            # the last known status and let the next poll retry. The HTTP body
+            # detail stays available at DEBUG; the warning is the single
+            # operator-visible line.
+            self._log_http_error_detail(
+                e,
+                f"kernels_status failed for {deployment.notebook_id}",
+                level=logging.DEBUG,
+            )
             logger.warning(
                 f"Failed to get notebook status for {deployment.notebook_id}: {e}. "
                 f"Keeping last known status {deployment.notebook_status!r}."
@@ -558,6 +715,10 @@ class KaggleService:
             # reconciliation) must be able to distinguish "the account has no
             # notebooks" from "the Kaggle API call failed" — treating a failure
             # as emptiness could wrongly reap valid deployment state.
+            #
+            # Exactly ONE error line is emitted here (with HTTP status/body via
+            # ``_log_http_error_detail``); the summary and the reconciliation
+            # caller's wrapper are DEBUG so a single failure is not logged 3x.
             self._log_http_error_detail(e, f"kernels_list failed for account {account.username}")
-            logger.error(f"Failed to list notebooks for account {account.username}: {e}")
+            logger.debug(f"Failed to list notebooks for account {account.username}: {e}")
             raise

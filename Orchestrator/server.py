@@ -526,16 +526,20 @@ async def get_proxy_settings():
                 res = await client.get(candidate_url, headers=headers)
                 if res.status_code == 200:
                     return res.json()
-        except Exception:
-            pass
+                logger.debug(
+                    "get_proxy_settings: %s returned HTTP %s; trying next source.",
+                    candidate_url, res.status_code,
+                )
+        except Exception as e:
+            logger.debug("get_proxy_settings: request to %s failed: %s", candidate_url, e)
 
     for local_path in ["proxy_settings.json", "Proxy-Server/proxy_settings.json", "/app/proxy_settings.json"]:
         if os.path.exists(local_path):
             try:
                 with open(local_path, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("get_proxy_settings: failed to read %s: %s", local_path, e)
 
     return {
         "client_api_keys": [],
@@ -562,8 +566,12 @@ async def update_proxy_settings(body: dict):
                 res = await client.put(candidate_url, headers=headers, json=body)
                 if res.status_code == 200:
                     return res.json()
-        except Exception:
-            pass
+                logger.debug(
+                    "update_proxy_settings: %s returned HTTP %s; trying next source.",
+                    candidate_url, res.status_code,
+                )
+        except Exception as e:
+            logger.debug("update_proxy_settings: request to %s failed: %s", candidate_url, e)
 
     # Local fallback
     saved = False
@@ -575,12 +583,30 @@ async def update_proxy_settings(body: dict):
                     json.dump(body, f, indent=2)
                 saved = True
                 break
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("update_proxy_settings: failed to write %s: %s", local_path, e)
     if saved:
         return {"status": "saved_locally", "settings": body, "warning": "Proxy server was unreachable; saved locally."}
 
     raise HTTPException(status_code=502, detail="Failed to connect to proxy server to update settings.")
+
+
+def _log_deploy_failure(endpoint: str, body: dict, exc: HTTPException) -> None:
+    """Logs a deploy/bulk-deploy rejection reason without echoing request secrets.
+
+    Expected client rejections (4xx) are INFO; server/unexpected faults (5xx)
+    are WARNING. Only the account id + reason are logged, never the payload.
+    """
+    account_id = body.get("account_id") if isinstance(body, dict) else None
+    detail = getattr(exc, "detail", None)
+    message = f"{endpoint} rejected (HTTP {exc.status_code}"
+    if account_id:
+        message += f", account={account_id}"
+    message += f"): {detail}"
+    if exc.status_code >= 500:
+        logger.warning(message)
+    else:
+        logger.info(message)
 
 
 async def deploy(body: dict):
@@ -661,7 +687,10 @@ async def deploy(body: dict):
             "is_public": getattr(deployment, "is_public", True),
         }
 
-    except HTTPException:
+    except HTTPException as e:
+        # Log the rejection reason so a failed deploy is not silent: expected
+        # client errors (4xx) are INFO, server/unexpected (5xx) are WARNING.
+        _log_deploy_failure("deploy", body, e)
         raise
     except Exception as e:
         logger.error(f"Deploy endpoint error: {e}")
@@ -721,16 +750,19 @@ async def refresh_status(deployment_id: str):
 async def download_deployment_notebook(deployment_id: str):
     """Download the generated .ipynb notebook for a deployment.
 
-    Resolution order (current state first): the notebook written to disk during
-    the Kaggle upload, then a fresh regeneration (the current deployed form),
-    then the raw workload_spec notebook as a last-resort recovery.
+    For a *terminal* deployment (completed/errored/stopped/cancelled) the
+    executed notebook (with run outputs) is fetched from Kaggle first, so the
+    user can see what the run produced. Otherwise, resolution order is the
+    notebook written to disk during the Kaggle upload, then a fresh regeneration
+    (the current deployed form), then the raw workload_spec notebook as a
+    last-resort recovery.
     """
     orch = get_orchestrator()
     if deployment_id not in orch.deployments:
         raise HTTPException(status_code=404, detail="Deployment not found")
 
     deployment = orch.deployments[deployment_id]
-    filename, payload = orch.get_notebook_download(deployment)
+    filename, payload = await orch.get_notebook_download_async(deployment)
     # filename is already sanitized to safe filename characters; quote() adds
     # defense-in-depth for the header value.
     disposition = f'attachment; filename="{urllib.parse.quote(filename)}"'
@@ -750,8 +782,10 @@ async def bulk_deploy(body: dict):
     orch = get_orchestrator()
     try:
         job = orch.create_bulk_deployment_job(body)
-    except HTTPException:
-        # Validation / expected client errors pass through unchanged.
+    except HTTPException as e:
+        # Validation / expected client errors pass through unchanged, but log
+        # the reason so a rejected bulk request is not silent.
+        _log_deploy_failure("bulk-deploy", body, e)
         raise
     except Exception as e:
         # An unexpected (non-HTTPException) error here is a programming fault,

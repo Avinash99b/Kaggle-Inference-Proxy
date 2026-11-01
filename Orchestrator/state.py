@@ -322,24 +322,33 @@ class RedisStore:
                 raw_list = self._client.mget(keys)
                 for key, raw in zip(keys, raw_list):
                     if raw:
+                        key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
                         try:
-                            key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
                             dep_data = json.loads(raw)
                             dep_id = dep_data.get("deployment_id") or key_str.split(":")[-1]
                             deployments[dep_id] = dep_data
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            # Corrupt record: skip it, but name the key so the
+                            # problem is diagnosable. Never print the raw value
+                            # (it could carry secrets).
+                            logger.warning(
+                                f"RedisStore: skipping corrupt deployment record "
+                                f"at {key_str}: {e}"
+                            )
             else:
                 for key in keys:
                     raw = self._client.get(key)
                     if raw:
+                        key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
                         try:
-                            key_str = key.decode("utf-8") if isinstance(key, bytes) else str(key)
                             dep_data = json.loads(raw)
                             dep_id = dep_data.get("deployment_id") or key_str.split(":")[-1]
                             deployments[dep_id] = dep_data
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.warning(
+                                f"RedisStore: skipping corrupt deployment record "
+                                f"at {key_str}: {e}"
+                            )
             return deployments
         except Exception as e:
             logger.warning(f"RedisStore: load_all_deployments failed: {e}")
