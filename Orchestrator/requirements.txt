@@ -12,7 +12,11 @@ httpx>=0.25.2
 requests>=2.33.0
 
 # Kaggle Integration
+# The Kaggle client 2.x imports `six` at runtime (kaggle/models/upload_file.py)
+# but does NOT declare it as a dependency, so `import kaggle` fails with
+# "No module named 'six'" unless it is listed explicitly here.
 kaggle>=1.5.13
+six>=1.16.0
 
 # WebSocket / SSE Support
 websockets>=12.0
