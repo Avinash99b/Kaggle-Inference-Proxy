@@ -46,6 +46,15 @@ try:
 except Exception:  # pragma: no cover
     requests = None
 
+# The binary manager is embedded into the worker before this module, so the
+# import normally succeeds; fall back to the inherited environment so the
+# supervisor stays usable standalone.
+try:
+    from llama_server_binary import build_runtime_env
+except Exception:  # pragma: no cover - standalone use
+    def build_runtime_env(base_env=None):
+        return dict(os.environ if base_env is None else base_env)
+
 logger = logging.getLogger("worker.llama_server_supervisor")
 
 LOOPBACK = "127.0.0.1"
@@ -411,7 +420,10 @@ class LlamaServerSupervisor:
         logger.info("Starting llama-server: %s", " ".join(argv))
         self._log_buffer.clear()
         self._stop_requested = False
-        env = dict(os.environ)
+        # Discovered CUDA runtime dirs (pip nvidia/*/lib) go on LD_LIBRARY_PATH
+        # so the CUDA-12-linked binary can load libcudart/libcublas. Explicit
+        # self.env still wins (e.g. an operator-supplied override).
+        env = build_runtime_env()
         if self.env:
             env.update(self.env)
 

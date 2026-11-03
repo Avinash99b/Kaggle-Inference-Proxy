@@ -28,14 +28,17 @@ dependency and is installed by ``ensure_base_dependencies``).
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import logging
 import os
 import shutil
+import site
 import stat
 import subprocess
+import sysconfig
 import tempfile
-from typing import Optional
+from typing import Dict, List, Optional
 
 try:  # requests is ensured at worker bootstrap; keep this importable for tests.
     import requests
@@ -75,6 +78,167 @@ def _is_executable(path: str) -> bool:
     except OSError:
         return False
     return bool(st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+
+
+# --------------------------------------------------------------------------- #
+# CUDA runtime library discovery.
+#
+# The pinned llama-server binary is linked against the CUDA 12 runtime
+# (libcudart.so.12 / libcublas.so.12 / libcublasLt.so.12). On GPU images the
+# runtime may be a newer major (e.g. CUDA 13) and the CUDA 12 libraries are only
+# present inside pip packages (``nvidia/*/lib``), which are NOT on the loader
+# path. Without augmenting ``LD_LIBRARY_PATH`` the binary exits 127 with
+# "error while loading shared libraries: libcudart.so.12". These helpers find
+# those directories dynamically (no hardcoded Python version / site-packages
+# path) and build a child environment that can load the binary.
+# --------------------------------------------------------------------------- #
+
+# Sonames the pinned binary actually needs; a directory containing one of these
+# is ordered ahead of directories that do not.
+_CUDA12_SONAMES = ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+
+_CONVENTIONAL_CUDA_DIRS = (
+    "/usr/local/cuda/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/local/lib64",
+    "/usr/local/lib",
+)
+
+
+def _cuda_candidate_roots() -> List[str]:
+    """Python installation roots likely to contain pip ``nvidia`` packages.
+
+    Covers system Pythons and venvs for any 3.x version (3.11/3.12/3.13) by
+    asking both ``site`` and ``sysconfig`` rather than hardcoding a path.
+    """
+    roots: List[str] = []
+    try:
+        for root in site.getsitepackages() or []:
+            if root:
+                roots.append(root)
+    except Exception:
+        pass
+    try:
+        user = site.getusersitepackages()
+        if user:
+            roots.append(user)
+    except Exception:
+        pass
+    try:
+        paths = sysconfig.get_paths()
+        for key in ("purelib", "platlib"):
+            value = paths.get(key)
+            if value:
+                roots.append(value)
+    except Exception:
+        pass
+    return roots
+
+
+def discover_cuda_library_dirs(base_env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Best-effort discovery of directories holding CUDA runtime libraries.
+
+    Searches pip ``nvidia/*/lib`` and ``torch/lib`` under every Python
+    installation root, plus conventional toolkit/system dirs. Only existing
+    directories are returned, deduped while preserving order, with directories
+    that actually contain a needed CUDA-12 soname moved to the front.
+
+    Never raises: discovery failure simply yields a (possibly empty) list.
+    """
+    dirs: List[str] = []
+
+    def add(path: str) -> None:
+        try:
+            if path and os.path.isdir(path) and path not in dirs:
+                dirs.append(path)
+        except Exception:
+            pass
+
+    try:
+        for root in _cuda_candidate_roots():
+            if not root:
+                continue
+            nvidia_root = os.path.join(root, "nvidia")
+            try:
+                for entry in sorted(os.listdir(nvidia_root)):
+                    add(os.path.join(nvidia_root, entry, "lib"))
+            except OSError:
+                pass
+            add(os.path.join(root, "torch", "lib"))
+    except Exception:
+        pass
+
+    # Conventional toolkit + system library dirs.
+    try:
+        for entry in sorted(glob.glob("/usr/local/cuda-*/lib64")):
+            add(entry)
+    except Exception:
+        pass
+    for path in _CONVENTIONAL_CUDA_DIRS:
+        add(path)
+
+    # Front-load directories that contain a soname the binary needs.
+    def has_needed_soname(directory: str) -> bool:
+        for soname in _CUDA12_SONAMES:
+            try:
+                if os.path.exists(os.path.join(directory, soname)):
+                    return True
+            except OSError:
+                pass
+        return False
+
+    try:
+        needed = [d for d in dirs if has_needed_soname(d)]
+        if needed:
+            rest = [d for d in dirs if d not in needed]
+            dirs = needed + rest
+    except Exception:
+        pass
+
+    return dirs
+
+
+def build_runtime_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Child/loader environment with discovered CUDA lib dirs on the path.
+
+    Copies ``base_env`` (default ``os.environ``) and prepends discovered CUDA
+    library directories to any existing ``LD_LIBRARY_PATH`` (deduped, existing
+    entries preserved). ``LD_LIBRARY_PATH`` is only written when there is
+    something to add. Warns (does not raise) when ``libcudart.so.12`` cannot be
+    found, since the pinned binary is CUDA-12-linked.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    try:
+        discovered = discover_cuda_library_dirs(env)
+    except Exception:
+        discovered = []
+
+    existing = [p for p in (env.get("LD_LIBRARY_PATH") or "").split(os.pathsep) if p]
+    merged: List[str] = []
+    for path in discovered + existing:
+        if path not in merged:
+            merged.append(path)
+
+    # Only write LD_LIBRARY_PATH when discovery actually found something; an
+    # existing value is left untouched (and none is invented) otherwise.
+    if discovered:
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(merged)
+
+    def _has_libcudart() -> bool:
+        for directory in merged:
+            try:
+                if os.path.exists(os.path.join(directory, "libcudart.so.12")):
+                    return True
+            except OSError:
+                pass
+        return False
+
+    if not _has_libcudart():
+        logger.warning(
+            "libcudart.so.12 not found in any discovered library dir; the pinned "
+            "llama-server is CUDA-12-linked and may fail to start with "
+            "'error while loading shared libraries'.")
+    return env
 
 
 class LlamaServerBinaryManager:
@@ -140,14 +304,23 @@ class LlamaServerBinaryManager:
 
     # -- cache inspection --------------------------------------------------
     def cached_binary_is_valid(self) -> bool:
-        """True iff the destination exists, is executable, and hashes to the
-        pinned digest. A corrupt cached copy is rejected (returns False)."""
+        """True iff the destination exists and hashes to the pinned digest.
+
+        A cached binary that lost its executable bit is simply ``chmod``-ed
+        back to ``0o755`` (the checksum is the source of truth) instead of
+        forcing a needless re-download. A corrupt cached copy returns False.
+        """
         path = self.binary_path
         if not os.path.isfile(path):
             return False
         if not _is_executable(path):
-            logger.warning("Cached llama-server at %s is not executable; will re-download.", path)
-            return False
+            try:
+                os.chmod(path, 0o755)
+            except OSError as e:
+                logger.warning(
+                    "Cached llama-server at %s is not executable and could not "
+                    "be chmod'd: %s; will re-download.", path, e)
+                return False
 
         stamp_path = f"{path}.sha256_verified"
         try:
@@ -200,13 +373,19 @@ class LlamaServerBinaryManager:
         return h.hexdigest()
 
     def _sanity_check_version(self) -> None:
-        """Run ``llama-server --version`` and require a clean exit."""
+        """Run ``llama-server --version`` and require a clean exit.
+
+        The child gets the CUDA runtime environment (discovered ``nvidia/*/lib``
+        dirs on ``LD_LIBRARY_PATH``) so a CUDA-12-linked binary can load its
+        libraries on a CUDA-13 image instead of exiting 127.
+        """
         try:
             proc = subprocess.run(
                 [self.binary_path, *self.version_args],
                 capture_output=True,
                 text=True,
                 timeout=self.version_timeout,
+                env=build_runtime_env(),
             )
         except subprocess.TimeoutExpired as e:
             raise BinaryError(
@@ -318,6 +497,12 @@ class LlamaServerBinaryManager:
 
             os.replace(tmp_path, self.binary_path)  # atomic on same fs
             tmp_path = None
+            try:
+                # Defensive: some filesystems/umasks can drop the exec bit on
+                # the rename target even though the temp file was 0o755.
+                os.chmod(self.binary_path, 0o755)
+            except OSError:
+                pass
             try:
                 st = os.stat(self.binary_path)
                 with open(f"{self.binary_path}.sha256_verified", "w") as f:
