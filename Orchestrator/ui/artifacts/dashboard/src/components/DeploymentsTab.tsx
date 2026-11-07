@@ -813,6 +813,22 @@ export function DeploymentsTab() {
                   <CardTitle className="text-base truncate text-foreground flex items-center justify-between" title={dep.model_name || ''}>
                     <span className="truncate">{dep.model_name || 'Workload'}</span>
                     <div className="flex items-center gap-1 shrink-0 ml-2">
+                      <span
+                        className={cn(
+                          'inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border',
+                          dep.enable_gpu === false
+                            ? 'bg-green-500/10 text-green-400 border-green-500/20'
+                            : 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20',
+                        )}
+                        title={
+                          dep.enable_gpu === false
+                            ? 'CPU session (Kaggle accelerator: none)'
+                            : 'GPU session (Kaggle accelerator: GPU)'
+                        }
+                        data-testid={`chip-compute-${dep.deployment_id}`}
+                      >
+                        {dep.enable_gpu === false ? 'CPU' : 'GPU'}
+                      </span>
                       {isRecovered && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-amber-500/10 text-amber-400 border border-amber-500/20" title="Recovered from Kaggle (no workload spec)">
                           recovered
