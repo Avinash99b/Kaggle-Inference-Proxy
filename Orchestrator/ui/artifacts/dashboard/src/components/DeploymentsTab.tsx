@@ -68,6 +68,27 @@ function isDefaultVisible(dep: { notebook_status?: string | null; status?: strin
   return isRunning || isRecent;
 }
 
+/**
+ * Turn a restart failure into an actionable message.
+ *
+ * The generated `ApiError` message already embeds the HTTP status plus the
+ * server's `detail` (e.g. the 400 "llama-server binary SHA256 is not set..." or
+ * the 502 "Could not stop the running Kaggle session..."), so it is preferred
+ * as-is. The two statuses worth spelling out for the user are handled
+ * explicitly instead of surfacing a bare "HTTP 409 Conflict".
+ */
+function restartErrorMessage(error: unknown): string {
+  const status = (error as { status?: number } | null)?.status;
+  if (status === 409) {
+    return 'A restart is already in progress for this deployment. Please wait and try again.';
+  }
+  if (status === 404) {
+    return 'This deployment no longer exists. Refresh the list to see the current deployments.';
+  }
+  const message = (error as Error | null)?.message;
+  return message && message.trim() ? message : 'Unknown error occurred';
+}
+
 export function DeploymentsTab() {
   const [activeFilter, setActiveFilter] = useState<FilterKey>('all');
   const [page, setPage] = useState(1);
@@ -98,6 +119,9 @@ export function DeploymentsTab() {
   const [lockingId, setLockingId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Deployment | null>(null);
   const [stopTarget, setStopTarget] = useState<Deployment | null>(null);
+  // Confirmation target for the "Restart now" action on a CURRENTLY ACTIVE
+  // deployment (a live session must be stopped before it can be re-pushed).
+  const [restartNowTarget, setRestartNowTarget] = useState<Deployment | null>(null);
 
   // Per-card download / detail affordances.
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -182,7 +206,34 @@ export function DeploymentsTab() {
         toast({
           variant: 'destructive',
           title: 'Failed to restart deployment',
-          description: String(error) || 'Unknown error occurred',
+          description: restartErrorMessage(error),
+        });
+      },
+    });
+  };
+
+  // "Restart now" acts on a deployment that is still ACTIVE. The orchestrator
+  // stops the live Kaggle session first and then re-pushes the same kernel slug,
+  // so the new run is a brand-new session and the 12-hour session limit window
+  // starts over (deployment id / worker id / account are preserved).
+  const handleRestartNow = (dep: Deployment) => {
+    restartDeployment.mutate({ deploymentId: dep.deployment_id }, {
+      onSuccess: () => {
+        toast({
+          title: 'Restarting deployment',
+          description:
+            `The running session for ${dep.model_name || dep.deployment_id} was stopped and the same ` +
+            `kernel was re-pushed, so the session limit window restarted.`,
+        });
+        setRestartNowTarget(null);
+        invalidateAll();
+      },
+      onError: (error) => {
+        // Keep the dialog open so the actionable message can be retried.
+        toast({
+          variant: 'destructive',
+          title: 'Failed to restart deployment',
+          description: restartErrorMessage(error),
         });
       },
     });
@@ -739,6 +790,11 @@ export function DeploymentsTab() {
             const isPending = stopDeployment.isPending && stopDeployment.variables?.deploymentId === dep.deployment_id;
             const isRestarting = restartDeployment.isPending && restartDeployment.variables?.deploymentId === dep.deployment_id;
             const canRestart = ['stopped', 'error', 'completed'].includes(notebookStatus);
+            // A CURRENTLY ACTIVE deployment gets "Restart now" instead of the
+            // terminal-state "Restart": the orchestrator stops the live session
+            // and re-pushes the same kernel so the session limit window resets.
+            // Mutually exclusive with `canRestart` (disjoint status sets).
+            const canRestartNow = ['running', 'idle', 'queued', 'created'].includes(notebookStatus);
             const isSelected = selected.has(dep.deployment_id);
             const isDownloading = downloadingId === dep.deployment_id;
             // A record reconstructed from Kaggle alone has no workload spec and
@@ -1028,7 +1084,7 @@ export function DeploymentsTab() {
                       size="sm"
                       className="flex-shrink-0 border-destructive/40 text-destructive-text hover:bg-destructive/10 hover:text-destructive-text"
                       onClick={() => setStopTarget(dep)}
-                      disabled={isPending}
+                      disabled={isPending || isRestarting}
                       data-testid={`button-stop-${dep.deployment_id}`}
                     >
                       {isPending
@@ -1036,6 +1092,28 @@ export function DeploymentsTab() {
                         : <Square className="w-3 h-3 mr-1.5 fill-current" />
                       }
                       Stop
+                    </Button>
+                  )}
+
+                  {canRestartNow && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="flex-shrink-0 border-border/50"
+                      onClick={() => setRestartNowTarget(dep)}
+                      disabled={isRestarting || isPending || isRecovered}
+                      title={
+                        isRecovered
+                          ? 'Recovered from Kaggle (no workload spec) — nothing to rebuild; redeploy with a full spec instead'
+                          : 'Stop the running session and re-push the same kernel so the session limit window starts over'
+                      }
+                      aria-label={`Restart now deployment ${dep.model_name || dep.deployment_id}`}
+                      data-testid={`button-restart-now-${dep.deployment_id}`}
+                    >
+                      {isRestarting
+                        ? <Loader2 className="w-3 h-3 mr-1.5 animate-spin" />
+                        : <RotateCcw className="w-3 h-3 mr-1.5" />}
+                      Restart now
                     </Button>
                   )}
 
@@ -1149,6 +1227,32 @@ export function DeploymentsTab() {
         destructive
         loading={stopDeployment.isPending}
         onConfirm={() => { if (stopTarget) handleStop(stopTarget.deployment_id); }}
+      />
+
+      <ConfirmDialog
+        open={!!restartNowTarget}
+        onOpenChange={(open) => { if (!open) setRestartNowTarget(null); }}
+        title="Restart this deployment now?"
+        description={
+          <>
+            <span className="font-mono text-foreground">
+              {restartNowTarget?.model_name || restartNowTarget?.deployment_id}
+            </span>{' '}
+            {restartNowTarget?.notebook_status === 'running'
+              ? 'is currently running'
+              : 'is currently active'}
+            . Restarting now stops its live Kaggle session and re-pushes the
+            same kernel, so the 12-hour session limit window starts over. The deployment id, worker
+            id and account
+            {restartNowTarget?.account_id ? ` (${restartNowTarget.account_id})` : ''} are
+            preserved. Any in-flight client requests to this deployment are interrupted.
+          </>
+        }
+        confirmLabel="Restart now"
+        confirmTestId="button-confirm-restart-now"
+        destructive={false}
+        loading={restartDeployment.isPending}
+        onConfirm={() => { if (restartNowTarget) handleRestartNow(restartNowTarget); }}
       />
 
       <ConfirmDialog

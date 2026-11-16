@@ -2333,6 +2333,16 @@ class Orchestrator:
     # Internal stops (rotation retirement, idle failover, scheduled cleanup,
     # scale-down) go through ``delete_deployment`` and are NOT user intent, so a
     # persistent deployment stopped that way is brought back up.
+    #
+    # A restart also supports a deployment that is CURRENTLY RUNNING. Because the
+    # kernel slug is deterministic, a running restart must first end the live
+    # Kaggle session and only then re-push the same slug (see
+    # ``_restart_deployment_in_place``): the new run is a brand-new Kaggle
+    # session, so the session clock — and the 12h session limit window — starts
+    # over. Stopping first is what makes that safe: both sessions would share one
+    # WORKER_ID, and two live workers with the same id fight over the proxy
+    # WebSocket and double GPU usage. The auto-restart watchdog is unaffected:
+    # it only ever restarts terminal deployments, so it never performs the stop.
 
     async def stop_deployment(self, deployment_id: str) -> DeploymentState:
         """Stop a deployment *because the user asked for it* (UI Stop action).
@@ -2397,6 +2407,11 @@ class Orchestrator:
         an automatic restart must never silently discard a user Stop that raced
         with it (the watchdog detects that case and honours the stop).
 
+        Works for a terminal deployment *and* for one that is currently RUNNING:
+        a live Kaggle session is stopped first, then the same slug is re-pushed,
+        so the new run is a brand-new session and the session limit window
+        restarts (see ``_restart_deployment_in_place``).
+
         Restarting is claimed through ``_restarting_deployment_ids`` so a manual
         Restart and an automatic watchdog pass can never push the same kernel
         concurrently (they share the on-disk kernel directory and the slug).
@@ -2417,7 +2432,33 @@ class Orchestrator:
     async def _restart_deployment_in_place(
         self, deployment_id: str, clear_user_stop: bool = False
     ) -> DeploymentState:
-        """Restart body. Callers must already hold this deployment's claim."""
+        """Restart a deployment's Kaggle kernel in place.
+
+        Callers must already hold this deployment's claim.
+
+        A RUNNING (or otherwise active) deployment is supported: the live Kaggle
+        session is stopped first and only then is the same kernel slug re-pushed.
+        The order matters because the slug is deterministic
+        (``orchestrated-inference-<id>``): a plain re-push would leave the
+        previous session (and its worker) alive next to the new one, and both
+        sessions would share one WORKER_ID (``<account>-<deployment_id>``), so
+        they would fight over the proxy WebSocket and double GPU usage. Stopping
+        first means the new session's worker is the only claimant (the proxy's
+        ``websocket.takeover_guard_seconds``, default 12s, covers the brief
+        residue of an unclean drop). The freshly pushed run is a genuinely new
+        Kaggle session, so the session clock — and therefore the 12h session
+        limit window — is reset.
+
+        If the live session cannot be stopped the restart is aborted with a 502
+        and NOTHING is pushed or mutated: a second session must never be started
+        while the old one may still be running, and the deployment is left
+        untouched so the operator can retry. The notebook is generated up-front
+        for the same reason: a generation failure aborts before the live session
+        is torn down.
+
+        The persistent auto-restart watchdog is unaffected: it only ever restarts
+        terminal deployments, so it never takes the stop path.
+        """
         deployment = self.deployments.get(deployment_id)
         if deployment is None:
             raise HTTPException(status_code=404, detail="Deployment not found")
@@ -2453,13 +2494,49 @@ class Orchestrator:
                 detail=f"Account '{deployment.account_id}' has no kaggle_api_token; cannot restart deployment.",
             )
 
+        # Generate the notebook UP-FRONT, i.e. BEFORE the live session is torn
+        # down. A generation failure must abort the restart while the running
+        # session is still untouched, rather than stopping the session and then
+        # dying with nothing re-pushed (which would leave the deployment dead).
+        notebook_json = self.generator.generate(deployment, self.config)
+
+        # A restart of a STILL-LIVE session must end that session before pushing
+        # again. See this method's docstring: the slug is deterministic, so a
+        # bare re-push would leave the old session running alongside the new one,
+        # and both would claim the same WORKER_ID (WS fight + double GPU usage).
+        # Stopping first is also what genuinely restarts the Kaggle session
+        # clock (and its 12h session limit window).
+        #
+        # A failed stop aborts the restart (502) BEFORE anything is mutated:
+        # never start a second session that would compete with the old one. This
+        # is NOT a user stop — ``user_stopped`` is not latched and the recorded
+        # status is left as-is.
+        if deployment.notebook_id and is_active_deployment_status(deployment.notebook_status):
+            try:
+                await self.kaggle.stop_notebook(deployment, account)
+            except Exception as e:
+                reason = str(getattr(e, "detail", None) or e) or e.__class__.__name__
+                logger.error(
+                    f"restart_deployment: could not stop the live Kaggle session for "
+                    f"deployment {deployment_id} (notebook {deployment.notebook_id}): "
+                    f"{reason}. Not re-pushing; the deployment was left untouched."
+                )
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"Could not stop the running Kaggle session for deployment "
+                        f"'{deployment_id}' (notebook '{deployment.notebook_id}'): {reason}. "
+                        f"The deployment was left untouched — it was not restarted; "
+                        f"please retry."
+                    ),
+                )
+
         logger.info(
             f"Restarting deployment {deployment_id} on account {account.username} "
             f"(in-place kernel re-push)..."
         )
         restart_ts = time.time()
 
-        notebook_json = self.generator.generate(deployment, self.config)
         notebook_id, notebook_url = await self.kaggle.upload_notebook(
             account, notebook_json, deployment, self.config
         )

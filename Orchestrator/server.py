@@ -713,8 +713,20 @@ async def undeploy(deployment_id: str):
 async def restart_deployment(deployment_id: str):
     """Restart a deployment's Kaggle kernel in place (same id/worker/account).
 
+    Works for a terminal deployment AND for one that is currently running: for a
+    live session the existing Kaggle session is stopped first, then the SAME
+    kernel slug is re-pushed, so the new run is a brand-new session and the
+    session limit window (12h) starts over. The deployment id, worker id and
+    account are preserved.
+
     Also clears a latched user Stop, so this is how a stopped persistent
     deployment is brought back up explicitly.
+
+    Errors: 400 when the deployment has no rebuildable workload definition or
+    the llama-server binary pin is missing, 404 when the deployment is unknown,
+    409 when a restart is already in progress for it, and 502 when a required
+    upstream operation failed (the running Kaggle session could not be stopped,
+    or the kernel could not be re-pushed).
     """
     orch = get_orchestrator()
     deployment = await orch.restart_deployment(deployment_id, clear_user_stop=True)

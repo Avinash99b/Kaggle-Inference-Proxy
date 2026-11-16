@@ -293,12 +293,15 @@ paths:
       operationId: restartDeployment
       tags:
       - deployments
-      summary: Restart a deployment in place
+      summary: Restart a deployment in place (running or terminal)
       description: >
         Re-pushes the deployment's existing Kaggle kernel (same notebook slug),
         starting a fresh run while preserving the deployment id, worker id and
-        account. Also clears a latched user Stop, so this is how a stopped
-        persistent deployment is brought back up explicitly.
+        account. For a deployment that is currently RUNNING, the live Kaggle
+        session is stopped first and the same kernel slug is then re-pushed, so
+        the new run is a genuinely new Kaggle session and the session limit
+        window (12h) starts over. Also clears a latched user Stop, so this is how
+        a stopped persistent deployment is brought back up explicitly.
       parameters:
       - name: deploymentId
         in: path
@@ -307,13 +310,19 @@ paths:
           type: string
       responses:
         '200':
-          description: Deployment restarted
+          description: >
+            Deployment restarted. For a running deployment the live session was
+            stopped and the same kernel slug re-pushed, resetting the session
+            limit window. The response body shape is unchanged.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/RestartResult'
         '400':
-          description: The deployment's account is unavailable for a restart
+          description: >
+            The deployment has no rebuildable workload definition, or its account
+            is unavailable for a restart, or (for model workloads) the
+            llama-server binary pin is not configured.
           content:
             application/json:
               schema:
@@ -324,8 +333,16 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: A restart is already in progress for this deployment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '502':
-          description: Orchestrator unreachable
+          description: >
+            A required upstream operation failed: the running Kaggle session
+            could not be stopped, or the kernel could not be re-pushed.
           content:
             application/json:
               schema:

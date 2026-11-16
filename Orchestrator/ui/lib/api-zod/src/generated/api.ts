@@ -263,8 +263,8 @@ export const DeleteDeploymentResponse = zod.object({
 
 
 /**
- * Re-pushes the deployment's existing Kaggle kernel (same notebook slug), starting a fresh run while preserving the deployment id, worker id and account. Also clears a latched user Stop, so this is how a stopped persistent deployment is brought back up explicitly.
- * @summary Restart a deployment in place
+ * Re-pushes the deployment's existing Kaggle kernel (same notebook slug), starting a fresh run while preserving the deployment id, worker id and account. For a deployment that is currently RUNNING, the live Kaggle session is stopped first and the same kernel slug is then re-pushed, so the new run is a genuinely new Kaggle session and the session limit window (12h) starts over. Also clears a latched user Stop, so this is how a stopped persistent deployment is brought back up explicitly.
+ * @summary Restart a deployment in place (running or terminal)
  */
 export const RestartDeploymentParams = zod.object({
   "deploymentId": zod.coerce.string()

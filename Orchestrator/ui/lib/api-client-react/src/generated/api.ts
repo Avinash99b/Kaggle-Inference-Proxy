@@ -763,8 +763,8 @@ export const getRestartDeploymentUrl = (deploymentId: string,) => {
 }
 
 /**
- * Re-pushes the deployment's existing Kaggle kernel (same notebook slug), starting a fresh run while preserving the deployment id, worker id and account. Also clears a latched user Stop, so this is how a stopped persistent deployment is brought back up explicitly.
- * @summary Restart a deployment in place
+ * Re-pushes the deployment's existing Kaggle kernel (same notebook slug), starting a fresh run while preserving the deployment id, worker id and account. For a deployment that is currently RUNNING, the live Kaggle session is stopped first and the same kernel slug is then re-pushed, so the new run is a genuinely new Kaggle session and the session limit window (12h) starts over. Also clears a latched user Stop, so this is how a stopped persistent deployment is brought back up explicitly.
+ * @summary Restart a deployment in place (running or terminal)
  */
 export const restartDeployment = async (deploymentId: string, options?: RequestInit): Promise<RestartResult> => {
 
@@ -813,7 +813,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RestartDeploymentMutationError = ErrorType<ErrorResponse>
 
     /**
- * @summary Restart a deployment in place
+ * @summary Restart a deployment in place (running or terminal)
  */
 export const useRestartDeployment = <TError = ErrorType<ErrorResponse>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof restartDeployment>>, TError,{deploymentId: string}, TContext>, request?: SecondParameter<typeof customFetch>}
