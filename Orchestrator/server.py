@@ -250,9 +250,16 @@ def _list_deployments_response(orch: Any, page: int, page_size: int,
         d for d in orch.deployments.values()
         if not status_filter or (d.notebook_status or "") == status_filter
     ]
-    # Deterministic newest-first. created_at is a float epoch; deployment_id
-    # breaks ties so the ordering is stable across identical timestamps.
-    deployments.sort(key=lambda d: (d.created_at, d.deployment_id), reverse=True)
+    # Newest SESSION first: an in-place restart advances started_at while the
+    # original created_at remains history. Fall back only for an unknown start
+    # (zero is valid), and break ties by id before slicing deterministic pages.
+    deployments.sort(
+        key=lambda d: (
+            d.started_at if d.started_at is not None else d.created_at,
+            d.deployment_id,
+        ),
+        reverse=True,
+    )
 
     total = len(deployments)
     total_pages = max(1, math.ceil(total / page_size)) if total else 0
@@ -760,14 +767,16 @@ async def refresh_status(deployment_id: str):
 
 
 async def download_deployment_notebook(deployment_id: str):
-    """Download the generated .ipynb notebook for a deployment.
+    """Download the .ipynb notebook for a deployment.
 
     For a *terminal* deployment (completed/errored/stopped/cancelled) the
-    executed notebook (with run outputs) is fetched from Kaggle first, so the
-    user can see what the run produced. Otherwise, resolution order is the
-    notebook written to disk during the Kaggle upload, then a fresh regeneration
-    (the current deployed form), then the raw workload_spec notebook as a
-    last-resort recovery.
+    authentic *executed* notebook is fetched from Kaggle — every original cell
+    and its execution outputs preserved, plus one appended diagnostic cell with
+    the complete raw Kaggle run log — so the user can see exactly what the run
+    produced. If that executed notebook cannot be retrieved, the endpoint falls
+    back (best-effort) to the notebook written to disk during the Kaggle upload,
+    then a fresh regeneration (the current deployed form), then the raw
+    workload_spec notebook as a last-resort recovery.
     """
     orch = get_orchestrator()
     if deployment_id not in orch.deployments:
@@ -1552,4 +1561,3 @@ def _mount_ui_if_available(app: FastAPI) -> None:
         if full_path and file_path.is_file():
             return FileResponse(str(file_path))
         return FileResponse(str(index_html_path))
-

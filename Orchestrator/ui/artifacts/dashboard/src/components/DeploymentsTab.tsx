@@ -14,7 +14,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
 import { formatDistanceToNow } from 'date-fns';
-import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, EyeOff, RotateCcw, Lock, Unlock, Trash2, Copy, ChevronLeft, ChevronRight, Download, Info, X, AlertCircle } from 'lucide-react';
+import { Loader2, Square, ExternalLink, RefreshCw, Box, Eye, RotateCcw, Lock, Unlock, Trash2, Copy, ChevronLeft, ChevronRight, Download, Info, X, AlertCircle } from 'lucide-react';
 import {
   Card,
   CardContent,
@@ -48,8 +48,6 @@ const ACTIVE_FILTER_COLORS: Record<string, string> = {
 
 type FilterKey = 'all' | (typeof ALL_STATUSES)[number];
 
-const THREE_MINUTES_MS = 3 * 60 * 1000;
-
 const TERMINAL_BULK_STATUSES = new Set(['completed', 'partially_completed', 'failed']);
 
 /** Human label + classes for each server-side bulk deploy job status. */
@@ -60,13 +58,6 @@ const BULK_JOB_STATUS_META: Record<string, { label: string; className: string }>
   partially_completed: { label: 'Partially completed', className: 'bg-amber-500/10 text-amber-400 border-amber-500/30' },
   failed: { label: 'Failed', className: 'bg-destructive/10 text-destructive-text border-destructive/30' },
 };
-
-/** A deployment is visible by default if it's running OR was created within the last 3 minutes. */
-function isDefaultVisible(dep: { notebook_status?: string | null; status?: string | null; created_at: number }): boolean {
-  const isRunning = (dep.notebook_status ?? dep.status) === 'running';
-  const isRecent = dep.created_at * 1000 > Date.now() - THREE_MINUTES_MS;
-  return isRunning || isRecent;
-}
 
 /**
  * Turn a restart failure into an actionable message.
@@ -113,7 +104,6 @@ export function DeploymentsTab() {
   const { invalidateAll, invalidateDeployments, invalidateAccounts } = useQueryInvalidation();
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const [showAll, setShowAll] = useState(false);
   const [redeployTarget, setRedeployTarget] = useState<Deployment | null>(null);
   const [redeployLoadingId, setRedeployLoadingId] = useState<string | null>(null);
   const [lockingId, setLockingId] = useState<string | null>(null);
@@ -191,6 +181,14 @@ export function DeploymentsTab() {
     });
   };
 
+  // Follow the fresh session out of its historical page/status filter only
+  // after a successful manual restart. Polls and failures keep navigation intact.
+  const handleRestartSuccess = () => {
+    setActiveFilter('all');
+    setPage(1);
+    invalidateAll();
+  };
+
   // Restart re-pushes the same Kaggle kernel, so the deployment id is preserved.
   // It also clears a latched user Stop on a persistent deployment.
   const handleRestart = (dep: Deployment) => {
@@ -200,7 +198,7 @@ export function DeploymentsTab() {
           title: 'Deployment restarting',
           description: `Re-pushing the same kernel for ${dep.model_name || dep.deployment_id}.`,
         });
-        invalidateAll();
+        handleRestartSuccess();
       },
       onError: (error) => {
         toast({
@@ -226,7 +224,7 @@ export function DeploymentsTab() {
             `kernel was re-pushed, so the session limit window restarted.`,
         });
         setRestartNowTarget(null);
-        invalidateAll();
+        handleRestartSuccess();
       },
       onError: (error) => {
         // Keep the dialog open so the actionable message can be retried.
@@ -436,14 +434,9 @@ export function DeploymentsTab() {
     );
   };
 
-  // Server returns only this page's lightweight, already-filtered records,
-  // newest-first. Keep a defensive client sort so ties/clock skew stay stable.
-  const pageDeployments = useMemo(
-    () => data?.deployments
-      ? [...data.deployments].sort((a, b) => b.created_at - a.created_at)
-      : [],
-    [data],
-  );
+  // Show every record on the selected status/page, preserving the server's
+  // deterministic latest-session-first order (not historical creation order).
+  const pageDeployments = data?.deployments ?? [];
 
   const total = data?.total ?? 0;
   const totalPages = data?.total_pages ?? 0;
@@ -467,34 +460,24 @@ export function DeploymentsTab() {
     return ['all', ...ALL_STATUSES.filter(s => present.has(s))] as FilterKey[];
   }, [statusCounts]);
 
-  // Apply the show-all toggle: when off, hide non-running deployments older
-  // than 3 min. Server-side filtering already restricts by status.
-  const visibleDeployments = useMemo(
-    () => showAll ? pageDeployments : pageDeployments.filter(isDefaultVisible),
-    [pageDeployments, showAll],
-  );
-
-  const hiddenCount = pageDeployments.length - visibleDeployments.length;
-
-  // NOTE: "all" intentionally means all *currently visible* cards on the
-  // current server-side page after the active status filter and showAll hiding,
-  // NOT all pages/global rows. It uses `visibleDeployments` exactly.
+  // "Select all" means this server-side page after the active status filter,
+  // NOT all pages/global rows. Prior-page selections remain keyed by id.
   const allVisibleSelected =
-    visibleDeployments.length > 0 &&
-    visibleDeployments.every((dep) => selected.has(dep.deployment_id));
+    pageDeployments.length > 0 &&
+    pageDeployments.every((dep) => selected.has(dep.deployment_id));
   const someVisibleSelected =
-    !allVisibleSelected && visibleDeployments.some((dep) => selected.has(dep.deployment_id));
+    !allVisibleSelected && pageDeployments.some((dep) => selected.has(dep.deployment_id));
 
   const toggleSelectAllVisible = (checked: boolean) => {
     setSelected((prev) => {
       const next = new Map(prev);
       if (checked) {
-        for (const dep of visibleDeployments) {
+        for (const dep of pageDeployments) {
           next.set(dep.deployment_id, dep.model_name || dep.deployment_id);
         }
       } else {
         // Remove only ids visible right now; prior-page selections are kept.
-        for (const dep of visibleDeployments) next.delete(dep.deployment_id);
+        for (const dep of pageDeployments) next.delete(dep.deployment_id);
       }
       return next;
     });
@@ -510,8 +493,8 @@ export function DeploymentsTab() {
       {/* Header */}
       <div className="flex flex-wrap justify-between items-start gap-3">
         <div>
-          <h2 className="text-lg font-semibold tracking-tight text-foreground">Active Deployments</h2>
-          <p className="text-sm text-muted-foreground">Monitor and manage your running model instances.</p>
+          <h2 className="text-lg font-semibold tracking-tight text-foreground">Deployments</h2>
+          <p className="text-sm text-muted-foreground">Monitor current sessions and deployment history.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label
@@ -522,7 +505,7 @@ export function DeploymentsTab() {
               id="select-all-deployments"
               checked={allVisibleSelected ? true : someVisibleSelected ? 'indeterminate' : false}
               onCheckedChange={(checked) => toggleSelectAllVisible(checked === true)}
-              disabled={visibleDeployments.length === 0}
+              disabled={pageDeployments.length === 0}
               aria-label="Select all deployments visible on this page"
               data-testid="checkbox-select-all-deployments"
             />
@@ -545,21 +528,6 @@ export function DeploymentsTab() {
           >
             <Trash2 className="w-3.5 h-3.5" />
             Delete selected
-          </Button>
-          <Button
-            variant={showAll ? 'secondary' : 'ghost'}
-            size="sm"
-            onClick={() => setShowAll(v => !v)}
-            className={cn(
-              'gap-1.5 h-8 px-2.5 text-xs font-mono border',
-              showAll
-                ? 'border-border/80 text-foreground'
-                : 'border-border/40 text-muted-foreground hover:text-foreground',
-            )}
-            data-testid="button-show-all"
-          >
-            {showAll ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            {showAll ? 'Showing all' : 'Show all'}
           </Button>
           <Button
             variant="outline"
@@ -717,19 +685,6 @@ export function DeploymentsTab() {
         </div>
       )}
 
-      {/* Hidden count hint */}
-      {!isLoading && !showAll && hiddenCount > 0 && (
-        <div className="flex items-center gap-2 text-xs text-muted-foreground font-mono px-1">
-          <EyeOff className="w-3 h-3 shrink-0" />
-          <span>
-            {hiddenCount} older, non-running deployment{hiddenCount !== 1 ? 's' : ''} on this page hidden —{' '}
-            <button onClick={() => setShowAll(true)} className="text-primary hover:underline">
-              show all
-            </button>
-          </span>
-        </div>
-      )}
-
       {/* Content */}
       {isError ? (
         <QueryErrorState
@@ -748,43 +703,29 @@ export function DeploymentsTab() {
             </Card>
           ))}
         </div>
-      ) : visibleDeployments.length === 0 ? (
+      ) : pageDeployments.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20 text-center border rounded-lg bg-card/50 border-dashed border-border/60">
           <Box className="w-10 h-10 text-muted-foreground/30 mb-4" />
           {overallTotal === 0 ? (
             <>
-              <h3 className="text-lg font-medium text-foreground">No active deployments</h3>
+              <h3 className="text-lg font-medium text-foreground">No deployments</h3>
               <p className="text-sm text-muted-foreground mt-1 max-w-sm">
-                Deploy a model from the accounts tab to see it here.
+                Deploy a workload from the accounts tab to see it here.
               </p>
-            </>
-          ) : hiddenCount > 0 ? (
-            <>
-              <h3 className="text-lg font-medium text-foreground">All older deployments are hidden</h3>
-              <p className="text-sm text-muted-foreground mt-1 max-w-sm">
-                {hiddenCount} deployment{hiddenCount !== 1 ? 's' : ''} older than 3 minutes
-                {activeFilter !== 'all' ? ` with status "${activeFilter}"` : ''}{' '}
-                {hiddenCount !== 1 ? 'are' : 'is'} hidden.
-              </p>
-              <button
-                onClick={() => setShowAll(true)}
-                className="mt-3 text-xs text-primary hover:underline font-mono"
-              >
-                Show all
-              </button>
             </>
           ) : (
             <>
               <h3 className="text-lg font-medium text-foreground">No matching deployments</h3>
               <p className="text-sm text-muted-foreground mt-1">
-                No deployments with status <span className="font-mono">"{activeFilter}"</span>.
+                No deployments on page {currentPage}
+                {activeFilter !== 'all' ? ` with status "${activeFilter}"` : ''}.
               </p>
             </>
           )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {visibleDeployments.map((dep) => {
+          {pageDeployments.map((dep) => {
             const notebookStatus: string = dep.notebook_status ?? dep.status ?? 'unknown';
             const isRunning = notebookStatus === 'running';
             const isPending = stopDeployment.isPending && stopDeployment.variables?.deploymentId === dep.deployment_id;
@@ -800,6 +741,8 @@ export function DeploymentsTab() {
             // A record reconstructed from Kaggle alone has no workload spec and
             // cannot be restarted/redeployed in place.
             const isRecovered = !!dep.recovered_from_kaggle;
+            const sessionTimestamp = dep.started_at ?? dep.created_at;
+            const timestampLabel = dep.started_at != null ? 'Session started' : 'Created';
 
             return (
               <Card
@@ -860,10 +803,11 @@ export function DeploymentsTab() {
                       </Button>
                     </div>
                     <span
-                      className="text-xs text-muted-foreground font-mono"
-                      title={new Date(dep.created_at * 1000).toISOString()}
+                      className="text-xs text-muted-foreground font-mono text-right"
+                      title={`${timestampLabel}: ${new Date(sessionTimestamp * 1000).toISOString()}`}
                     >
-                      {formatDistanceToNow(new Date(dep.created_at * 1000), { addSuffix: true })}
+                      {timestampLabel}{' '}
+                      {formatDistanceToNow(new Date(sessionTimestamp * 1000), { addSuffix: true })}
                     </span>
                   </div>
                   <CardTitle className="text-base truncate text-foreground flex items-center justify-between" title={dep.model_name || ''}>

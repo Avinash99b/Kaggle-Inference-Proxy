@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import unittest
+from unittest.mock import AsyncMock, MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../Orchestrator")))
@@ -26,7 +27,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../P
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from Orchestrator.config import DeploymentState, OrchestratorConfig  # noqa: E402
+from Orchestrator.config import AccountState, DeploymentState, OrchestratorConfig  # noqa: E402
 from Orchestrator.worker_pool import Orchestrator  # noqa: E402
 from Orchestrator import server as orch_server  # noqa: E402
 from Orchestrator.server import (  # noqa: E402
@@ -69,7 +70,7 @@ class TestListDeploymentsPure(unittest.TestCase):
         self.assertEqual(res["page_size"], 25)
         self.assertEqual(res["total_pages"], 3)
         self.assertEqual(len(res["deployments"]), 25)
-        # Newest-first: highest created_at (dep-059) comes first.
+        # Unknown session starts fall back to created_at (dep-059 is newest).
         self.assertEqual(res["deployments"][0]["deployment_id"], "dep-059")
         self.assertEqual(res["deployments"][-1]["deployment_id"], "dep-035")
 
@@ -85,6 +86,63 @@ class TestListDeploymentsPure(unittest.TestCase):
                             for d in res["deployments"]))
         self.assertEqual(res["status_counts"]["running"], 30)
         self.assertEqual(res["status_counts"]["completed"], 30)
+
+    def test_recent_session_moves_old_record_to_first_page_in_every_status(self):
+        dep = self.orch.deployments["dep-000"]
+        original_created = dep.created_at
+        dep.started_at = 2000.0
+        for status in ("creating", "created", "queued", "running", "completed"):
+            with self.subTest(status=status):
+                dep.notebook_status = status
+                first = _list_deployments_response(self.orch, 1, 25, None)
+                self.assertEqual(first["deployments"][0]["deployment_id"], dep.deployment_id)
+                self.assertEqual(first["deployments"][0]["created_at"], original_created)
+                self.assertEqual(first["deployments"][0]["started_at"], 2000.0)
+                self.assertEqual(first["total"], 60)
+                self.assertEqual(first["total_pages"], 3)
+                ids = [
+                    d["deployment_id"]
+                    for page in range(1, 4)
+                    for d in _list_deployments_response(self.orch, page, 25, None)["deployments"]
+                ]
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertEqual(set(ids), set(self.orch.deployments))
+                self.assertNotIn(dep.deployment_id, ids[25:])
+
+    def test_session_timestamp_fallback_preserves_zero(self):
+        self.orch.deployments = {
+            "zero": DeploymentState(deployment_id="zero", created_at=5000.0, started_at=0.0),
+            "unknown": DeploymentState(deployment_id="unknown", created_at=2000.0, started_at=None),
+            "session": DeploymentState(deployment_id="session", created_at=4000.0, started_at=1000.0),
+        }
+        res = _list_deployments_response(self.orch, 1, 25, None)
+        self.assertEqual([d["deployment_id"] for d in res["deployments"]],
+                         ["unknown", "session", "zero"])
+
+    def test_equal_session_timestamps_break_ties_by_id_before_pagination(self):
+        # Mixed known/unknown starts, unequal creation dates and insertion order
+        # must not influence equal effective timestamps.
+        self.orch.deployments = {
+            "dep-b": DeploymentState(deployment_id="dep-b", created_at=20.0, started_at=100.0),
+            "dep-a": DeploymentState(deployment_id="dep-a", created_at=100.0, started_at=None),
+            "dep-c": DeploymentState(deployment_id="dep-c", created_at=10.0, started_at=100.0),
+        }
+        ids = [
+            _list_deployments_response(self.orch, page, 1, None)["deployments"][0]["deployment_id"]
+            for page in range(1, 4)
+        ]
+        self.assertEqual(ids, ["dep-c", "dep-b", "dep-a"])
+
+    def test_status_filter_keeps_global_counts_and_orders_before_pagination(self):
+        dep = self.orch.deployments["dep-000"]
+        dep.started_at = 2000.0
+        res = _list_deployments_response(self.orch, 1, 5, "running")
+        self.assertEqual(res["deployments"][0]["deployment_id"], "dep-000")
+        self.assertEqual(res["total"], 30)
+        self.assertEqual(res["total_pages"], 6)
+        self.assertEqual(len(res["deployments"]), 5)
+        self.assertEqual(res["status_counts"], {"running": 30, "completed": 30})
+        self.assertTrue(all(d["notebook_status"] == "running" for d in res["deployments"]))
 
     def test_no_workload_spec_in_list_records(self):
         res = _list_deployments_response(self.orch, 1, 25, None)
@@ -172,6 +230,78 @@ class TestListDeploymentsRoute(unittest.TestCase):
         self.assertEqual(data["page"], 1)
         self.assertEqual(data["page_size"], 25)
         self.assertEqual(len(data["deployments"]), 25)
+
+
+class TestRestartSessionPagination(unittest.TestCase):
+    def test_restart_endpoint_promotes_same_record_with_stale_or_missing_run_time(self):
+        for old_status in ("completed", "running"):
+            for previous_run in (None, time.time() - 10 * 86400):
+                with self.subTest(old_status=old_status, previous_run=previous_run):
+                    orch = Orchestrator()
+                    orch.config = OrchestratorConfig(
+                        proxy_url="http://127.0.0.1:8000",
+                        proxy_shared_secret="test_secret",
+                        orchestrator_api_shared_secret=SECRET,
+                    )
+                    orch.runtime_settings.llama_server_binary_sha256 = "a" * 64
+                    orch.accounts["acc"] = AccountState(username="acc", kaggle_api_token="KGAT_test")
+                    now = time.time()
+                    dep = _make_deployment(0, old_status)
+                    dep.created_at = now - 10 * 86400
+                    dep.started_at = dep.created_at
+                    dep.notebook_id = f"orchestrated-inference-{dep.deployment_id}"
+                    dep.notebook_url = f"https://www.kaggle.com/code/acc/{dep.notebook_id}"
+                    original = (dep.deployment_id, dep.account_id, dep.worker_id,
+                                dep.created_at, dep.notebook_id)
+                    orch.deployments[dep.deployment_id] = dep
+                    for i in range(1, 61):
+                        newer = _make_deployment(i, "completed")
+                        newer.created_at = now - i * 60
+                        orch.deployments[newer.deployment_id] = newer
+                    orch._rebuild_deployment_index()
+                    orch.generator = MagicMock()
+                    orch.generator.generate.return_value = {"cells": [], "metadata": {}}
+                    orch.save_state = MagicMock()  # No disk/Redis writes.
+                    orch.websocket.broadcast = AsyncMock()
+                    orch.kaggle.stop_notebook = AsyncMock()
+                    orch.kaggle.upload_notebook = AsyncMock(return_value=(dep.notebook_id, dep.notebook_url))
+                    orch.kaggle.get_notebook_last_run_time = AsyncMock(return_value=previous_run)
+                    orch.kaggle.get_notebook_status = AsyncMock(return_value="running")
+                    client = TestClient(create_app(orch))
+                    headers = {"Authorization": f"Bearer {SECRET}"}
+                    before_page = client.get("/api/deployments", headers=headers).json()
+                    self.assertNotIn(dep.deployment_id,
+                                     [d["deployment_id"] for d in before_page["deployments"]])
+
+                    before_restart = time.time()
+                    response = client.post(f"/api/deployments/{dep.deployment_id}/restart", headers=headers)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["deployment_id"], dep.deployment_id)
+                    self.assertEqual(response.json()["account_id"], dep.account_id)
+                    self.assertEqual(response.json()["worker_id"], dep.worker_id)
+                    self.assertIs(orch.deployments[dep.deployment_id], dep)
+                    self.assertEqual((dep.deployment_id, dep.account_id, dep.worker_id,
+                                      dep.created_at, dep.notebook_id), original)
+                    self.assertGreaterEqual(dep.started_at, before_restart)
+                    self.assertNotIn(dep.deployment_id, orch._restarting_deployment_ids)
+                    orch.kaggle.upload_notebook.assert_awaited_once()
+                    self.assertEqual(orch.kaggle.stop_notebook.await_count,
+                                     1 if old_status == "running" else 0)
+                    self.assertIn("deployment_restarted",
+                                  [c.args[0]["event"] for c in orch.websocket.broadcast.await_args_list])
+
+                    for expected_status in ("created", "running"):
+                        if expected_status == "running":
+                            refresh = client.post(f"/api/deployments/{dep.deployment_id}/refresh-status",
+                                                  headers=headers)
+                            self.assertEqual(refresh.status_code, 200)
+                        page = client.get("/api/deployments", headers=headers).json()
+                        self.assertEqual(page["deployments"][0]["deployment_id"], dep.deployment_id)
+                        self.assertEqual(page["deployments"][0]["notebook_status"], expected_status)
+                        self.assertEqual(page["deployments"][0]["created_at"], original[3])
+                        filtered = client.get("/api/deployments", headers=headers,
+                                              params={"status": expected_status}).json()
+                        self.assertEqual(filtered["deployments"][0]["deployment_id"], dep.deployment_id)
 
 
 if __name__ == "__main__":

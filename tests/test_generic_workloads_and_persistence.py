@@ -490,6 +490,54 @@ class TestGenericWorkloadLaunchers(unittest.TestCase):
         # Non-list input yields an empty list rather than raising.
         self.assertEqual(strip_managed_notebook_cells(None), [])
 
+    def test_diagnostic_cell_is_managed_and_stripped_on_redeploy(self):
+        """The download-only execution-diagnostics cell must never be executed.
+
+        A downloaded (authentic executed) notebook carries one managed
+        diagnostic cell. Re-uploading/redeploying it must strip that cell while
+        preserving every user cell and its outputs.
+        """
+        from Orchestrator.deployment import is_managed_notebook_cell
+        from Orchestrator.notebook_diagnostics import (
+            NB_DIAGNOSTIC_CELL_ID,
+            build_diagnostic_cell,
+        )
+
+        diag = build_diagnostic_cell("some raw log", log_available=True)
+        self.assertTrue(is_managed_notebook_cell(diag))
+        self.assertEqual(diag["id"], NB_DIAGNOSTIC_CELL_ID)
+
+        user_cell = {
+            "cell_type": "code",
+            "id": "user-cell",
+            "source": ["print('user result')\n"],
+            "metadata": {},
+            "execution_count": 1,
+            "outputs": [{"output_type": "stream", "name": "stdout", "text": ["user result\n"]}],
+        }
+        downloaded = {
+            "cells": [user_cell, diag],
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        dep = DeploymentState(
+            deployment_id="dep-nb-diag",
+            account_id="acc-1",
+            workload_type=WORKLOAD_TYPE_NOTEBOOK,
+            workload_spec={"notebook_json": downloaded},
+        )
+        out = self.generator.generate(dep, self.config)
+
+        ids = [c.get("id") for c in out["cells"] if isinstance(c, dict)]
+        self.assertNotIn(NB_DIAGNOSTIC_CELL_ID, ids)
+        # User cell (and its outputs) preserved exactly once.
+        user_cells = [c for c in out["cells"] if c.get("id") == "user-cell"]
+        self.assertEqual(len(user_cells), 1)
+        self.assertEqual(user_cells[0]["outputs"], user_cell["outputs"])
+        full_text = "\n".join("".join(c["source"]) for c in out["cells"])
+        self.assertNotIn("[orchestrator] Execution diagnostics", full_text)
+
     def test_live_quota_view_and_redis_save(self):
         """Verify api.quota_view parsing and Redis saving with time.time()."""
         from Orchestrator.kaggle_auth import KaggleService

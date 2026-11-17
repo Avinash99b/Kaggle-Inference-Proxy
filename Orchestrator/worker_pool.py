@@ -3789,10 +3789,17 @@ class Orchestrator:
         """Like :meth:`get_notebook_download`, but prefers the *executed* notebook.
 
         For a terminal deployment (completed/errored/stopped/cancelled) the user
-        wants to see the run output, so try to fetch the notebook as executed on
-        Kaggle first. Any failure to obtain it (missing account/token, permission
-        denied, no output, timeout) silently falls back to the local
-        source/regenerated notebook, so the endpoint contract is unchanged.
+        wants to see what the run produced, so the authentic executed notebook
+        (every original cell/output preserved, plus one diagnostic cell carrying
+        the complete raw Kaggle run log) is fetched from Kaggle first. Any
+        failure to obtain it (missing account/token, permission denied, no
+        artifact, malformed notebook, timeout, or a stale/mismatched run) warns
+        clearly and falls back to the local source/regenerated notebook, so the
+        endpoint contract is unchanged.
+
+        A successful fetch is returned even when only the run log was missing —
+        ``download_notebook_output`` appends an explicit log-unavailable note in
+        that case instead of pretending the notebook is logless.
         """
         if is_terminal_deployment_status(deployment.notebook_status):
             account = self.accounts.get(deployment.account_id)
@@ -3812,5 +3819,10 @@ class Orchestrator:
                     deployment.model_name or deployment.deployment_id
                 )
                 return filename, payload
+            logger.warning(
+                f"Kaggle executed notebook unavailable for terminal deployment "
+                f"{deployment.deployment_id} (status={deployment.notebook_status!r}); "
+                f"serving the local source/regenerated notebook instead."
+            )
 
         return self.get_notebook_download(deployment)

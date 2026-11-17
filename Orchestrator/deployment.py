@@ -39,6 +39,10 @@ try:
         WORKLOAD_TYPE_NOTEBOOK,
         VALID_WORKLOAD_TYPES,
     )
+    from Orchestrator.notebook_diagnostics import (
+        NB_DIAGNOSTIC_CELL_ID,
+        NB_DIAGNOSTIC_CELL_MARKER,
+    )
 except (ImportError, ValueError):
     from config import (  # type: ignore
         DeploymentState,
@@ -47,6 +51,10 @@ except (ImportError, ValueError):
         WORKLOAD_TYPE_SCRIPT,
         WORKLOAD_TYPE_NOTEBOOK,
         VALID_WORKLOAD_TYPES,
+    )
+    from notebook_diagnostics import (  # type: ignore
+        NB_DIAGNOSTIC_CELL_ID,
+        NB_DIAGNOSTIC_CELL_MARKER,
     )
 
 logger = logging.getLogger(__name__)
@@ -83,6 +91,11 @@ def _read_optional_source(path: Path) -> Optional[str]:
 # managed cells), regeneration must strip any pre-existing managed cells before
 # merging fresh ones. Otherwise every redeploy duplicates them.
 #
+# The download-only execution-diagnostics cell (full raw Kaggle run log, see
+# notebook_diagnostics.py) is managed too: a downloaded executed notebook may be
+# re-uploaded/redeployed, and that cell is NOT executable and must never be
+# carried into a fresh run.
+#
 # Managed cells are identified by their exact stable cell id (preferred) or by
 # a reserved orchestrator source marker (legacy cells deployed before ids were
 # stable). These markers are exact and specific; a generic user cell such as a
@@ -96,6 +109,10 @@ NB_MANAGED_CELL_IDS = frozenset({
     NB_INJECTED_ENV_CELL_ID,
     NB_INJECTED_REQS_CELL_ID,
     NB_INJECTED_KEEPALIVE_CELL_ID,
+    # The download-only execution-diagnostics cell (full raw run log). It is
+    # appended to a downloaded executed notebook and must be stripped before a
+    # redeploy so it is never executed or carried into a fresh run.
+    NB_DIAGNOSTIC_CELL_ID,
 })
 
 NB_INJECTED_ENV_MARKER = "[orchestrator] Injected notebook environment with"
@@ -108,6 +125,9 @@ NB_MANAGED_CELL_MARKERS = (
     NB_INJECTED_ENV_MARKER,
     NB_INJECTED_REQS_MARKER,
     NB_INJECTED_KEEPALIVE_MARKER,
+    # Exact reserved marker of the download-only diagnostic cell (legacy form
+    # without the stable id).
+    NB_DIAGNOSTIC_CELL_MARKER,
 )
 
 
