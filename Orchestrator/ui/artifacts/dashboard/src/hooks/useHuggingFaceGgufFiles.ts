@@ -36,10 +36,16 @@ interface HfTreeEntry {
  * gated/private repos are accessible with the server-side HF token. Sizes are
  * enriched best-effort from the public HF tree API; if that call fails (gated
  * repo, rate limit) we degrade gracefully to paths without sizes.
+ *
+ * `recursive=true` is required so files nested in per-quantization subfolders
+ * (e.g. `UD-Q4_K_M/name.gguf`) are included; the top-level listing would return
+ * only directories for such repos and leave every size at 0.
  */
 async function fetchSizes(repo: string): Promise<Record<string, number>> {
   const encodedRepo = repo.split('/').map(encodeURIComponent).join('/');
-  const res = await fetch(`https://huggingface.co/api/models/${encodedRepo}/tree/main`);
+  const res = await fetch(
+    `https://huggingface.co/api/models/${encodedRepo}/tree/main?recursive=true`,
+  );
   if (!res.ok) return {};
   const entries: HfTreeEntry[] = await res.json();
   const sizes: Record<string, number> = {};

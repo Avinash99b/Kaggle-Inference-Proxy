@@ -16,6 +16,7 @@ import ast
 import json
 import logging
 import os
+import re
 import sys
 import time
 from collections import OrderedDict
@@ -58,6 +59,26 @@ except (ImportError, ValueError):
     )
 
 logger = logging.getLogger(__name__)
+
+# The HuggingFace tree endpoint paginates large listings and advertises the
+# continuation URL in the standard ``Link`` header; cap how many pages we will
+# follow so a malformed/hostile header can never loop forever.
+_HF_TREE_MAX_PAGES = 50
+_HF_TREE_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+
+
+def _hf_tree_next_link(link_header: Optional[str]) -> Optional[str]:
+    """Extract the ``rel="next"`` URL from a HuggingFace tree ``Link`` header.
+
+    Returns ``None`` when there is no continuation page.
+    """
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        match = _HF_TREE_NEXT_LINK_RE.search(part)
+        if match:
+            return match.group(1)
+    return None
 
 
 def _lines_with_newlines(text: str) -> List[str]:
@@ -773,8 +794,46 @@ class HuggingFaceService:
         while len(self._cache) > self.max_cache_size:
             self._cache.popitem(last=False)
 
+    async def _list_tree_entries(self, repo: str, headers: dict) -> List[dict]:
+        """List every entry of ``repo`` recursively, following pagination.
+
+        ``?recursive=true`` makes the tree endpoint return files nested inside
+        subfolders (e.g. one directory per quantization) as full relative
+        paths, so repos that group their GGUFs into folders are listed
+        completely. Large listings are paginated; the ``rel="next"`` link is
+        followed (bounded) so no file is dropped.
+        """
+        base = f"https://huggingface.co/api/models/{repo}/tree/main"
+        next_url: Optional[str] = f"{base}?recursive=true"
+        entries: List[dict] = []
+        seen: set = set()
+        while next_url and next_url not in seen and len(seen) < _HF_TREE_MAX_PAGES:
+            seen.add(next_url)
+            response = await self._client.get(next_url, headers=headers)
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, list):
+                entries.extend(item for item in data if isinstance(item, dict))
+            elif isinstance(data, dict):
+                # Legacy envelope: {"siblings": [{"rfilename": ...}]}
+                entries.extend(
+                    item for item in data.get("siblings", []) if isinstance(item, dict)
+                )
+            next_url = _hf_tree_next_link(response.headers.get("link"))
+            if next_url and not next_url.startswith("http"):
+                # Defensive: resolve a (hypothetical) relative continuation URL.
+                next_url = "https://huggingface.co" + (
+                    next_url if next_url.startswith("/") else "/" + next_url
+                )
+        return entries
+
     async def list_repo_files(self, repo: str) -> List[str]:
-        """List GGUF files in HF repo (cached)."""
+        """List GGUF files in HF repo, recursing into subfolders (cached).
+
+        Files nested inside directories (e.g. ``UD-Q4_K_M/name.gguf``) are
+        returned with their full repo-relative path, which is what the worker's
+        ``FILE_NAME`` accepts and what ``hf_hub_download`` resolves.
+        """
         if repo in self._cache:
             files, timestamp = self._cache[repo]
             if time.time() - timestamp < self.cache_ttl:
@@ -791,23 +850,21 @@ class HuggingFaceService:
             if self._client is None or self._client.is_closed:
                 self._client = httpx.AsyncClient(timeout=30.0)
 
-            url = f"https://huggingface.co/api/models/{repo}/tree/main"
-            response = await self._client.get(url, headers=headers)
-            response.raise_for_status()
-
-            data = response.json()
-            # The tree endpoint returns a JSON *array* of entries
-            # ({"type", "path", "size", ...}). Some older/gated responses use
-            # a {"siblings": [...]} envelope whose entries expose the file
-            # name as "rfilename". Support both shapes, preferring "path".
-            entries = data if isinstance(data, list) else data.get("siblings", [])
-            files = []
+            entries = await self._list_tree_entries(repo, headers)
+            files: List[str] = []
+            seen_names: set = set()
             for item in entries:
-                if not isinstance(item, dict):
+                # Directories also carry a ``path``; only files with a .gguf
+                # suffix are candidates.
+                if item.get("type") == "directory":
                     continue
                 name = item.get("path") or item.get("rfilename") or ""
-                if name.endswith(".gguf"):
-                    files.append(name)
+                if not name or not name.lower().endswith(".gguf"):
+                    continue
+                if name in seen_names:
+                    continue
+                seen_names.add(name)
+                files.append(name)
 
             self._cache[repo] = (files, time.time())
             self._prune_cache()

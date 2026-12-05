@@ -70,9 +70,31 @@ function formatSize(bytes: number): string {
 
 function extractQuant(filename: string | undefined): string | null {
   if (!filename) return null;
-  const base = filename.split('/').pop() ?? filename;
+  const parts = filename.split('/');
+  const base = (parts.pop() ?? filename).replace(/-\d+-of-\d+\.gguf$/i, '');
   const m = base.match(/[-._]((?:IQ|Q|F|BF)\d+[\w]*)\.gguf$/i);
-  return m ? m[1].toUpperCase() : null;
+  if (m) return m[1].toUpperCase();
+  // Repos that group quantizations into folders (e.g. `UD-Q4_K_M/…`) carry the
+  // quant label in the directory name instead of the file name.
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const segment = parts[i];
+    if (!segment) continue;
+    const stripped = segment.replace(/^UD-/i, '');
+    if (/^(?:IQ|Q|F|BF)\d[\w-]*$/i.test(stripped)) return stripped.toUpperCase();
+  }
+  return null;
+}
+
+/** The subfolder a model file lives in (empty for a repo-root file). */
+function folderOf(path: string): string {
+  const idx = path.lastIndexOf('/');
+  return idx > 0 ? path.slice(0, idx) : '';
+}
+
+/** A clean default deployment name from a model file path (shard suffix dropped). */
+function defaultModelName(path: string): string {
+  const base = path.split('/').pop() ?? path;
+  return base.replace(/-\d+-of-\d+\.gguf$/i, '').replace(/\.gguf$/i, '');
 }
 
 const RECOMMENDED_QUANTS = new Set(['Q4_K_M', 'Q5_K_M', 'Q6_K']);
@@ -296,6 +318,7 @@ function FileRow({
   const quant = extractQuant(file.path);
   const isRecommended = quant ? RECOMMENDED_QUANTS.has(quant) : false;
   const displayName = file.path.split('/').pop() ?? file.path;
+  const folder = folderOf(file.path);
 
   return (
     <button
@@ -327,6 +350,12 @@ function FileRow({
           >
             {displayName}
           </span>
+
+          {folder && (
+            <span className="inline-flex items-center text-[9px] px-1 py-0.5 rounded bg-muted text-muted-foreground/80 shrink-0 font-mono">
+              {folder}
+            </span>
+          )}
 
           {isRecommended && (
             <span className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1 py-0.5 rounded-full bg-primary/10 text-primary border border-primary/20 shrink-0">
@@ -963,7 +992,7 @@ export function DeployModal({
         model_repo: repo,
         model_file: modelFile,
         mmproj_file: mmprojFile || undefined,
-        model_name: modelName || modelFile.split('/').pop()?.replace('.gguf', '') || modelFile,
+        model_name: modelName || defaultModelName(modelFile) || modelFile,
         config: buildConfigFromState(llamaConfig),
       };
     } else if (activeTab === 'script') {
@@ -1283,7 +1312,7 @@ export function DeployModal({
                 <Label htmlFor="deploy-model-name" className="text-foreground text-xs">Deployment Name (optional)</Label>
                 <Input
                   id="deploy-model-name"
-                  placeholder={modelFile ? modelFile.split('/').pop()?.replace('.gguf', '') : 'My model'}
+                  placeholder={modelFile ? defaultModelName(modelFile) : 'My model'}
                   value={modelName}
                   onChange={(e) => setModelName(e.target.value)}
                   className="bg-background text-xs border-border"

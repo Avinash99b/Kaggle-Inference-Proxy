@@ -41,6 +41,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -48,7 +49,7 @@ import threading
 import time
 import traceback
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from llama_server_binary import (
     DEFAULT_BINARY_SHA256,
@@ -537,6 +538,40 @@ class DiskCacheManager:
         return self.free_space_bytes(self.cache_dir) >= required_bytes + safety
 
 
+# GGUF split-file naming convention: ``NAME-00001-of-00002.gguf``. HuggingFace
+# repos that group a model into a subfolder (one directory per quantization)
+# increasingly ship large models as multiple shards. llama.cpp loads every
+# shard, deriving the sibling paths from the shard it is given, so ALL parts must
+# be present in the same directory before the server starts.
+_SPLIT_GGUF_RE = re.compile(
+    r"^(?P<prefix>.+)-(?P<index>\d+)-of-(?P<total>\d+)\.gguf$", re.IGNORECASE
+)
+
+
+def split_gguf_part_names(filename: str) -> List[str]:
+    """Return the ordered shard filenames for a split GGUF (or ``[filename]``).
+
+    The sibling names are derived deterministically from the canonical
+    ``NAME-00001-of-00002.gguf`` pattern, so resolving them needs no extra
+    HuggingFace listing call. A non-split filename (including an empty value) is
+    returned unchanged as a single-element list.
+    """
+    match = _SPLIT_GGUF_RE.match(filename or "")
+    if not match:
+        return [filename]
+    total_str = match.group("total")
+    total = int(total_str)
+    if total <= 1:
+        return [filename]
+    width = len(match.group("index"))
+    prefix = match.group("prefix")
+    # Preserve the original zero-padding width of BOTH the index and the total,
+    # e.g. "...-00001-of-00002.gguf" -> "...-00002-of-00002.gguf".
+    return [
+        f"{prefix}-{i:0{width}d}-of-{total_str}.gguf" for i in range(1, total + 1)
+    ]
+
+
 class ModelManager:
     """Downloads the target GGUF (and optional mmproj) to the local cache."""
 
@@ -564,13 +599,15 @@ class ModelManager:
             logger.warning("Could not fetch remote size for %s/%s: %s", repo, filename, e)
             return None
 
-    def _download_hf_file(self, filename: str, desc: str = "model") -> str:
+    def _download_hf_file(self, filename: str, desc: str = "model",
+                          protect_paths: Optional[set] = None) -> str:
         repo = self.target_repo
         cache_key = f"{repo}/{filename}"
         token = self.config.get("huggingface_token") or None
         dl_cfg = self.config.get("download", {})
         max_retries = dl_cfg.get("max_retries", 4)
         backoff = dl_cfg.get("retry_backoff_seconds", 5)
+        protect_paths = protect_paths or set()
 
         already_cached = cache_key in self.disk_cache.entries and \
             os.path.exists(self.disk_cache.entries[cache_key]["path"])
@@ -586,7 +623,7 @@ class ModelManager:
         if disk_cfg.get("enabled", True):
             remote_size = self._remote_file_size(repo, filename, token)
             if remote_size:
-                if not self.disk_cache.ensure_space_for(remote_size):
+                if not self.disk_cache.ensure_space_for(remote_size, protect_paths=protect_paths):
                     raise RuntimeError(
                         f"Not enough disk space to download {desc} '{repo}/{filename}'.")
             else:
@@ -611,14 +648,41 @@ class ModelManager:
                 if self.config.get("disk_management", {}).get("enabled", True):
                     remote_size = self._remote_file_size(repo, filename, token)
                     if remote_size:
-                        self.disk_cache.ensure_space_for(remote_size)
+                        self.disk_cache.ensure_space_for(remote_size, protect_paths=protect_paths)
                 time.sleep(backoff * attempt)
         raise RuntimeError(
             f"Failed to download {desc} '{repo}/{filename}' after {max_retries} "
             f"attempts: {last_err}")
 
     def _resolve_local_path(self) -> str:
-        return self._download_hf_file(self.file_name, desc="model")
+        """Resolve the target model to a local path, downloading every shard.
+
+        A repo that groups GGUFs into per-quantization folders often ships each
+        large model as several shards (``NAME-00001-of-00002.gguf``). All parts
+        are downloaded into the same cache directory and the FIRST shard's path
+        is returned, because that is what llama-server expects: it derives the
+        remaining shard paths from the first file.
+        """
+        parts = split_gguf_part_names(self.file_name)
+        if len(parts) == 1:
+            return self._download_hf_file(self.file_name, desc="model")
+
+        logger.info(
+            "Model '%s' is a split GGUF with %d shards; downloading every part.",
+            self.file_name, len(parts),
+        )
+        protect: set = set()
+        first_path: Optional[str] = None
+        for index, part in enumerate(parts, start=1):
+            path = self._download_hf_file(
+                part,
+                desc=f"model shard {index}/{len(parts)}",
+                protect_paths=protect,
+            )
+            protect.add(path)
+            if first_path is None:
+                first_path = path
+        return first_path or self._download_hf_file(self.file_name, desc="model")
 
     def _resolve_mmproj_path(self) -> Optional[str]:
         if not self.mmproj_file:
